@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>多源异构实时数据同步平台</title>
+    <link rel="stylesheet" href="/styles.css">
+</head>
+
+<body>
+    <!-- 登录页 -->
+    <div id="login-view" class="login-backdrop">
+        <div class="login-bg-layer"></div>
+        <div class="login-grid-overlay"></div>
+        <button type="button" class="btn btn-outline btn-sm login-theme-btn" data-action="toggle-theme">☀️ 浅色主题</button>
+        <div class="login-card">
+            <div class="login-accent-bar"></div>
+            <div class="login-logo">
+                <img src="/assets/logo.svg" alt="CDC Logo" class="login-logo-img">
+                <div>
+                    <h1>多源异构实时数据同步平台</h1>
+                    <p>REAL-TIME DATA SYNC · 企业级实时数据流引擎</p>
+                </div>
+            </div>
+            <div class="login-pills">
+                <span class="tech-pill">⚡ 毫秒级实时 CDC</span>
+                <span class="tech-pill">🔄 多源汇聚与改写</span>
+                <span class="tech-pill">🛡️ 多源异构引擎</span>
+            </div>
+            <form id="login-form">
+                <div class="form-group">
+                    <label>用户名</label>
+                    <input type="text" id="login-username" value="admin" required autocomplete="username">
+                </div>
+                <div class="form-group">
+                    <label>密码</label>
+                    <input type="password" id="login-password" placeholder="请输入登录密码" required
+                        autocomplete="current-password">
+                </div>
+                <div class="form-group">
+                    <label>安全验证码（点击图片可刷新）</label>
+                    <div class="captcha-row">
+                        <input type="text" id="login-captcha" placeholder="请输入计算结果" required autocomplete="off">
+                        <img id="captcha-img" class="captcha-img" data-action="refresh-captcha" title="点击刷新验证码" alt="验证码">
+                    </div>
+                </div>
+                <div id="login-error" class="alert-error hidden"></div>
+                <button type="submit" class="btn btn-primary btn-block btn-cyber">进入实时同步控制台 →</button>
+            </form>
+            <div class="login-hint">
+                默认管理员账号：<code>admin</code> / <code>Admin@2026</code>（登录后可在「账号安全」修改）
+            </div>
+        </div>
+    </div>
+
+    <!-- 主控制台 -->
+    <div id="app-view" class="app-shell hidden">
+        <aside class="sidebar">
+            <div class="brand">
+                <img src="/assets/logo.svg" alt="CDC Logo" class="brand-logo-img">
+                <div>
+                    <div class="brand-title">多源实时同步平台</div>
+                    <div class="brand-sub">实时数据流集成引擎</div>
+                </div>
+            </div>
+            <nav class="nav">
+                <button class="nav-item active" data-tab="dashboard">📊 平台概览</button>
+                <button class="nav-item" data-tab="datasources">🗄️ 数据源与 CDC 体检</button>
+                <button class="nav-item" data-tab="tasks">⚡ 同步任务配置</button>
+                <button class="nav-item" data-tab="monitor">📜 实时日志与数据核验</button>
+                <button class="nav-item" data-tab="security">🔐 账号与安全</button>
+            </nav>
+            <div class="sidebar-footer">
+                <div class="user-pill">
+                    <span id="current-user-label">admin</span>
+                    <span id="current-role-badge" class="badge badge-info">ADMIN</span>
+                </div>
+                <button id="logout-btn" class="btn btn-ghost btn-sm">退出登录</button>
+            </div>
+        </aside>
+
+        <main class="main-content">
+            <header class="topbar">
+                <h2 id="page-title">平台概览</h2>
+                <div class="topbar-actions">
+                    <span class="engine-pill">实时引擎在线</span>
+                    <button id="refresh-btn" class="btn btn-outline btn-sm">↻ 刷新</button>
+                    <button type="button" class="btn btn-outline btn-sm theme-toggle-btn" data-action="toggle-theme">☀️ 浅色主题</button>
+                </div>
+            </header>
+
+            <div id="toast" class="toast hidden"></div>
+
+            <!-- Tab 1: 概览 -->
+            <section id="tab-dashboard" class="tab-panel active">
+                <div class="hero-banner">
+                    <div class="hero-left">
+                        <div class="hero-eyebrow">REAL-TIME DATA INTEGRATION ENGINE</div>
+                        <h3>多源异构实时数据同步控制台</h3>
+                        <p>企业级低延迟实时数据同步引擎，支持全量分片断点快照、毫秒级增量捕获、在线字段转换改写与 Schema 自动演进。</p>
+                        <div class="hero-actions">
+                            <button class="btn btn-primary" data-action="open-task-modal">+ 新建同步任务</button>
+                            <button class="btn btn-outline" data-action="open-ds-modal">+ 配置数据源</button>
+                        </div>
+                    </div>
+                    <div class="hero-flow" aria-hidden="true">
+                        <div class="flow-node">
+                            <span class="flow-icon">🗄️</span>
+                            <span class="flow-title">源数据库</span>
+                            <span class="flow-sub">DM8 / MySQL / PG / MSSQL / 金仓</span>
+                        </div>
+                        <div class="flow-line"><span></span></div>
+                        <div class="flow-node flow-core">
+                            <span class="flow-icon">⚡</span>
+                            <span class="flow-title">实时同步引擎</span>
+                            <span class="flow-sub">分片快照 · 字段改写 · 路由</span>
+                        </div>
+                        <div class="flow-line"><span></span></div>
+                        <div class="flow-node">
+                            <span class="flow-icon">🚀</span>
+                            <span class="flow-title">目标数仓 / 库</span>
+                            <span class="flow-sub">StarRocks · 批量 JDBC Sink</span>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="stats-grid">
+                    <div class="stat-card stat-cyan">
+                        <div class="stat-top">
+                            <span class="stat-label">可用 CDC 源数据源</span>
+                            <span class="stat-icon">🗄️</span>
+                        </div>
+                        <div class="stat-value" id="stat-dm">0</div>
+                        <div class="stat-desc">DM8 · MySQL · PG · MSSQL · 金仓</div>
+                    </div>
+                    <div class="stat-card stat-indigo">
+                        <div class="stat-top">
+                            <span class="stat-label">可用写入目标库</span>
+                            <span class="stat-icon">🎯</span>
+                        </div>
+                        <div class="stat-value" id="stat-sr">0</div>
+                        <div class="stat-desc">StarRocks + 5 大关系型 JDBC Sink</div>
+                    </div>
+                    <div class="stat-card stat-amber">
+                        <div class="stat-top">
+                            <span class="stat-label">同步任务总数</span>
+                            <span class="stat-icon">📋</span>
+                        </div>
+                        <div class="stat-value" id="stat-tasks">0</div>
+                        <div class="stat-desc">动态选表 · 任意源→目标组合</div>
+                    </div>
+                    <div class="stat-card stat-emerald accent">
+                        <div class="stat-top">
+                            <span class="stat-label">运行中实时管道</span>
+                            <span class="stat-icon">⚡</span>
+                        </div>
+                        <div class="stat-value" id="stat-running">0</div>
+                        <div class="stat-desc">全量快照 + 实时 DML + DDL 演进</div>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header">
+                        <h3>核心能力与架构特性</h3>
+                        <span class="badge badge-info">实时流式管道</span>
+                    </div>
+                    <div class="guide-steps">
+                        <div class="guide-step">
+                            <span class="step-num">01</span>
+                            <div>
+                                <h4>多源异构互通 & CDC 参数体检</h4>
+                                <p>支持 <strong>达梦 8 / MySQL / PostgreSQL / SQL Server / 人大金仓</strong> 互为源库与目标库，以及 <strong>StarRocks</strong> 实时数仓写入；一键体检归档日志、Binlog、逻辑复制槽等参数。</p>
+                            </div>
+                        </div>
+                        <div class="guide-step">
+                            <span class="step-num">02</span>
+                            <div>
+                                <h4>大表分片快照 · 字段改写 · 联合主键</h4>
+                                <p>支持单主键大表分片断点续传与限速保护，内置在线字段转换规则，实现来源标识注入、字段改写、联合主键拼接与行级过滤。</p>
+                            </div>
+                        </div>
+                        <div class="guide-step">
+                            <span class="step-num">03</span>
+                            <div>
+                                <h4>批量高吞吐写入 & 实时数据核验</h4>
+                                <p>支持单机内置模式与远程分布式计算集群提交，通用 JDBC 目标端采用批量提交与安全 DDL 演进，并可直接在线核验目标表数据。</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Tab 2: 数据源与 CDC 体检 -->
+            <section id="tab-datasources" class="tab-panel hidden">
+                <div class="toolbar">
+                    <div class="toolbar-info">支持配置达梦8、MySQL、PostgreSQL、SQL Server、人大金仓 KingbaseES（均可作为源库或目标库）以及
+                        StarRocks，一键执行 CDC/Binlog 参数体检。</div>
+                    <div class="toolbar-btns">
+                        <button class="btn btn-primary" data-action="open-ds-modal">+ 新增数据源</button>
+                    </div>
+                </div>
+                <div id="datasources-grid" class="ds-grid"></div>
+            </section>
+
+            <!-- Tab 3: 同步任务配置 -->
+            <section id="tab-tasks" class="tab-panel hidden">
+                <div class="toolbar">
+                    <div class="toolbar-info">动态勾选不同数据源与表，自动建表、全量+增量同步、Schema 演进与标准 YAML 导出。</div>
+                    <button class="btn btn-primary" data-action="open-task-modal">+ 新建同步任务</button>
+                </div>
+                <div id="tasks-list" class="tasks-list"></div>
+            </section>
+
+            <!-- Tab 4: 实时日志与数据核验 -->
+            <section id="tab-monitor" class="tab-panel hidden">
+                <div class="two-col">
+                    <div class="card">
+                        <div class="card-header">
+                            <h3>实时引擎日志流</h3>
+                            <div>
+                                <label class="inline-check"><input type="checkbox" id="auto-refresh-logs" checked>
+                                    自动刷新(3s)</label>
+                                <button class="btn btn-outline btn-sm" data-action="refresh-logs">立即刷新</button>
+                            </div>
+                        </div>
+                        <pre id="global-log-box" class="log-box">等待日志输出...</pre>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <h3>目标表数据实时核验（支持全部目标库）</h3>
+                        </div>
+                        <div class="form-row">
+                            <div class="form-group">
+                                <label>目标数据源</label>
+                                <select id="verify-sink-id"></select>
+                            </div>
+                            <div class="form-group">
+                                <label>目标库 / Schema</label>
+                                <select id="verify-db"></select>
+                            </div>
+                            <div class="form-group">
+                                <label>目标表名</label>
+                                <input type="text" id="verify-table" placeholder="如 dm8_dm_prod_order">
+                            </div>
+                        </div>
+                        <button class="btn btn-primary btn-sm" data-action="run-verify">查询目标表最新数据</button>
+                        <div id="verify-summary" class="verify-summary"></div>
+                        <div class="table-wrap">
+                            <table id="verify-result-table" class="data-table"></table>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- Tab 5: 账号与安全 -->
+            <section id="tab-security" class="tab-panel hidden">
+                <div class="two-col">
+                    <div class="card">
+                        <div class="card-header">
+                            <h3>修改当前密码</h3>
+                        </div>
+                        <form id="change-pwd-form">
+                            <div class="form-group">
+                                <label>原密码</label>
+                                <input type="password" id="old-pwd" required>
+                            </div>
+                            <div class="form-group">
+                                <label>新密码 (至少 6 位)</label>
+                                <input type="password" id="new-pwd" required minlength="6">
+                            </div>
+                            <button type="submit" class="btn btn-primary">保存新密码</button>
+                        </form>
+                    </div>
+
+                    <div class="card" id="admin-operations-card">
+                        <div class="card-header"><h3>操作审计与配置迁移</h3></div>
+                        <div class="form-row">
+                            <label>操作人 <input id="audit-user" type="text"></label>
+                            <label>起始时间 <input id="audit-from" type="datetime-local"></label>
+                            <label>结束时间 <input id="audit-to" type="datetime-local"></label>
+                        </div>
+                        <div class="form-row">
+                            <button type="button" class="btn btn-outline" data-action="query-audit">查询审计</button>
+                            <button type="button" class="btn btn-outline" data-action="export-audit">导出审计 JSON</button>
+                            <button type="button" class="btn btn-outline" data-action="export-backup">导出脱敏配置</button>
+                            <button type="button" class="btn btn-outline" data-action="import-backup">导入配置</button>
+                            <input class="hidden" id="backup-file" type="file" accept="application/json,.json">
+                        </div>
+                    </div>
+                    <div class="card" id="user-mgmt-card">
+                        <div class="card-header">
+                            <h3>平台用户管理</h3>
+                        </div>
+                        <form id="create-user-form" class="inline-form">
+                            <input type="text" id="new-user-name" placeholder="用户名" required>
+                            <input type="text" id="new-user-display" placeholder="显示名">
+                            <select id="new-user-role">
+                                <option value="OPERATOR">操作员</option>
+                                <option value="ADMIN">管理员</option>
+                            </select>
+                            <input type="password" id="new-user-pwd" placeholder="初始密码(>=6位)" required minlength="6">
+                            <button type="submit" class="btn btn-secondary btn-sm">添加用户</button>
+                        </form>
+                        <table class="data-table" id="users-table">
+                            <thead>
+                                <tr>
+                                    <th>用户名</th>
+                                    <th>显示名</th>
+                                    <th>角色</th>
+                                    <th>操作</th>
+                                </tr>
+                            </thead>
+                            <tbody></tbody>
+                        </table>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- 弹窗1: 数据源新增/编辑 -->
+    <div id="ds-modal" class="modal hidden">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3 id="ds-modal-title">新增数据源</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="ds-modal">×</button>
+            </div>
+            <form id="ds-form">
+                <input type="hidden" id="ds-id">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>数据库类型</label>
+                        <select id="ds-type">
+                            <option value="dameng">达梦 8 (DM8) · 源/目标通用</option>
+                            <option value="mysql">MySQL · 源/目标通用</option>
+                            <option value="postgres">PostgreSQL · 源/目标通用</option>
+                            <option value="sqlserver">SQL Server · 源/目标通用</option>
+                            <option value="kingbase">人大金仓 KingbaseES · 源/目标通用</option>
+                            <option value="starrocks">StarRocks · 实时数仓目标库</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>数据源名称</label>
+                        <input type="text" id="ds-name" required placeholder="如：生产 MySQL / 达梦8库">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>主机地址 (IP/域名)</label>
+                        <input type="text" id="ds-host" required placeholder="127.0.0.1">
+                    </div>
+                    <div class="form-group">
+                        <label id="ds-port-label">端口</label>
+                        <input type="number" id="ds-port" required>
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group" id="ds-dm-db-group">
+                        <label id="ds-db-label">数据库名</label>
+                        <input type="text" id="ds-dbname" value="DAMENG">
+                    </div>
+                    <div class="form-group hidden" id="ds-sr-load-group">
+                        <label>Stream Load 地址 (推荐 BE 8040)</label>
+                        <input type="text" id="ds-loadurl" placeholder="127.0.0.1:8040">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>账号</label>
+                        <input type="text" id="ds-user" required>
+                    </div>
+                    <div class="form-group">
+                        <label>密码 (编辑留空或 ****** 保持不变)</label>
+                        <input type="password" id="ds-pass">
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label>备注说明</label>
+                    <input type="text" id="ds-desc" placeholder="环境用途说明">
+                </div>
+                <div id="ds-inline-diag" class="diag-inline hidden"></div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline" data-action="test-ds-form">🔍 测试连接 & CDC
+                        参数体检</button>
+                    <button type="submit" class="btn btn-primary">保存数据源</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- 弹窗2: CDC 参数体检报告 -->
+    <div id="diag-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header">
+                <h3 id="diag-modal-title">CDC 参数体检报告</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="diag-modal">×</button>
+            </div>
+            <div id="diag-report-body"></div>
+            <div class="modal-footer">
+                <button class="btn btn-primary" data-action="close-modal" data-modal="diag-modal">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 弹窗3: 动态同步任务配置 -->
+    <div id="task-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header">
+                <h3 id="task-modal-title">新建实时同步任务</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-modal">×</button>
+            </div>
+            <form id="task-form">
+                <input type="hidden" id="task-id">
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>任务名称</label>
+                        <input type="text" id="task-name" required placeholder="如：核心业务表实时同步任务">
+                    </div>
+                    <div class="form-group">
+                        <label>源库 (DM8 / MySQL / PG / SQL Server / 金仓)</label>
+                        <select id="task-source-id" required></select>
+                    </div>
+                    <div class="form-group">
+                        <label>目标库 (StarRocks / 任意关系型库)</label>
+                        <select id="task-sink-id" required></select>
+                    </div>
+                </div>
+
+                <div class="section-box">
+                    <div class="section-box-header">
+                        <span>📋 动态选择同步表（点击加载源库表结构与主键信息）</span>
+                        <div>
+                            <input type="text" id="table-search" placeholder="搜索 Schema/表名..." class="input-sm">
+                            <button type="button" class="btn btn-outline btn-sm"
+                                data-action="select-pk-tables">仅选有主键表</button>
+                            <button type="button" class="btn btn-outline btn-sm"
+                                data-action="clear-tables">清空</button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-action="reload-source-tables">↻
+                                重新拉取源表</button>
+                        </div>
+                    </div>
+                    <div id="task-table-picker" class="table-picker">正在加载源库表...</div>
+                    <div class="picker-footer">已选择 <strong id="selected-table-count">0</strong> 张表</div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>目标数据库 / Schema</label>
+                        <div class="input-with-btn">
+                            <select id="task-target-db" required></select>
+                            <button type="button" class="btn btn-outline btn-sm" data-action="create-target-db">+
+                                新建</button>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>目标表名前缀 (可选)</label>
+                        <input type="text" id="task-prefix" placeholder="如 ods_ 或 dm8_">
+                    </div>
+                    <div class="form-group">
+                        <label>启动模式 (scan.startup.mode)</label>
+                        <select id="task-startup-mode">
+                            <option value="initial">initial (全量历史快照 + 实时增量)</option>
+                            <option value="latest-offset">latest-offset (仅捕获最新增量)</option>
+                            <option value="specific-offset">specific-offset (从指定 SCN 开始)</option>
+                        </select>
+                    </div>
+                    <div class="form-group hidden" id="task-scn-group">
+                        <label>起始 SCN / LSN</label>
+                        <input type="number" id="task-specific-scn" placeholder="如 1434500">
+                    </div>
+                </div>
+
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>LogMiner 轮询间隔 (ms)</label>
+                        <input type="number" id="task-poll-ms" value="1000" min="200">
+                    </div>
+                    <div class="form-group">
+                        <label>Stream Load / JDBC 刷写间隔 (ms)</label>
+                        <input type="number" id="task-flush-ms" value="2000" min="500">
+                    </div>
+                    <div class="form-group">
+                        <label>大表快照分片大小 (行/片，0=不分片)</label>
+                        <input type="number" id="task-chunk-size" value="100000" min="0">
+                    </div>
+                    <div class="form-group">
+                        <label>快照分片限速休眠 (ms，防打满目标库)</label>
+                        <input type="number" id="task-chunk-sleep-ms" value="0" min="0">
+                    </div>
+                    <div class="form-group">
+                        <label>JDBC 批量提交条数 (推荐 1000~2000)</label>
+                        <input type="number" id="task-sink-batch-size" value="1000" min="1">
+                    </div>
+                    <div class="form-group">
+                        <label>StarRocks 副本数 (replication_num)</label>
+                        <input type="number" id="task-replica" value="1" min="1" max="3">
+                    </div>
+                    <div class="form-group">
+                        <label>远程计算集群地址 (留空使用内置引擎)</label>
+                        <input type="text" id="task-remote-flink" placeholder="如 127.0.0.1:8081">
+                    </div>
+                </div>
+
+                <div class="section-box">
+                    <div class="section-box-header">
+                        <span>✨ 多源汇聚：来源标识注入 / 字段改写规则</span>
+                    </div>
+                    <div class="form-row" style="margin-top:8px">
+                        <div class="form-group">
+                            <label>来源标识列名 (可选，如 REGION_CODE)</label>
+                            <input type="text" id="task-city-col" placeholder="留空不注入；同名列则原地改写">
+                        </div>
+                        <div class="form-group">
+                            <label>来源标识值 (如 440100)</label>
+                            <input type="text" id="task-city-val" placeholder="如节点编码 / 区域编码">
+                        </div>
+                        <div class="form-group">
+                            <label>来源名称列名 (可选，如 REGION_NAME)</label>
+                            <input type="text" id="task-city-name-col" placeholder="如 REGION_NAME">
+                        </div>
+                        <div class="form-group">
+                            <label>来源名称值 (可选)</label>
+                            <input type="text" id="task-city-name-val" placeholder="如来源节点名称">
+                        </div>
+                    </div>
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label>自定义字段改写投影 (可选，SQL 表达式)</label>
+                            <input type="text" id="task-custom-proj" placeholder="留空默认全列 *; 例: *, UPPER(STATUS) AS STATUS">
+                        </div>
+                        <div class="form-group">
+                            <label>行级过滤条件 WHERE (可选)</label>
+                            <input type="text" id="task-row-filter" placeholder="例: DEL_FLAG <> '1'">
+                        </div>
+                    </div>
+                    <div class="checkbox-row" style="margin-top:4px">
+                        <label class="inline-check"><input type="checkbox" id="task-city-pk" checked>
+                            自动将来源标识列并入目标联合主键（如 <code>REGION_CODE, 原主键</code>，防止多源汇聚主键冲突）</label>
+                    </div>
+                </div>
+
+                <div class="form-group">
+                    <label for="mapping-table">表级字段映射与路由</label>
+                    <select id="mapping-table"></select>
+                    <label for="mapping-target">目标表（可填写命名空间.表名）</label>
+                    <input id="mapping-target" type="text" placeholder="留空使用默认路由">
+                    <button type="button" class="btn btn-outline btn-sm" data-action="load-mapping-columns">加载字段</button>
+                    <button type="button" class="btn btn-outline btn-sm" data-action="clear-mapping-columns">恢复默认投影</button>
+                    <div id="mapping-columns"></div>
+                </div>
+                <div class="checkbox-row">
+                    <label class="inline-check"><input type="checkbox" id="task-dlq"> JDBC 行数据异常写入死信文件</label>
+                    <label class="inline-check"><input type="checkbox" id="task-schema-evolve" checked> 开启 DDL Schema
+                        自动演进</label>
+                    <label class="inline-check"><input type="checkbox" id="task-ignore-drop-col" checked> 安全演进：自动拦截
+                        DROP COLUMN（防单源删列影响汇聚表）</label>
+                    <label class="inline-check"><input type="checkbox" id="task-auto-create-table" checked> JDBC 目标自动建表（目标库已预建分区表建议取消）</label>
+                    <label class="inline-check"><input type="checkbox" id="task-lower-case" checked> 目标表名自动转为小写</label>
+                </div>
+
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline" data-action="preview-yaml">📄 预览管道 YAML 配置</button>
+                    <button type="submit" class="btn btn-primary">保存同步任务</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <div id="parity-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header">
+                <h3>源目标对账</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="parity-modal">×</button>
+            </div>
+            <div class="form-row">
+                <label>源表 <select id="parity-table"></select></label>
+                <label>时间字段 <input id="parity-time-column" type="text" placeholder="可选，源字段名"></label>
+            </div>
+            <div class="form-row">
+                <label>开始（含） <input id="parity-from" type="datetime-local"></label>
+                <label>结束（不含） <input id="parity-to" type="datetime-local"></label>
+            </div>
+            <p>每 10,000 个主键生成一个校验和。运行中对账可能反映同步延迟。</p>
+            <pre class="code-box" id="parity-result" aria-live="polite"></pre>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="check-parity" id="check-parity">开始对账</button>
+                <button class="btn btn-primary" data-action="heal-parity" id="heal-parity" disabled>补齐缺失及差异记录</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 弹窗4: YAML / 任务日志预览 -->
+    <div id="text-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header">
+                <h3 id="text-modal-title">详情</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="text-modal">×</button>
+            </div>
+            <pre id="text-modal-content" class="code-box"></pre>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="copy-text-modal">复制内容</button>
+                <button class="btn btn-primary" data-action="close-modal" data-modal="text-modal">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 弹窗5: 快速克隆同步任务 -->
+    <div id="clone-modal" class="modal hidden">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3>📋 快速克隆同步任务</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="clone-modal">×</button>
+            </div>
+            <form id="clone-form">
+                <input type="hidden" id="clone-source-task-id">
+                <div class="form-group">
+                    <label>原模板任务</label>
+                    <input type="text" id="clone-template-name" disabled>
+                </div>
+                <div class="form-group">
+                    <label>新任务名称</label>
+                    <input type="text" id="clone-task-name" required placeholder="如：核心业务表实时汇聚任务">
+                </div>
+                <div class="form-group">
+                    <label>切换源数据库</label>
+                    <select id="clone-source-id" required></select>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>新来源标识值 (替换标识列值)</label>
+                        <input type="text" id="clone-city-val" placeholder="如新节点编码">
+                    </div>
+                    <div class="form-group">
+                        <label>新来源名称值 (可选)</label>
+                        <input type="text" id="clone-city-name-val" placeholder="如新节点名称">
+                    </div>
+                </div>
+                <div class="form-row">
+                    <div class="form-group">
+                        <label>目标数据库 / Schema (留空沿用模板)</label>
+                        <input type="text" id="clone-target-db" placeholder="留空保持不变">
+                    </div>
+                    <div class="form-group">
+                        <label>目标表名前缀 (留空沿用模板)</label>
+                        <input type="text" id="clone-table-prefix" placeholder="留空保持不变">
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline" data-action="close-modal"
+                        data-modal="clone-modal">取消</button>
+                    <button type="submit" class="btn btn-primary">确认克隆并生成新任务</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script src="/app.js"></script>
+</body>
+
+</html>

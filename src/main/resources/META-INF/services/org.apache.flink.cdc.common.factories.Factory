@@ -1,0 +1,3 @@
+com.dm8.cdc.connector.factory.DamengDataSourceFactory
+com.dm8.cdc.kingbase.KingbaseDataSourceFactory
+com.dm8.cdc.sink.jdbc.JdbcDataSinkFactory

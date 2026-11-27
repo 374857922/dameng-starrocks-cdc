@@ -1,0 +1,38 @@
+# Copy this file to dameng-to-starrocks.yaml and fill in the connection values.
+source:
+  type: dameng
+  name: dm8_source
+  hostname: 127.0.0.1
+  port: 5236
+  username: CHANGE_ME
+  password: CHANGE_ME
+  database-name: YOUR_DATABASE
+  tables: "YOUR_SCHEMA.YOUR_TABLE"
+  tables.exclude: ""
+  scan.startup.mode: initial
+  logminer.poll-interval-ms: 1000
+  schema-change.enabled: true
+  server-time-zone: Asia/Shanghai
+
+sink:
+  type: starrocks
+  name: starrocks_sink
+  jdbc-url: jdbc:mysql://127.0.0.1:9030
+  load-url: http://127.0.0.1:8040
+  username: CHANGE_ME
+  password: CHANGE_ME
+  sink.buffer-flush.interval-ms: 2000
+  sink.buffer-flush.max-bytes: 67108864
+  sink.at-least-once.use-transaction-stream-load: false
+  table.create.properties.replication_num: 1
+  table.create.num-buckets: 4
+
+route:
+  - source-table: "YOUR_SCHEMA.YOUR_TABLE"
+    sink-table: "YOUR_TARGET_TABLE"
+
+pipeline:
+  name: dm8-to-starrocks
+  parallelism: 1
+  schema.change.behavior: evolve
+  local-time-zone: Asia/Shanghai

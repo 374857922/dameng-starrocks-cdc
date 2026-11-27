@@ -1,0 +1,66 @@
+package com.dm8.cdc.sink.jdbc;
+
+import org.apache.flink.cdc.common.configuration.ConfigOption;
+import org.apache.flink.cdc.common.configuration.ConfigOptions;
+
+/** Configuration options for the universal multi-dialect RDBMS JDBC Pipeline Sink (`type: jdbc`). */
+public final class JdbcDataSinkOptions {
+
+    private JdbcDataSinkOptions() {}
+
+    public static final ConfigOption<String> DIALECT =
+            ConfigOptions.key("dialect")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Target database dialect: 'mysql', 'postgres', 'sqlserver', 'dameng', or 'kingbase'.");
+
+    public static final ConfigOption<String> URL =
+            ConfigOptions.key("url")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("Target JDBC connection URL.");
+
+    public static final ConfigOption<String> USERNAME =
+            ConfigOptions.key("username")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("Target database username.");
+
+    public static final ConfigOption<String> PASSWORD =
+            ConfigOptions.key("password")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("Target database password.");
+
+    public static final ConfigOption<Integer> BATCH_SIZE =
+            ConfigOptions.key("sink.batch-size")
+                    .intType()
+                    .defaultValue(200)
+                    .withDescription("Number of events to buffer before flushing to JDBC target.");
+
+    public static final ConfigOption<Long> FLUSH_INTERVAL_MS =
+            ConfigOptions.key("sink.flush-interval-ms")
+                    .longType()
+                    .defaultValue(1000L)
+                    .withDescription("Maximum interval in milliseconds before flushing buffered events.");
+
+    public static final ConfigOption<Boolean> AUTO_CREATE_TABLE =
+            ConfigOptions.key("auto-create-table")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription("Whether to automatically create target tables on CreateTableEvent.");
+
+    public static final ConfigOption<Boolean> DLQ_ENABLED =
+            ConfigOptions.key("sink.dlq-enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription("Isolate row data errors in local JSON dead letters.");
+
+    public static final ConfigOption<Boolean> IGNORE_DROP_COLUMN =
+            ConfigOptions.key("ignore-drop-column")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Safety mode for multi-city provincial aggregation: ignore DROP COLUMN DDL so one city cannot drop columns used by other cities.");
+}

@@ -1,0 +1,143 @@
+package com.dm8.cdc.app;
+
+import com.dm8.cdc.platform.service.DiagnosticService;
+import com.dm8.cdc.platform.web.CdcWebServer;
+import org.apache.flink.cdc.cli.parser.YamlPipelineDefinitionParser;
+import org.apache.flink.cdc.common.configuration.Configuration;
+import org.apache.flink.cdc.composer.PipelineExecution;
+import org.apache.flink.cdc.composer.definition.PipelineDef;
+import org.apache.flink.cdc.composer.flink.FlinkPipelineComposer;
+import org.apache.flink.core.fs.Path;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.File;
+import java.util.Collections;
+
+/**
+ * Flink CDC 3.7.0 多源异构实时同步平台统一启动入口。
+ *
+ * <p>
+ * 支持三种运维启动模式：
+ * <ol>
+ * <li><b>可视化 Web 控制台模式（默认）：</b>{@code --web [--port 18080] [--data-dir data]}
+ * <li><b>命令行 YAML
+ * 管道执行模式：</b>{@code --yaml config/dameng-to-starrocks.yaml [--remote flink-jm:8081]}
+ * （不传 {@code --remote} 时自动使用内置 Flink 2.2 MiniCluster 运行，传入时提交至远程 Flink 集群）
+ * <li><b>命令行环境预检模式：</b>{@code --check [--dm-host ...] [--sr-host ...]}
+ * （快速核验达梦 LogMiner 与 StarRocks Stream Load 是否就绪）
+ * </ol>
+ */
+public class DamengToStarRocksApp {
+
+    private static final Logger LOG = LoggerFactory.getLogger(DamengToStarRocksApp.class);
+
+    public static void main(String[] args) throws Exception {
+        if (args.length == 0 || hasFlag(args, "--web")) {
+            int port = Integer.parseInt(getArgValue(args, "--port", "18080"));
+            String dataDir = getArgValue(args, "--data-dir", "data");
+            CdcWebServer server = new CdcWebServer(port, new File(dataDir));
+            server.start();
+            return;
+        }
+
+        if (hasFlag(args, "--replay-dlq")) {
+            String file = getArgValue(args, "--replay-dlq", null);
+            String yaml = getArgValue(args, "--yaml", null);
+            if (file == null || yaml == null) {
+                throw new IllegalArgumentException("Usage: --replay-dlq corrected.json --yaml pipeline.yaml");
+            }
+            var pipeline = new YamlPipelineDefinitionParser().parse(
+                    new Path(new File(yaml).toURI()), new Configuration());
+            com.dm8.cdc.sink.jdbc.JdbcDeadLetterReplay.replay(java.nio.file.Path.of(file), pipeline.getSink());
+            System.out.println("Dead letter replayed successfully.");
+            return;
+        }
+
+        if (hasFlag(args, "--check")) {
+            runCheck(args);
+            return;
+        }
+
+        String yamlPath = getArgValue(args, "--yaml", "config/dameng-to-starrocks.yaml");
+        String remote = getArgValue(args, "--remote", null);
+        runYamlPipeline(yamlPath, remote);
+    }
+
+    public static void runYamlPipeline(String yamlPath, String remoteCluster) throws Exception {
+        File f = new File(yamlPath);
+        if (!f.exists()) {
+            throw new IllegalArgumentException("YAML pipeline file not found: " + f.getAbsolutePath());
+        }
+        LOG.info("Loading Flink CDC 3.7.0 Pipeline YAML: {}", f.getAbsolutePath());
+
+        YamlPipelineDefinitionParser parser = new YamlPipelineDefinitionParser();
+        PipelineDef pipelineDef = parser.parse(new Path(f.toURI()), new Configuration());
+
+        org.apache.flink.configuration.Configuration flinkCfg = new org.apache.flink.configuration.Configuration();
+        flinkCfg.setString("execution.checkpointing.interval", "10s");
+        flinkCfg.setString("execution.checkpointing.mode", "EXACTLY_ONCE");
+        flinkCfg.setString("classloader.resolve-order", "parent-first");
+
+        FlinkPipelineComposer composer;
+        if (remoteCluster != null && !remoteCluster.isBlank()) {
+            String[] hp = remoteCluster.split(":");
+            flinkCfg.setString("rest.address", hp[0]);
+            flinkCfg.setString("rest.port", hp.length > 1 ? hp[1] : "8081");
+            composer = FlinkPipelineComposer.ofRemoteCluster(flinkCfg, Collections.emptyList());
+            LOG.info("Submitting Flink CDC 3.7.0 Pipeline to remote cluster {}", remoteCluster);
+        } else {
+            composer = FlinkPipelineComposer.ofMiniCluster(flinkCfg, Collections.emptyList());
+            LOG.info("Starting Flink CDC 3.7.0 Pipeline on local MiniCluster...");
+        }
+
+        PipelineExecution execution = composer.compose(pipelineDef);
+        PipelineExecution.ExecutionInfo info = execution.execute();
+        LOG.info("Pipeline executed: id={}, desc={}", info.getId(), info.getDescription());
+    }
+
+    private static void runCheck(String[] args) {
+        DiagnosticService diag = new DiagnosticService();
+        String dmHost = getArgValue(args, "--dm-host", "127.0.0.1");
+        int dmPort = Integer.parseInt(getArgValue(args, "--dm-port", "5236"));
+        String dmUser = getArgValue(args, "--dm-user", "SYSDBA");
+        String dmPass = getArgValue(args, "--dm-pass", System.getenv().getOrDefault("CDC_DM_PASSWORD", ""));
+
+        String srHost = getArgValue(args, "--sr-host", "127.0.0.1");
+        int srPort = Integer.parseInt(getArgValue(args, "--sr-port", "9030"));
+        String srLoad = getArgValue(args, "--sr-load", srHost + ":8040");
+        String srUser = getArgValue(args, "--sr-user", "root");
+        String srPass = getArgValue(args, "--sr-pass", System.getenv().getOrDefault("CDC_SR_PASSWORD", ""));
+
+        printReport("Dameng 8", diag.checkDameng(dmHost, dmPort, dmUser, dmPass));
+        printReport("StarRocks", diag.checkStarRocks(srHost, srPort, srLoad, srUser, srPass));
+    }
+
+    private static void printReport(String title, DiagnosticService.DiagnosticReport r) {
+        System.out.println("========== " + title + " Pre-flight Diagnostics ==========");
+        System.out.println("Summary: " + r.summary + " (cdcReady=" + r.cdcReady + ")");
+        for (DiagnosticService.CheckItem c : r.checks) {
+            System.out.printf("  [%s] %s => %s (%s)%n", c.status, c.title, c.value, c.message);
+            if (c.fixSql != null) {
+                System.out.println("    Fix SQL:\n" + c.fixSql);
+            }
+        }
+    }
+
+    private static boolean hasFlag(String[] args, String flag) {
+        for (String a : args) {
+            if (flag.equals(a))
+                return true;
+        }
+        return false;
+    }
+
+    private static String getArgValue(String[] args, String key, String defaultVal) {
+        for (int i = 0; i < args.length - 1; i++) {
+            if (key.equals(args[i])) {
+                return args[i + 1];
+            }
+        }
+        return defaultVal;
+    }
+}

@@ -1,0 +1,146 @@
+package com.dm8.cdc.sink.jdbc;
+
+import org.apache.flink.cdc.common.event.AddColumnEvent;
+import org.apache.flink.cdc.common.event.AlterColumnTypeEvent;
+import org.apache.flink.cdc.common.event.CreateTableEvent;
+import org.apache.flink.cdc.common.event.DropColumnEvent;
+import org.apache.flink.cdc.common.event.SchemaChangeEvent;
+import org.apache.flink.cdc.common.event.SchemaChangeEventType;
+import org.apache.flink.cdc.common.exceptions.SchemaEvolveException;
+import org.apache.flink.cdc.common.sink.MetadataApplier;
+import org.apache.flink.cdc.common.types.DataType;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.EnumSet;
+import java.util.Map;
+import java.util.Set;
+
+/**
+ * 通用 JDBC 目标端元数据执行器（负责 DDL 自动建表与 Schema 演进）。
+ *
+ * <p>
+ * 运维说明：
+ * <ul>
+ * <li>收到 {@link CreateTableEvent} 时自动创建目标库/Schema 及目标表（受
+ * {@code auto-create-table} 控制）。
+ * <li>收到 {@link AddColumnEvent} / {@link DropColumnEvent} /
+ * {@link AlterColumnTypeEvent} 时按目标方言执行对应 {@code ALTER TABLE}。
+ * <li>对加列操作做了幂等兜底：若目标列已存在（重复重放或人工提前加列），会记录日志并自动跳过而不中断作业。
+ * </ul>
+ */
+public class JdbcMetadataApplier implements MetadataApplier {
+    private static final long serialVersionUID = 1L;
+    private static final Logger LOG = LoggerFactory.getLogger(JdbcMetadataApplier.class);
+
+    private final JdbcSinkConfig config;
+    private final JdbcDialect dialect;
+    private Set<SchemaChangeEventType> enabledTypes = EnumSet.of(
+            SchemaChangeEventType.CREATE_TABLE,
+            SchemaChangeEventType.ADD_COLUMN,
+            SchemaChangeEventType.DROP_COLUMN,
+            SchemaChangeEventType.ALTER_COLUMN_TYPE);
+
+    public JdbcMetadataApplier(JdbcSinkConfig config) {
+        this.config = config;
+        this.dialect = JdbcDialect.of(config.getDialect());
+    }
+
+    @Override
+    public MetadataApplier setAcceptedSchemaEvolutionTypes(
+            Set<SchemaChangeEventType> schemaEvolutionTypes) {
+        this.enabledTypes = schemaEvolutionTypes;
+        return this;
+    }
+
+    @Override
+    public boolean acceptsSchemaEvolutionType(SchemaChangeEventType schemaChangeEventType) {
+        return enabledTypes.contains(schemaChangeEventType);
+    }
+
+    @Override
+    public Set<SchemaChangeEventType> getSupportedSchemaEvolutionTypes() {
+        return EnumSet.of(
+                SchemaChangeEventType.CREATE_TABLE,
+                SchemaChangeEventType.ADD_COLUMN,
+                SchemaChangeEventType.DROP_COLUMN,
+                SchemaChangeEventType.ALTER_COLUMN_TYPE);
+    }
+
+    @Override
+    public void applySchemaChange(SchemaChangeEvent event) throws SchemaEvolveException {
+        try {
+            Class.forName(dialect.driverClassName());
+        } catch (ClassNotFoundException e) {
+            throw new SchemaEvolveException(
+                    event, "JDBC driver not found: " + dialect.driverClassName(), e);
+        }
+
+        try (Connection conn = DriverManager.getConnection(
+                config.getUrl(), config.getUsername(), config.getPassword())) {
+            conn.setAutoCommit(true);
+            if (event instanceof CreateTableEvent) {
+                if (!config.isAutoCreateTable()) {
+                    LOG.info("auto-create-table=false, skipping CreateTableEvent for {}", event.tableId());
+                    return;
+                }
+                CreateTableEvent cte = (CreateTableEvent) event;
+                dialect.createTableIfNotExists(conn, cte.tableId(), cte.getSchema());
+                LOG.info("[JDBC Sink:{}] Created/verified table {}", dialect.name(), cte.tableId());
+            } else if (event instanceof AddColumnEvent) {
+                AddColumnEvent ace = (AddColumnEvent) event;
+                try (Statement st = conn.createStatement()) {
+                    for (AddColumnEvent.ColumnWithPosition cwp : ace.getAddedColumns()) {
+                        String sql = dialect.buildAddColumnSql(ace.tableId(), cwp.getAddColumn());
+                        LOG.info("[JDBC Sink:{}] Applying DDL: {}", dialect.name(), sql);
+                        try {
+                            st.execute(sql);
+                        } catch (SQLException ex) {
+                            String msg = ex.getMessage() == null ? "" : ex.getMessage().toLowerCase();
+                            if (msg.contains("duplicate") || msg.contains("already exists") || msg.contains("已存在")) {
+                                LOG.info("Column already exists in {}, skipping: {}", ace.tableId(),
+                                        cwp.getAddColumn().getName());
+                            } else {
+                                throw ex;
+                            }
+                        }
+                    }
+                }
+            } else if (event instanceof DropColumnEvent) {
+                DropColumnEvent dce = (DropColumnEvent) event;
+                if (config.isIgnoreDropColumn()) {
+                    LOG.warn(
+                            "[JDBC Sink:{}] Safety mode (ignore-drop-column=true): skipped DROP COLUMN {} on {}",
+                            dialect.name(),
+                            dce.getDroppedColumnNames(),
+                            dce.tableId());
+                    return;
+                }
+                try (Statement st = conn.createStatement()) {
+                    for (String col : dce.getDroppedColumnNames()) {
+                        String sql = dialect.buildDropColumnSql(dce.tableId(), col);
+                        LOG.info("[JDBC Sink:{}] Applying DDL: {}", dialect.name(), sql);
+                        st.execute(sql);
+                    }
+                }
+            } else if (event instanceof AlterColumnTypeEvent) {
+                AlterColumnTypeEvent alte = (AlterColumnTypeEvent) event;
+                try (Statement st = conn.createStatement()) {
+                    for (Map.Entry<String, DataType> e : alte.getTypeMapping().entrySet()) {
+                        String sql = dialect.buildAlterColumnTypeSql(
+                                alte.tableId(), e.getKey(), e.getValue());
+                        LOG.info("[JDBC Sink:{}] Applying DDL: {}", dialect.name(), sql);
+                        st.execute(sql);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            throw new SchemaEvolveException(
+                    event, "Failed to apply DDL on " + dialect.name() + " target: " + e.getMessage(), e);
+        }
+    }
+}

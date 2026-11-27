@@ -1,0 +1,753 @@
+package com.dm8.cdc.platform.web;
+
+import com.dm8.cdc.platform.model.PlatformModels;
+import com.dm8.cdc.platform.service.AuditLog;
+import com.dm8.cdc.platform.service.AuthService;
+import com.dm8.cdc.platform.service.DiagnosticService;
+import com.dm8.cdc.platform.service.ParityService;
+import com.dm8.cdc.platform.service.PipelineYamlBuilder;
+import com.dm8.cdc.platform.service.TaskRunnerService;
+import com.dm8.cdc.platform.store.PlatformStore;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
+
+/**
+ * 内置轻量级 Web 管理控制台服务端（基于 JDK {@link HttpServer}，零 Spring Boot 依赖冲突）。
+ *
+ * <p>
+ * 【运维与接口架构说明】
+ * <ul>
+ * <li>静态前端资源位于 {@code classpath:/static/}（{@code index.html} / {@code app.js} /
+ * {@code styles.css}），
+ * 纯原生 ES6 + CSS，无外网 CDN 依赖，内网离线环境可直接打开。
+ * <li>鉴权策略：除 {@code GET /api/health} 与 {@code POST /api/auth/login} 外，其余所有
+ * {@code /api/**}
+ * 接口均强制校验 {@code Authorization: Bearer <token>}；用户管理接口额外校验 {@code ADMIN} 角色。
+ * <li>安全脱敏：对外返回数据源列表时统一通过 {@link #maskDataSource} 将数据库密码脱敏为 {@code ******}。
+ * <li>优雅停机：注册 JVM ShutdownHook，在进程退出时先取消所有运行中的 Flink CDC 作业再停止 HTTP 服务。
+ * </ul>
+ */
+public class CdcWebServer {
+
+    private static final Logger LOG = LoggerFactory.getLogger(CdcWebServer.class);
+
+    private final AuditLog auditLog;
+    private final ParityService parity = new ParityService();
+    private final Semaphore paritySlots = new Semaphore(2);
+    private final int port;
+    private final PlatformStore store;
+    private final AuthService authService;
+    private final DiagnosticService diagnosticService;
+    private final TaskRunnerService taskRunnerService;
+    private final ObjectMapper mapper;
+    private HttpServer server;
+
+    public CdcWebServer(int port, File dataDir) {
+        this.port = port;
+        this.store = new PlatformStore(dataDir);
+        this.auditLog = new AuditLog(dataDir.toPath().resolve("audit.jsonl"));
+        this.authService = new AuthService(store);
+        this.diagnosticService = new DiagnosticService();
+        this.taskRunnerService = new TaskRunnerService(store, diagnosticService);
+        this.mapper = new ObjectMapper()
+                .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+    }
+
+    public void start() throws IOException {
+        this.server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
+        this.server.setExecutor(Executors.newFixedThreadPool(16));
+        this.server.createContext("/api/", this::handleApi);
+        this.server.createContext("/", this::handleStatic);
+
+        Runtime.getRuntime()
+                .addShutdownHook(
+                        new Thread(
+                                () -> {
+                                    LOG.info("Shutting down CDC Web Platform...");
+                                    taskRunnerService.shutdownAll();
+                                    if (server != null)
+                                        server.stop(1);
+                                }));
+
+        this.server.start();
+        LOG.info("======================================================================");
+        LOG.info("  Flink CDC 3.7.0 Dameng 8 -> StarRocks 可视化同步平台已启动!");
+        LOG.info("  访问地址: http://localhost:{}", port);
+        LOG.info("  默认账号: admin / Admin@2026 (登录后可在安全设置中修改密码)");
+        LOG.info("======================================================================");
+    }
+
+    public void stop() {
+        taskRunnerService.shutdownAll();
+        if (server != null) {
+            server.stop(1);
+        }
+    }
+
+    private void handleStatic(HttpExchange ex) throws IOException {
+        String path = ex.getRequestURI().getPath();
+        if (path == null || path.equals("/") || path.isEmpty()) {
+            path = "/index.html";
+        }
+        if (path.contains("..")) {
+            sendText(ex, 403, "Forbidden", "text/plain");
+            return;
+        }
+        String resourcePath = "/static" + path;
+        try (InputStream is = getClass().getResourceAsStream(resourcePath)) {
+            if (is == null) {
+                // SPA fallback to index.html
+                try (InputStream idx = getClass().getResourceAsStream("/static/index.html")) {
+                    if (idx == null) {
+                        sendText(ex, 404, "Not Found", "text/plain");
+                        return;
+                    }
+                    sendBytes(ex, 200, idx.readAllBytes(), "text/html; charset=utf-8");
+                    return;
+                }
+            }
+            sendBytes(ex, 200, is.readAllBytes(), contentTypeFor(path));
+        }
+    }
+
+    private void handleApi(HttpExchange ex) throws IOException {
+        addCorsHeaders(ex);
+        if ("OPTIONS".equalsIgnoreCase(ex.getRequestMethod())) {
+            ex.sendResponseHeaders(204, -1);
+            return;
+        }
+
+        String method = ex.getRequestMethod().toUpperCase();
+        String path = ex.getRequestURI().getPath();
+
+        String auditUser = "";
+        String auditResource = path;
+        try {
+            // Public endpoints
+            if ("GET".equals(method) && "/api/health".equals(path)) {
+                sendJson(ex, 200, Map.of("status", "UP"));
+                return;
+            }
+            if ("GET".equals(method) && "/api/auth/captcha".equals(path)) {
+                sendJson(ex, 200, authService.generateCaptcha());
+                return;
+            }
+            if ("POST".equals(method) && "/api/auth/login".equals(path)) {
+                Map<String, String> body = readJson(ex, new TypeReference<>() {
+                });
+                String attemptedUser = java.util.Objects.toString(body.get("username"), "");
+                auditUser = attemptedUser.length() <= 128 ? attemptedUser : attemptedUser.substring(0, 128);
+                if (!authService.verifyCaptcha(body.get("captchaId"), body.get("captchaAnswer"))) {
+                    sendJson(ex, 400, Map.of("error", "验证码错误或已过期，请重新计算"));
+                    return;
+                }
+                AuthService.SessionInfo session = authService.login(body.get("username"), body.get("password"));
+                if (session == null) {
+                    sendJson(ex, 401, Map.of("error", "用户名或密码错误"));
+                    return;
+                }
+                sendJson(
+                        ex,
+                        200,
+                        Map.of(
+                                "token", session.token,
+                                "username", session.username,
+                                "displayName", session.displayName,
+                                "role", session.role,
+                                "expiresAt", session.expiresAt));
+                return;
+            }
+
+            // Authenticated endpoints
+            String token = extractBearerToken(ex);
+            AuthService.SessionInfo session = authService.validateToken(token);
+            if (session == null) {
+                sendJson(ex, 401, Map.of("error", "未登录或会话已过期，请重新登录"));
+                return;
+            }
+
+            auditUser = session.username;
+            if ("GET".equals(method) && "/api/audit".equals(path)) {
+                requireAdmin(session);
+                var query = parseQuery(ex.getRequestURI().getRawQuery());
+                long from = Long.parseLong(query.getOrDefault("from", "0"));
+                long to = Long.parseLong(query.getOrDefault("to", String.valueOf(Long.MAX_VALUE)));
+                if (from > to) throw new IllegalArgumentException("审计查询起始时间必须早于结束时间");
+                if ("true".equals(query.get("export"))) {
+                    auditResource = path + "/export";
+                    var exportFile = Files.createTempFile("cdc-audit-", ".json");
+                    try {
+                        auditLog.export(query.get("username"), from, to, exportFile);
+                        ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=audit.json");
+                        ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
+                        ex.getResponseHeaders().set("Cache-Control", "no-store");
+                        addSecurityHeaders(ex);
+                        ex.sendResponseHeaders(200, Files.size(exportFile));
+                        try (var out = ex.getResponseBody()) {
+                            Files.copy(exportFile, out);
+                        }
+                    } finally {
+                        Files.deleteIfExists(exportFile);
+                    }
+                } else {
+                    sendJson(ex, 200, auditLog.query(query.get("username"), from, to, 500));
+                }
+                return;
+            }
+            if ("/api/config/backup".equals(path)) {
+                requireAdmin(session);
+                if ("GET".equals(method)) {
+                    ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=cdc-config.json");
+                    sendJson(ex, 200, store.exportConfig());
+                    return;
+                }
+                if ("POST".equals(method)) {
+                    sendJson(ex, 200, store.importConfig(mapper.readValue(readBoundedBody(ex, 16 * MAX_BODY_BYTES),
+                            PlatformStore.ConfigBackup.class)));
+                    return;
+                }
+            }
+
+            // Auth & User management
+            if ("POST".equals(method) && "/api/auth/logout".equals(path)) {
+                authService.logout(token);
+                sendJson(ex, 200, Map.of("ok", true));
+                return;
+            }
+            if ("GET".equals(method) && "/api/auth/me".equals(path)) {
+                sendJson(
+                        ex,
+                        200,
+                        Map.of(
+                                "username", session.username,
+                                "displayName", session.displayName,
+                                "role", session.role));
+                return;
+            }
+            if ("POST".equals(method) && "/api/auth/password".equals(path)) {
+                Map<String, String> body = readJson(ex, new TypeReference<>() {
+                });
+                boolean ok = authService.changePassword(
+                        session.username, body.get("oldPassword"), body.get("newPassword"), token);
+                if (!ok) {
+                    sendJson(ex, 400, Map.of("error", "原密码不正确"));
+                    return;
+                }
+                sendJson(ex, 200, Map.of("ok", true, "message", "密码修改成功，历史会话已自动失效"));
+                return;
+            }
+            if ("GET".equals(method) && "/api/users".equals(path)) {
+                requireAdmin(session);
+                sendJson(ex, 200, authService.listSafeUsers());
+                return;
+            }
+            if ("POST".equals(method) && "/api/users".equals(path)) {
+                requireAdmin(session);
+                Map<String, String> body = readJson(ex, new TypeReference<>() {
+                });
+                PlatformModels.UserAccount u = authService.createUser(
+                        body.get("username"),
+                        body.get("displayName"),
+                        body.get("role"),
+                        body.get("password"));
+                sendJson(ex, 200, Map.of("username", u.username, "role", u.role));
+                return;
+            }
+            if ("DELETE".equals(method) && path.startsWith("/api/users/")) {
+                requireAdmin(session);
+                String targetUser = path.substring("/api/users/".length());
+                boolean deleted = authService.deleteUser(targetUser, session.username);
+                sendJson(ex, 200, Map.of("deleted", deleted));
+                return;
+            }
+
+            // Dashboard summary
+            if ("GET".equals(method) && "/api/dashboard".equals(path)) {
+                List<PlatformModels.DataSourceConfig> dss = store.listDataSources();
+                List<PlatformModels.SyncTaskConfig> tasks = store.listTasks();
+                long srcCount = dss.stream().filter(d -> !"starrocks".equalsIgnoreCase(d.type)).count();
+                long sinkCount = dss.size();
+                sendJson(
+                        ex,
+                        200,
+                        Map.of(
+                                "engineVersion", "Realtime Sync Engine",
+                                "totalDataSources", dss.size(),
+                                "damengSources", srcCount,
+                                "starrocksSinks", sinkCount,
+                                "totalTasks", tasks.size(),
+                                "runningTasks", taskRunnerService.countRunningTasks(),
+                                "currentUser", session.username));
+                return;
+            }
+
+            // Global live logs
+            if ("GET".equals(method) && "/api/logs/recent".equals(path)) {
+                sendJson(ex, 200, Map.of("logs", taskRunnerService.getGlobalLogs()));
+                return;
+            }
+
+            // DataSources CRUD & Diagnostics & Metadata
+            if ("GET".equals(method) && "/api/datasources".equals(path)) {
+                List<Map<String, Object>> safeList = new ArrayList<>();
+                for (PlatformModels.DataSourceConfig ds : store.listDataSources()) {
+                    safeList.add(maskDataSource(ds));
+                }
+                sendJson(ex, 200, safeList);
+                return;
+            }
+            if ("POST".equals(method) && "/api/datasources".equals(path)) {
+                requireAdmin(session);
+                PlatformModels.DataSourceConfig ds = readJson(ex, PlatformModels.DataSourceConfig.class);
+                DiagnosticService.validateDataSourceConfig(ds);
+                PlatformModels.DataSourceConfig saved = store.saveDataSource(ds);
+                auditResource = "/api/datasources/" + saved.id;
+                sendJson(ex, 200, maskDataSource(saved));
+                return;
+            }
+            if ("POST".equals(method) && "/api/datasources/test".equals(path)) {
+                requireAdmin(session);
+                PlatformModels.DataSourceConfig req = readJson(ex, PlatformModels.DataSourceConfig.class);
+                if (req.id != null && !req.id.isBlank()) {
+                    PlatformModels.DataSourceConfig existing = store.findDataSource(req.id);
+                    if (existing != null) {
+                        if (req.host == null || req.host.isBlank()) {
+                            req = existing;
+                        } else if (req.password == null || req.password.isEmpty() || "******".equals(req.password)) {
+                            req.password = existing.password;
+                        }
+                    }
+                }
+                DiagnosticService.validateDataSourceConfig(req);
+                DiagnosticService.DiagnosticReport report = diagnosticService.checkDataSource(req);
+                sendJson(ex, 200, report);
+                return;
+            }
+            if (path.startsWith("/api/datasources/")) {
+                String rest = path.substring("/api/datasources/".length());
+                String[] parts = rest.split("/");
+                String dsId = parts[0];
+
+                if (parts.length == 1 && "PUT".equals(method)) {
+                    requireAdmin(session);
+                    PlatformModels.DataSourceConfig ds = readJson(ex, PlatformModels.DataSourceConfig.class);
+                    ds.id = dsId;
+                    DiagnosticService.validateDataSourceConfig(ds);
+                    sendJson(ex, 200, maskDataSource(store.saveDataSource(ds)));
+                    return;
+                }
+                if (parts.length == 1 && "DELETE".equals(method)) {
+                    requireAdmin(session);
+                    sendJson(ex, 200, Map.of("deleted", store.deleteDataSource(dsId)));
+                    return;
+                }
+                if (parts.length == 2 && "tables".equals(parts[1]) && "GET".equals(method)) {
+                    PlatformModels.DataSourceConfig ds = requireDataSource(dsId);
+                    sendJson(ex, 200, diagnosticService.listTables(ds));
+                    return;
+                }
+                if (parts.length == 2 && "columns".equals(parts[1]) && "GET".equals(method)) {
+                    var query = parseQuery(ex.getRequestURI().getRawQuery());
+                    String table = query.get("table");
+                    if (table == null || table.isBlank()) throw new IllegalArgumentException("缺少源表");
+                    sendJson(ex, 200, parity.columns(requireDataSource(dsId), table));
+                    return;
+                }
+                if (parts.length == 2 && "databases".equals(parts[1]) && "GET".equals(method)) {
+                    PlatformModels.DataSourceConfig ds = requireDataSource(dsId);
+                    sendJson(ex, 200, diagnosticService.listTargetNamespaces(ds));
+                    return;
+                }
+                if (parts.length == 2 && "databases".equals(parts[1]) && "POST".equals(method)) {
+                    requireAdmin(session);
+                    PlatformModels.DataSourceConfig ds = requireDataSource(dsId);
+                    Map<String, String> body = readJson(ex, new TypeReference<>() {
+                    });
+                    diagnosticService.createTargetNamespace(ds, body.get("database"));
+                    sendJson(ex, 200, Map.of("ok", true));
+                    return;
+                }
+                if (parts.length == 2 && "preview".equals(parts[1]) && "GET".equals(method)) {
+                    PlatformModels.DataSourceConfig ds = requireDataSource(dsId);
+                    Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+                    sendJson(
+                            ex,
+                            200,
+                            diagnosticService.previewTargetTable(
+                                    ds,
+                                    q.getOrDefault("database", ""),
+                                    q.getOrDefault("table", "")));
+                    return;
+                }
+            }
+
+            // Tasks CRUD, YAML preview, Start/Stop/Logs
+            if ("GET".equals(method) && "/api/tasks".equals(path)) {
+                List<Map<String, Object>> result = new ArrayList<>();
+                for (PlatformModels.SyncTaskConfig t : store.listTasks()) {
+                    result.add(enrichTask(t));
+                }
+                sendJson(ex, 200, result);
+                return;
+            }
+            if ("POST".equals(method) && "/api/tasks".equals(path)) {
+                PlatformModels.SyncTaskConfig t = readJson(ex, PlatformModels.SyncTaskConfig.class);
+                var saved = store.saveTask(t);
+                auditResource = "/api/tasks/" + saved.id;
+                sendJson(ex, 200, enrichTask(saved));
+                return;
+            }
+            if ("POST".equals(method) && "/api/tasks/preview-yaml".equals(path)) {
+                PlatformModels.SyncTaskConfig t = readJson(ex, PlatformModels.SyncTaskConfig.class);
+                PlatformModels.DataSourceConfig src = requireDataSource(t.sourceId);
+                PlatformModels.DataSourceConfig sink = requireDataSource(t.sinkId);
+                String yaml = PipelineYamlBuilder.buildYaml(src, sink, t);
+                sendJson(ex, 200, Map.of("yaml", yaml));
+                return;
+            }
+            if (path.startsWith("/api/tasks/")) {
+                String rest = path.substring("/api/tasks/".length());
+                String[] parts = rest.split("/");
+                String taskId = parts[0];
+
+                if (parts.length == 1 && "PUT".equals(method)) {
+                    PlatformModels.SyncTaskConfig t = readJson(ex, PlatformModels.SyncTaskConfig.class);
+                    t.id = taskId;
+                    sendJson(ex, 200, enrichTask(store.saveTask(t)));
+                    return;
+                }
+                if (parts.length == 1 && "DELETE".equals(method)) {
+                    requireAdmin(session);
+                    taskRunnerService.removeTask(taskId);
+                    sendJson(ex, 200, Map.of("deleted", store.deleteTask(taskId)));
+                    return;
+                }
+                if (parts.length == 2 && "start".equals(parts[1]) && "POST".equals(method)) {
+                    sendJson(ex, 200, taskRunnerService.startTask(taskId));
+                    return;
+                }
+                if (parts.length == 2 && "stop".equals(parts[1]) && "POST".equals(method)) {
+                    sendJson(ex, 200, taskRunnerService.stopTask(taskId));
+                    return;
+                }
+                if (parts.length == 2 && "POST".equals(method)
+                        && ("parity".equals(parts[1]) || "heal".equals(parts[1]))) {
+                    boolean heal = "heal".equals(parts[1]);
+                    if (heal) requireAdmin(session);
+                    var request = readJson(ex, ParityService.Request.class);
+                    if (request == null) throw new IllegalArgumentException("缺少对账参数");
+                    if (!paritySlots.tryAcquire()) {
+                        sendJson(ex, 429, Map.of("error", "已有对账请求正在处理，请稍后重试"));
+                        return;
+                    }
+                    try {
+                        if (heal) {
+                            Object result;
+                            synchronized (taskRunnerService) {
+                                var task = requireTask(taskId);
+                                var sink = requireDataSource(task.sinkId);
+                                for (var candidate : store.listTasks()) {
+                                    if (!task.sinkId.equals(candidate.sinkId)) continue;
+                                    String status = String.valueOf(
+                                            taskRunnerService.getRuntimeStatus(candidate.id).get("status"));
+                                    if (Set.of("STARTING", "RUNNING", "STOPPING").contains(status)) {
+                                        throw new IllegalArgumentException("请先确认写入该目标数据源的同步作业已停止");
+                                    }
+                                }
+                                result = parity.repair(requireDataSource(task.sourceId), sink, task, request);
+                            }
+                            sendJson(ex, 200, result);
+                        } else {
+                            var task = requireTask(taskId);
+                            sendJson(ex, 200, parity.check(requireDataSource(task.sourceId),
+                                    requireDataSource(task.sinkId), task, request));
+                        }
+                    } finally {
+                        paritySlots.release();
+                    }
+                    return;
+                }
+                if (parts.length == 2 && "logs".equals(parts[1]) && "GET".equals(method)) {
+                    sendJson(ex, 200, taskRunnerService.getRuntimeStatus(taskId));
+                    return;
+                }
+                if (parts.length == 2 && "clone".equals(parts[1]) && "POST".equals(method)) {
+                    PlatformModels.SyncTaskConfig template = store.findTask(taskId);
+                    if (template == null) {
+                        throw new IllegalArgumentException("模板任务不存在: " + taskId);
+                    }
+                    Map<String, String> body = readJson(ex, new TypeReference<>() {
+                    });
+                    PlatformModels.SyncTaskConfig cloned = cloneTaskForCity(template, body);
+                    requireDataSource(cloned.sourceId);
+                    requireDataSource(cloned.sinkId);
+                    var saved = store.saveTask(cloned);
+                    auditResource = path + " -> /api/tasks/" + saved.id;
+                    sendJson(ex, 200, enrichTask(saved));
+                    return;
+                }
+            }
+
+            sendJson(ex, 404, Map.of("error", "API endpoint not found: " + method + " " + path));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            sendJson(ex, 400, Map.of("error", e.getMessage()));
+        } catch (SecurityException e) {
+            sendJson(ex, 403, Map.of("error", e.getMessage()));
+        } catch (Throwable e) {
+            LOG.error("API error on {} {}", method, path, e);
+            sendJson(ex, 500, Map.of("error", e.getMessage() == null ? e.toString() : e.getMessage()));
+        } finally {
+            if (!"GET".equals(method) || "/api/config/backup".equals(path) || "/api/audit/export".equals(auditResource)) {
+                try {
+                    auditLog.append(new AuditLog.Entry(
+                            System.currentTimeMillis(), auditUser, ex.getRemoteAddress().getAddress().getHostAddress(),
+                            method, auditResource, ex.getResponseCode()));
+                } catch (IOException e) {
+                    LOG.error("Unable to persist audit entry", e);
+                }
+            }
+        }
+    }
+
+    /**
+     * 基于已有任务模板一键克隆出新地市的同步任务（复用全套表清单、主键映射、Transform 规则与调优参数，仅替换源库与地市标识）。
+     */
+    private PlatformModels.SyncTaskConfig cloneTaskForCity(
+            PlatformModels.SyncTaskConfig tpl, Map<String, String> overrides) {
+        PlatformModels.SyncTaskConfig copy = new PlatformModels.SyncTaskConfig();
+        copy.id = null; // 让 store.saveTask 生成全新任务 ID
+        String newCityVal = overrides.getOrDefault("cityTagValue", "").trim();
+        String newName = overrides.getOrDefault("name", "").trim();
+        copy.name = !newName.isEmpty()
+                ? newName
+                : tpl.name + (newCityVal.isEmpty() ? " (副本)" : " [" + newCityVal + "]");
+        String newSourceId = overrides.getOrDefault("sourceId", "").trim();
+        copy.sourceId = !newSourceId.isEmpty() ? newSourceId : tpl.sourceId;
+        String newSinkId = overrides.getOrDefault("sinkId", "").trim();
+        copy.sinkId = !newSinkId.isEmpty() ? newSinkId : tpl.sinkId;
+        copy.tables = tpl.tables == null ? new ArrayList<>() : new ArrayList<>(tpl.tables);
+        String newTargetDb = overrides.getOrDefault("targetDatabase", "").trim();
+        copy.targetDatabase = !newTargetDb.isEmpty() ? newTargetDb : tpl.targetDatabase;
+        if (overrides.containsKey("tablePrefix") && !overrides.get("tablePrefix").trim().isEmpty()) {
+            copy.tablePrefix = overrides.get("tablePrefix").trim();
+        } else {
+            copy.tablePrefix = tpl.tablePrefix;
+        }
+        copy.lowerCaseTableName = tpl.lowerCaseTableName;
+        copy.dlqEnabled = tpl.dlqEnabled;
+        copy.tableColumns = tpl.tableColumns == null ? new LinkedHashMap<>()
+                : new LinkedHashMap<>(tpl.tableColumns);
+        copy.customMappings = tpl.customMappings == null
+                ? new LinkedHashMap<>()
+                : new LinkedHashMap<>(tpl.customMappings);
+        String newStartupMode = overrides.getOrDefault("startupMode", "").trim();
+        copy.startupMode = !newStartupMode.isEmpty() ? newStartupMode : tpl.startupMode;
+        copy.specificScn = tpl.specificScn;
+        copy.pollIntervalMs = tpl.pollIntervalMs;
+        copy.schemaChangeEnabled = tpl.schemaChangeEnabled;
+        copy.parallelism = tpl.parallelism;
+        copy.replicationNum = tpl.replicationNum;
+        copy.flushIntervalMs = tpl.flushIntervalMs;
+        copy.snapshotChunkSize = tpl.snapshotChunkSize;
+        copy.snapshotChunkSleepMs = tpl.snapshotChunkSleepMs;
+        copy.sinkBatchSize = tpl.sinkBatchSize;
+        copy.autoCreateTable = tpl.autoCreateTable;
+        copy.ignoreDropColumn = tpl.ignoreDropColumn;
+        copy.cityTagColumn = tpl.cityTagColumn;
+        copy.cityTagValue = !newCityVal.isEmpty() ? newCityVal : tpl.cityTagValue;
+        copy.cityNameColumn = tpl.cityNameColumn;
+        String newCityNameVal = overrides.getOrDefault("cityNameValue", "").trim();
+        copy.cityNameValue = !newCityNameVal.isEmpty() ? newCityNameVal : tpl.cityNameValue;
+        copy.appendCityTagToPrimaryKey = tpl.appendCityTagToPrimaryKey;
+        copy.customProjection = tpl.customProjection;
+        copy.rowFilter = tpl.rowFilter;
+        copy.tablePrimaryKeys = new LinkedHashMap<>();
+        if (tpl.tablePrimaryKeys != null) {
+            for (Map.Entry<String, List<String>> e : tpl.tablePrimaryKeys.entrySet()) {
+                copy.tablePrimaryKeys.put(e.getKey(), new ArrayList<>(e.getValue()));
+            }
+        }
+        copy.remoteFlinkCluster = tpl.remoteFlinkCluster;
+        return copy;
+    }
+
+    private Map<String, Object> enrichTask(PlatformModels.SyncTaskConfig t) {
+        Map<String, Object> map = mapper.convertValue(t, new TypeReference<>() {
+        });
+        Map<String, Object> rt = taskRunnerService.getRuntimeStatus(t.id);
+        map.put("runtime", rt);
+        PlatformModels.DataSourceConfig src = store.findDataSource(t.sourceId);
+        PlatformModels.DataSourceConfig sink = store.findDataSource(t.sinkId);
+        map.put("sourceName", src != null ? src.name : t.sourceId);
+        map.put("sinkName", sink != null ? sink.name : t.sinkId);
+        return map;
+    }
+
+    private Map<String, Object> maskDataSource(PlatformModels.DataSourceConfig ds) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", ds.id);
+        m.put("name", ds.name);
+        m.put("type", ds.type);
+        m.put("host", ds.host);
+        m.put("port", ds.port);
+        m.put("loadUrl", ds.loadUrl);
+        m.put("databaseName", ds.databaseName);
+        m.put("username", ds.username);
+        m.put("password", ds.password != null && !ds.password.isEmpty() ? "******" : "");
+        m.put("description", ds.description);
+        m.put("updatedAt", ds.updatedAt);
+        return m;
+    }
+
+    private PlatformModels.SyncTaskConfig requireTask(String id) {
+        var task = store.findTask(id);
+        if (task == null) {
+            throw new IllegalArgumentException("任务不存在: " + id);
+        }
+        return task;
+    }
+
+    private PlatformModels.DataSourceConfig requireDataSource(String id) {
+        PlatformModels.DataSourceConfig ds = store.findDataSource(id);
+        if (ds == null) {
+            throw new IllegalArgumentException("数据源不存在: " + id);
+        }
+        return ds;
+    }
+
+    private void requireAdmin(AuthService.SessionInfo session) {
+        if (!"ADMIN".equalsIgnoreCase(session.role)) {
+            throw new SecurityException("需要管理员权限");
+        }
+    }
+
+    private String extractBearerToken(HttpExchange ex) {
+        String auth = ex.getRequestHeaders().getFirst("Authorization");
+        if (auth != null && auth.startsWith("Bearer ")) {
+            return auth.substring(7).trim();
+        }
+        return null;
+    }
+
+    private static final int MAX_BODY_BYTES = 1024 * 1024; // 限制单次请求体最大 1MB 防 DoS
+
+    private byte[] readBoundedBody(HttpExchange ex) throws IOException {
+        return readBoundedBody(ex, MAX_BODY_BYTES);
+    }
+
+    private byte[] readBoundedBody(HttpExchange ex, int limit) throws IOException {
+        try (InputStream is = ex.getRequestBody()) {
+            byte[] buf = is.readNBytes(limit + 1);
+            if (buf.length > limit) {
+                throw new IllegalArgumentException("请求体超过最大限制 (" + (limit / MAX_BODY_BYTES) + " MB)");
+            }
+            return buf;
+        }
+    }
+
+    private <T> T readJson(HttpExchange ex, Class<T> clazz) throws IOException {
+        return mapper.readValue(readBoundedBody(ex), clazz);
+    }
+
+    private <T> T readJson(HttpExchange ex, TypeReference<T> ref) throws IOException {
+        return mapper.readValue(readBoundedBody(ex), ref);
+    }
+
+    private void sendJson(HttpExchange ex, int status, Object payload) throws IOException {
+        ex.getResponseHeaders().set("Cache-Control", "no-store");
+        byte[] bytes = mapper.writeValueAsBytes(payload);
+        sendBytes(ex, status, bytes, "application/json; charset=utf-8");
+    }
+
+    private void sendText(HttpExchange ex, int status, String text, String contentType)
+            throws IOException {
+        sendBytes(ex, status, text.getBytes(StandardCharsets.UTF_8), contentType);
+    }
+
+    private void sendBytes(HttpExchange ex, int status, byte[] bytes, String contentType)
+            throws IOException {
+        addSecurityHeaders(ex);
+        ex.getResponseHeaders().set("Content-Type", contentType);
+        ex.sendResponseHeaders(status, bytes.length);
+        try (OutputStream os = ex.getResponseBody()) {
+            os.write(bytes);
+        }
+    }
+
+    private void addSecurityHeaders(HttpExchange ex) {
+        ex.getResponseHeaders().set("X-Content-Type-Options", "nosniff");
+        ex.getResponseHeaders().set("X-Frame-Options", "DENY");
+        ex.getResponseHeaders().set("Referrer-Policy", "no-referrer");
+        ex.getResponseHeaders()
+                .set(
+                        "Content-Security-Policy",
+                        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'");
+    }
+
+    private void addCorsHeaders(HttpExchange ex) {
+        String allowedOrigin = System.getenv("CDC_ALLOWED_ORIGIN");
+        if (allowedOrigin != null && !allowedOrigin.isBlank()) {
+            ex.getResponseHeaders().set("Access-Control-Allow-Origin", allowedOrigin.trim());
+            ex.getResponseHeaders().set("Vary", "Origin");
+            ex.getResponseHeaders().set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+            ex.getResponseHeaders().set("Access-Control-Allow-Headers", "Content-Type, Authorization");
+        }
+    }
+
+    private static Map<String, String> parseQuery(String rawQuery) {
+        Map<String, String> map = new LinkedHashMap<>();
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return map;
+        }
+        for (String pair : rawQuery.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0) {
+                String k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8);
+                String v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+                map.put(k, v);
+            }
+        }
+        return map;
+    }
+
+    private static String contentTypeFor(String path) {
+        if (path.endsWith(".html"))
+            return "text/html; charset=utf-8";
+        if (path.endsWith(".css"))
+            return "text/css; charset=utf-8";
+        if (path.endsWith(".js"))
+            return "application/javascript; charset=utf-8";
+        if (path.endsWith(".svg"))
+            return "image/svg+xml";
+        if (path.endsWith(".png"))
+            return "image/png";
+        if (path.endsWith(".jpg") || path.endsWith(".jpeg"))
+            return "image/jpeg";
+        if (path.endsWith(".webp"))
+            return "image/webp";
+        if (path.endsWith(".json"))
+            return "application/json; charset=utf-8";
+        return "application/octet-stream";
+    }
+}

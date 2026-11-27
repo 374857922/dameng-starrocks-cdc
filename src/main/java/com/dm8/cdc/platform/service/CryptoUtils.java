@@ -1,0 +1,123 @@
+package com.dm8.cdc.platform.service;
+
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.security.MessageDigest;
+import java.security.SecureRandom;
+import java.util.Base64;
+
+/**
+ * 本地敏感凭据加解密工具（AES-256-GCM 认证加密）。
+ *
+ * <p>密钥管理策略：
+ * <ol>
+ *   <li>优先读取环境变量 {@code CDC_MASTER_KEY}（通过 SHA-256 派生为 256-bit 密钥），适合生产环境由 KMS/容器 Secret 注入。
+ *   <li>若未设置环境变量，则在数据目录自动生成随机 256-bit 密钥文件 {@code .master.key} 并持久化复用。
+ *   <li>密文统一使用 {@code ENC(v1:...)} 前缀标识，兼容历史明文配置的平滑自动升级。
+ * </ol>
+ */
+public class CryptoUtils {
+
+    private static final String PREFIX = "ENC(v1:";
+    private static final String SUFFIX = ")";
+    private static final int GCM_IV_BYTES = 12;
+    private static final int GCM_TAG_BITS = 128;
+
+    private final SecretKeySpec secretKey;
+    private final SecureRandom random = new SecureRandom();
+
+    public CryptoUtils(File dataDir) {
+        this.secretKey = new SecretKeySpec(loadOrCreateKeyBytes(dataDir), "AES");
+    }
+
+    private byte[] loadOrCreateKeyBytes(File dataDir) {
+        String envKey = System.getenv("CDC_MASTER_KEY");
+        if (envKey != null && !envKey.isBlank()) {
+            return sha256(envKey.getBytes(StandardCharsets.UTF_8));
+        }
+        File keyFile = new File(dataDir, ".master.key");
+        try {
+            if (keyFile.exists()) {
+                String b64 = Files.readString(keyFile.toPath(), StandardCharsets.UTF_8).trim();
+                byte[] decoded = Base64.getDecoder().decode(b64);
+                if (decoded.length == 32) {
+                    return decoded;
+                }
+            }
+            byte[] key = new byte[32];
+            random.nextBytes(key);
+            Files.writeString(
+                    keyFile.toPath(),
+                    Base64.getEncoder().encodeToString(key),
+                    StandardCharsets.UTF_8);
+            // 尽量收紧本地密钥文件权限
+            keyFile.setReadable(false, false);
+            keyFile.setReadable(true, true);
+            keyFile.setWritable(false, false);
+            keyFile.setWritable(true, true);
+            return key;
+        } catch (IOException e) {
+            throw new IllegalStateException("无法初始化本地加密主密钥文件: " + keyFile, e);
+        }
+    }
+
+    public String encrypt(String plaintext) {
+        if (plaintext == null || plaintext.isEmpty()) {
+            return plaintext;
+        }
+        if (isEncrypted(plaintext)) {
+            return plaintext;
+        }
+        try {
+            byte[] iv = new byte[GCM_IV_BYTES];
+            random.nextBytes(iv);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            byte[] ct = cipher.doFinal(plaintext.getBytes(StandardCharsets.UTF_8));
+
+            byte[] combined = new byte[iv.length + ct.length];
+            System.arraycopy(iv, 0, combined, 0, iv.length);
+            System.arraycopy(ct, 0, combined, iv.length, ct.length);
+            return PREFIX + Base64.getEncoder().encodeToString(combined) + SUFFIX;
+        } catch (Exception e) {
+            throw new IllegalStateException("凭据加密失败", e);
+        }
+    }
+
+    public String decrypt(String value) {
+        if (value == null || value.isEmpty() || !isEncrypted(value)) {
+            return value;
+        }
+        try {
+            String b64 = value.substring(PREFIX.length(), value.length() - SUFFIX.length());
+            byte[] combined = Base64.getDecoder().decode(b64);
+            byte[] iv = new byte[GCM_IV_BYTES];
+            byte[] ct = new byte[combined.length - GCM_IV_BYTES];
+            System.arraycopy(combined, 0, iv, 0, GCM_IV_BYTES);
+            System.arraycopy(combined, GCM_IV_BYTES, ct, 0, ct.length);
+
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
+            return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            throw new IllegalStateException("凭据解密失败（请确认 CDC_MASTER_KEY 或 .master.key 一致）", e);
+        }
+    }
+
+    public static boolean isEncrypted(String value) {
+        return value != null && value.startsWith(PREFIX) && value.endsWith(SUFFIX);
+    }
+
+    private static byte[] sha256(byte[] input) {
+        try {
+            return MessageDigest.getInstance("SHA-256").digest(input);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+}

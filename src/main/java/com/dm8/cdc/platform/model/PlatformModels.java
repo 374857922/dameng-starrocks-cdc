@@ -1,0 +1,92 @@
+package com.dm8.cdc.platform.model;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+/** Persistent and API data transfer models for the Flink CDC Web Management Platform. */
+public final class PlatformModels {
+
+    private PlatformModels() {}
+
+    public static class UserAccount {
+        public String username;
+        public String displayName;
+        public String role; // ADMIN, OPERATOR
+        public String salt;
+        public String passwordHash;
+        public long createdAt;
+    }
+
+    public static class DataSourceConfig {
+        public String id;
+        public String name;
+        public String type; // "dameng" | "starrocks"
+        public String host;
+        public int port;
+        public String loadUrl; // StarRocks Stream Load HTTP endpoint (e.g. 127.0.0.1:8040)
+        public String databaseName; // DM8 database name (default DAMENG)
+        public String username;
+        public String password;
+        public String description;
+        public long updatedAt;
+    }
+
+    public static class SyncTaskConfig {
+        public String id;
+        public String name;
+        public String sourceId;
+        public String sinkId;
+        public List<String> tables = new ArrayList<>();
+        public String targetDatabase;
+        public String tablePrefix = "";
+        public boolean lowerCaseTableName = true;
+        public Map<String, String> customMappings = new LinkedHashMap<>();
+        public Map<String, Map<String, String>> tableColumns = new LinkedHashMap<>();
+        public boolean dlqEnabled;
+        public String startupMode = "initial"; // initial, latest-offset, specific-offset
+        public long specificScn = -1L;
+        public long pollIntervalMs = 1000L;
+        public boolean schemaChangeEnabled = true;
+        public int parallelism = 1;
+        public int replicationNum = 1;
+        public long flushIntervalMs = 2000L;
+        /** 达梦 8 大表全量快照主键分片大小（默认 10 万行/片，0 表示关闭分片） */
+        public int snapshotChunkSize = 100000;
+        /** 达梦 8 全量快照每片之间的柔和休眠限速（毫秒，0=不限速；白天补跑建议 200~500 防打爆省厅库） */
+        public long snapshotChunkSleepMs = 0L;
+        /** 通用 JDBC 目标库每批提交条数（默认 1000，省厅大并发建议 1000~2000 减少 COMMIT 刷盘） */
+        public int sinkBatchSize = 1000;
+        /** 通用 JDBC 目标库是否自动建表（省厅已提前建好 LIST 分区表时建议关闭） */
+        public boolean autoCreateTable = true;
+        /** 通用 JDBC 安全演进模式：自动拦截 DROP COLUMN，防止单地市删列破坏全省汇总表 */
+        public boolean ignoreDropColumn = true;
+        /** 省级汇聚：注入或改写的地市编码列名（如 CITY_CODE） */
+        public String cityTagColumn = "";
+        /** 省级汇聚：地市编码常量值（如 440100） */
+        public String cityTagValue = "";
+        /** 省级汇聚：可选地市名称列名（如 CITY_NAME） */
+        public String cityNameColumn = "";
+        /** 省级汇聚：可选地市名称常量值（如 广州市） */
+        public String cityNameValue = "";
+        /** 是否自动将地市编码并入每张表的联合主键（防止 13 地市主键冲突） */
+        public boolean appendCityTagToPrimaryKey = true;
+        /** 可选：自定义 Flink CDC SQL 投影改写表达式（如 *, UPPER(STATUS) AS STATUS） */
+        public String customProjection = "";
+        /** 可选：Flink CDC 行过滤表达式（如 DEL_FLAG <> '1'） */
+        public String rowFilter = "";
+        /** 选表时采集的源表主键映射（SCHEMA.TABLE -> 主键列清单），用于自动生成联合主键 */
+        public Map<String, List<String>> tablePrimaryKeys = new LinkedHashMap<>();
+        public String remoteFlinkCluster = ""; // blank = built-in MiniCluster
+        public String generatedYaml;
+        public long createdAt;
+        public long updatedAt;
+    }
+
+    public static class PlatformState {
+        public List<UserAccount> users = new ArrayList<>();
+        public List<DataSourceConfig> dataSources = new ArrayList<>();
+        public List<SyncTaskConfig> tasks = new ArrayList<>();
+    }
+}
