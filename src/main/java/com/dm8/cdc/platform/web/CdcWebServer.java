@@ -107,10 +107,7 @@ public class CdcWebServer {
                         new Thread(
                                 () -> {
                                     LOG.info("Shutting down CDC Web Platform...");
-                                    quality.close();
-                                    taskRunnerService.shutdownAll();
-                                    if (server != null) server.stop(1);
-                                    closeWorkerDispatch();
+                                    stop();
                                 }));
 
         this.server.start();
@@ -122,14 +119,12 @@ public class CdcWebServer {
         LOG.info("======================================================================");
     }
 
-    private void closeWorkerDispatch(){if(workers!=null)try{workers.close();}catch(IOException e){LOG.warn("Cannot close worker ledger",e);}}
+    private void closeWorkerDispatch(){if(workers!=null&&taskRunnerService.embeddedExecutionsStopped())try{workers.close();}catch(IOException e){LOG.warn("Cannot close worker ledger",e);}}
 
     public void stop() {
+        if (server != null) server.stop(1);
         quality.close();
         taskRunnerService.shutdownAll();
-        if (server != null) {
-            server.stop(1);
-        }
         closeWorkerDispatch();
     }
 

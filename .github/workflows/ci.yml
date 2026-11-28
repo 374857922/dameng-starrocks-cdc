@@ -40,6 +40,13 @@ jobs:
       - name: Build and test platform and isolated worker
         run: mvn -B -ntp clean verify
 
+      - name: Validate console JavaScript and packaged deployment processes
+        shell: bash
+        run: |
+          node --check src/main/resources/static/app.js
+          bash -n deploy/start.sh
+          python deploy/smoke-test.py
+
       - name: Check packaged outputs and test reports
         shell: pwsh
         run: |

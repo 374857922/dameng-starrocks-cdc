@@ -22,6 +22,7 @@ public final class WorkerServer implements AutoCloseable {
     private final HttpServer server;
     private final ExecutorService executor=Executors.newFixedThreadPool(8);
     private final ObjectMapper json=new ObjectMapper();
+    private boolean closed;
 
     public WorkerServer(Path dir,int port) throws IOException {
         this(dir,port,System.getenv("CDC_WORKER_ID"),System.getenv("CDC_WORKER_TOKEN"),
@@ -132,6 +133,9 @@ public final class WorkerServer implements AutoCloseable {
         }
     }
     @Override public synchronized void close() throws IOException{
-        server.stop(0);executor.shutdownNow();runner.shutdownAll();ledger.close();
+        if(closed)return;closed=true;
+        server.stop(0);executor.shutdownNow();runner.shutdownAll();
+        // If a local Flink writer has not stopped, hold the OS lock until this JVM actually exits.
+        if(runner.embeddedExecutionsStopped())ledger.close();
     }
 }

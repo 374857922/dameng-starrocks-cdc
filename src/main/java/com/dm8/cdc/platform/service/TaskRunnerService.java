@@ -75,6 +75,7 @@ public class TaskRunnerService {
     private final DiagnosticService diagnosticService;
     private final Path checkpointRoot;
     private WorkerDispatch workers;
+    private volatile boolean closing;
     public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
     public boolean workerPinned(String taskId){return workers!=null&&workers.pinned(taskId);}
     public synchronized void requirePlacementChangeAllowed(PlatformModels.SyncTaskConfig task){
@@ -95,6 +96,7 @@ public class TaskRunnerService {
         public volatile String errorMessage;
         public volatile JobClient jobClient;
         public volatile boolean launcherFinished;
+        public boolean embedded=true;
         /** 防止任务处于 STARTING 阶段被用户停止时发生启停竞态导致孤儿作业 */
         public final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -176,6 +178,7 @@ public class TaskRunnerService {
     }
 
     public synchronized Map<String, Object> startTask(String taskId) throws Exception {
+        if(closing)throw new IllegalStateException("Runtime is shutting down");
         checkpointDirectory(taskId);
         PlatformModels.SyncTaskConfig task = store.findTask(taskId);
         if (task == null) {
@@ -280,6 +283,7 @@ public class TaskRunnerService {
 
         if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,"PENDING");
         RunningTask rt = new RunningTask(taskId);
+        rt.embedded=remote==null;
         runningTasks.put(taskId, rt);
         if (remote != null) {
             rt.appendLog("[WARN] 远程 Flink 集群的检查点保留与恢复不由控制台托管，停止后再次启动按启动模式 "
@@ -729,9 +733,15 @@ public class TaskRunnerService {
         return cnt;
     }
 
-    public void shutdownAll() {
+    public synchronized void shutdownAll() {
+        closing=true;
         for (String id : new ArrayList<>(runningTasks.keySet())) {
             stopTask(id);
         }
+    }
+
+    /** Keep the process lock if a local writer has not confirmed termination. */
+    public boolean embeddedExecutionsStopped(){
+        return runningTasks.values().stream().noneMatch(rt->rt.embedded&&(!rt.launcherFinished||isActive(rt.status)));
     }
 }
