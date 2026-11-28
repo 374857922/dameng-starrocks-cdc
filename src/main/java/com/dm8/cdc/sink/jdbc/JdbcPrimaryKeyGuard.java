@@ -53,7 +53,7 @@ final class JdbcPrimaryKeyGuard {
     }
 
     static void requireMatch(Set<String> expected, Set<String> physical, int keyCount) throws SQLException {
-        if (expected.size() != keyCount || expected.contains(null) || !expected.equals(physical)) {
+        if (expected.size() != keyCount || expected.stream().anyMatch(java.util.Objects::isNull) || !expected.equals(physical)) {
             throw new SQLException("Target physical primary key does not match CDC schema; refusing unsafe JDBC writes");
         }
     }
