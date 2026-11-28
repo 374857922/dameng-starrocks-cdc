@@ -1093,6 +1093,8 @@ function openParity(id) {
     const task = state.tasks.find(item => item.id === id);
     state.parityTask = id;
     state.parityRun = null;
+    state.parityReport = null;
+    document.getElementById('export-parity').disabled = true;
     document.getElementById('parity-table').replaceChildren(...task.tables.map(table => new Option(table, table)));
     for (const id of ['parity-time-column', 'parity-from', 'parity-to']) {
         document.getElementById(id).value = '';
@@ -1132,6 +1134,8 @@ async function runParity(heal) {
     checkButton.disabled = true;
     healButton.disabled = true;
     state.parityRun = null;
+    state.parityReport = null;
+    document.getElementById('export-parity').disabled = true;
     result.textContent = heal ? '正在补数…' : '正在对账…';
     try {
         const data = await api('/api/tasks/' + encodeURIComponent(task) + (heal ? '/heal' : '/parity'),
@@ -1146,6 +1150,9 @@ async function runParity(heal) {
         const expected = Object.fromEntries(repairable.map(row => [row.key, row.expected]));
         state.parityRun = { task, scope: JSON.stringify(payload), keys, expected };
         healButton.disabled = keys.length === 0;
+        state.parityReport = { task, scope: payload, generatedAt: new Date().toISOString(),
+            ...data, keys: data.keys.map(({key, state}) => ({key, state})) };
+        document.getElementById('export-parity').disabled = false;
         const labels = { TARGET_ONLY: '仅目标存在', MISSING_TARGET: '目标缺失', DIFFERENT: '内容差异' };
         const details = data.keys.map(row => `${row.key}  ${labels[row.state]}`);
         const checksums = data.segments.map(segment => `${segment.firstKey} ～ ${segment.lastKey}
@@ -1153,7 +1160,7 @@ async function runParity(heal) {
   目标 ${segment.targetRows} 行  ${segment.targetChecksum}`);
         result.textContent = [`源 ${data.sourceRows} 行 · 目标 ${data.targetRows} 行 · 差异 ${data.differences} 条`,
             `目标缺失 ${data.missingTarget} · 仅目标存在 ${data.targetOnly} · 内容差异 ${data.changed}`,
-            data.differences > data.keys.length ? '仅展示前 500 个差异主键。' : '',
+            data.differences > data.keys.length ? '差异明细达到数量或主键长度预算，仅展示前部分记录。' : '',
             data.segmentsTruncated ? '分段详情达到上限；总计仍包含所有扫描行。' : '',
             '运行期间的结果仅供诊断，补数必须停写。', ...details, ...checksums].filter(Boolean).join('\n');
     } catch (error) {
@@ -1234,6 +1241,9 @@ document.addEventListener('click', e => {
             displayMapping();
             break;
         case 'open-parity': openParity(id); break;
+        case 'export-parity':
+            if (state.parityReport) downloadJson('datasyncpilot-parity-' + Date.now() + '.json', state.parityReport);
+            break;
         case 'check-parity': runParity(false).catch(error => showToast(error.message)); break;
         case 'heal-parity': runParity(true).catch(error => showToast(error.message)); break;
         case 'query-audit': queryAudit(false).catch(error => showToast(error.message)); break;

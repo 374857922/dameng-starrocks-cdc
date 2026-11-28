@@ -19,6 +19,9 @@ public final class ParityService {
     private static final int SEGMENT_SIZE = 10000;
     private static final int MAX_DIFFERENCES = 500;
     private static final int MAX_SEGMENTS = 10000;
+    // Bound returned key text independently of count; repair also repeats each key in the proof map.
+    private static final int MAX_DIFFERENCE_KEY_CHARS = 32768;
+    private static final int MAX_SEGMENT_KEY_CHARS = 262144;
     private static final int MAX_REPAIR_LOB = 4 * 1024 * 1024;
     private static final int MAX_REPAIR_ROW = 16 * 1024 * 1024;
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -59,7 +62,8 @@ public final class ParityService {
             long sourceRows = 0;
             long targetRows = 0;
             long failures = 0, missing = 0, extra = 0, changed = 0;
-            boolean truncated = false;
+            boolean truncated = false, differencesTruncated = false;
+            int differenceKeyChars = 0, segmentKeyChars = 0;
             for (Row src = left.next(), dst = right.next(); src != null || dst != null;) {
                 MessageDigest srcDigest = digest();
                 MessageDigest dstDigest = digest();
@@ -78,11 +82,13 @@ public final class ParityService {
                         if (!hasSrc) extra++;
                         else if (!hasDst) missing++;
                         else changed++;
-                        if (differences.size() < MAX_DIFFERENCES) {
+                        if (!differencesTruncated && differences.size() < MAX_DIFFERENCES
+                                && differenceKeyChars + lastKey.length() <= MAX_DIFFERENCE_KEY_CHARS) {
+                            differenceKeyChars += lastKey.length();
                             differences.add(new Difference(lastKey,
                                     !hasSrc ? "TARGET_ONLY" : !hasDst ? "MISSING_TARGET" : "DIFFERENT",
                                     hasSrc ? pair.proof(key, src, hasDst ? dst : null) : null));
-                        }
+                        } else differencesTruncated = true;
                     }
                     if (hasSrc) {
                         srcCount++;
@@ -97,7 +103,9 @@ public final class ParityService {
                 }
                 sourceRows += srcCount;
                 targetRows += dstCount;
-                if (segments.size() < MAX_SEGMENTS) {
+                if (!truncated && segments.size() < MAX_SEGMENTS
+                        && segmentKeyChars + firstKey.length() + lastKey.length() <= MAX_SEGMENT_KEY_CHARS) {
+                    segmentKeyChars += firstKey.length() + lastKey.length();
                     segments.add(new Segment(firstKey, lastKey, srcCount, dstCount,
                             HexFormat.of().formatHex(srcDigest.digest()), HexFormat.of().formatHex(dstDigest.digest())));
                 } else truncated = true;
@@ -250,8 +258,9 @@ public final class ParityService {
         } else if (value instanceof CharSequence text) {
             md.update((byte)1); md.update(text.toString().getBytes(StandardCharsets.UTF_8));
         } else {
-            if (value instanceof SQLXML || value instanceof java.sql.Array || value instanceof Struct
-                    || value instanceof Ref || value instanceof RowId) throw new IllegalArgumentException("不支持的对账字段类型");
+            if (!(value instanceof Number || value instanceof Boolean || value instanceof java.util.Date
+                    || value instanceof java.time.temporal.TemporalAccessor || value instanceof UUID))
+                throw new IllegalArgumentException("不支持的对账字段类型: " + value.getClass().getSimpleName());
             md.update((byte)3);
             String normalized = value instanceof Boolean bool ? (bool ? "1" : "0")
                     : value instanceof Double d && !Double.isFinite(d) ? d.toString()
@@ -360,9 +369,17 @@ public final class ParityService {
                         }
                         default -> {
                             value=rows.getObject(i+1);
-                            md.update(fieldHash(value));
-                            if (retain) values[i]=value;
-                            continue;
+                            if (value instanceof Clob clob) {
+                                try (var reader=clob.getCharacterStream()) { value=textHash(field,reader,retain,budget); }
+                                finally { clob.free(); }
+                            } else if (value instanceof Blob blob) {
+                                try (var in=blob.getBinaryStream()) { value=binaryHash(field,in,retain,budget); }
+                                finally { blob.free(); }
+                            } else {
+                                md.update(fieldHash(value));
+                                if (retain) values[i]=value;
+                                continue;
+                            }
                         }
                     }
                 } catch (IOException e) { throw new SQLException("大字段读取/补数预算失败",e); }
