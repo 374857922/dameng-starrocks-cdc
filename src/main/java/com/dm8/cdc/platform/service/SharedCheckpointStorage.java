@@ -83,6 +83,7 @@ final class SharedCheckpointStorage {
         }
     }
     private String binding(){return storeId+"\n"+root.toString();}
+    String identity(){try{return HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(binding().getBytes(StandardCharsets.UTF_8)));}catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}}
     private Path taskPath(String taskId){
         if(taskId==null||!taskId.matches("[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}"))
             throw new IllegalArgumentException("Invalid task ID");

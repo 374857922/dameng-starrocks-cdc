@@ -30,6 +30,9 @@ public final class WorkerServer implements AutoCloseable {
                 Integer.parseInt(System.getenv().getOrDefault("CDC_WORKER_CAPACITY","2")));
     }
     WorkerServer(Path dir,int port,String id,String token,int capacity) throws IOException {
+        this(dir,port,id,token,capacity,SharedCheckpointStorage.fromEnvironment());
+    }
+    WorkerServer(Path dir,int port,String id,String token,int capacity,SharedCheckpointStorage shared)throws IOException{
         this.id=id;this.token=token;this.capacity=capacity;this.dataDir=dir;
         if(id==null||!id.matches("[A-Za-z0-9_-]{1,64}")||"AUTO".equalsIgnoreCase(id)
                 ||token==null||!token.matches("[A-Za-z0-9_-]{32,256}")||capacity<1||capacity>32)
@@ -37,7 +40,7 @@ public final class WorkerServer implements AutoCloseable {
         ledger=new NodeLedger(dir.resolve("worker-executions.json"));
         try {
             store=new PlatformStore(dir.toFile(),UUID.randomUUID().toString());
-            runner=new TaskRunnerService(store,new DiagnosticService(),dir.resolve("checkpoints"));
+            runner=new TaskRunnerService(store,new DiagnosticService(),dir.resolve("checkpoints"),shared);
             server=HttpServer.create(new InetSocketAddress("127.0.0.1",port),0);
             server.setExecutor(executor);
             server.createContext("/worker/",this::handle);
@@ -58,7 +61,7 @@ public final class WorkerServer implements AutoCloseable {
                 try(var in=ex.getRequestBody()){body=in.readNBytes(1024*1024+1);}
                 if(body.length>1024*1024)throw new IllegalArgumentException("Request too large");
                 String path=ex.getRequestURI().getPath();
-                if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions(),"metrics",WorkerMetrics.snapshot(dataDir));
+                if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions(),"metrics",WorkerMetrics.snapshot(dataDir),"transferProtocol",1,"sharedStorageIdentity",runner.sharedStorageIdentity());
                 else if("/worker/start".equals(path))response=startTask(json.readValue(body,WorkerDispatch.StartRequest.class));
                 else if("/worker/seal".equals(path))response=seal(json.readValue(body,WorkerDispatch.SealRequest.class));
                 else if("/worker/adopt".equals(path))response=adopt(json.readValue(body,WorkerDispatch.AdoptRequest.class));

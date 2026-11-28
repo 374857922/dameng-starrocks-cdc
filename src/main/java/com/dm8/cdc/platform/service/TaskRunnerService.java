@@ -79,6 +79,7 @@ public class TaskRunnerService {
     private volatile boolean closing;
     public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
     public boolean workerPinned(String taskId){return workers!=null&&workers.pinned(taskId);}
+    String sharedStorageIdentity(){return sharedCheckpoints==null?"":sharedCheckpoints.identity();}
     synchronized SharedCheckpointStorage.TransferProof exportTransfer(String taskId,String fingerprint)throws IOException{
         if(sharedCheckpoints==null||!transferStopped(taskId))throw new IllegalStateException("Source must be stopped with shared checkpoints");
         var task=store.findTask(taskId);
@@ -142,10 +143,13 @@ public class TaskRunnerService {
     }
 
     public TaskRunnerService(PlatformStore store, DiagnosticService diagnosticService, Path checkpointRoot) {
+        this(store,diagnosticService,checkpointRoot,SharedCheckpointStorage.fromEnvironment());
+    }
+    TaskRunnerService(PlatformStore store,DiagnosticService diagnosticService,Path checkpointRoot,SharedCheckpointStorage shared){
         this.store = store;
         this.diagnosticService = diagnosticService;
         this.checkpointRoot = checkpointRoot.toAbsolutePath().normalize();
-        this.sharedCheckpoints=SharedCheckpointStorage.fromEnvironment();
+        this.sharedCheckpoints=shared;
         installLog4jRingBuffer();
     }
 

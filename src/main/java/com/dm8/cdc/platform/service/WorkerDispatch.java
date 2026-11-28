@@ -193,7 +193,14 @@ public final class WorkerDispatch implements AutoCloseable {
         var intent=ledger.get("migration:"+task);
         if(intent==null){
             if(!terminal(status(task)))throw new IllegalStateException("Source execution must be confirmed terminal");
-            if(!"ONLINE".equals(probe(target).status))throw new IllegalStateException("Destination worker is offline");
+            try{
+                var a=call(required(source.node()),"health",Map.of());var b=call(target,"health",Map.of());
+                Object identity=a.get("sharedStorageIdentity");
+                if(!Integer.valueOf(1).equals(a.get("transferProtocol"))||!Integer.valueOf(1).equals(b.get("transferProtocol"))
+                        ||!(identity instanceof String value)||!value.matches("[0-9a-f]{64}")||!identity.equals(b.get("sharedStorageIdentity")))
+                    throw new IllegalStateException("Workers must use matching shared checkpoint storage and transfer protocol");
+            }catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("Migration preflight interrupted",e);}
+            catch(IOException e){throw new IOException("Migration preflight failed; no intent created",e);}
             intent=new NodeLedger.Entry(destination,UUID.randomUUID().toString());
             ledger.put("migration:"+task,intent);
         }else if(!destination.equals(intent.node()))throw new IllegalStateException("Pending migration destination is immutable");

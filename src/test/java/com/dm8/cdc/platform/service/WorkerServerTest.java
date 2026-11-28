@@ -44,6 +44,10 @@ class WorkerServerTest {
             var status=post(server,"status",TOKEN,new WorkerDispatch.TaskRequest("task-1",attempt));
             assertEquals(200,status.statusCode());
             assertEquals("STOPPED",JSON.readTree(status.body()).get("status").asText());
+            String next=UUID.randomUUID().toString();
+            assertEquals(409,post(server,"start",TOKEN,new WorkerDispatch.StartRequest("task-1",next,null,null,null)).statusCode());
+            assertEquals(200,post(server,"start",TOKEN,new WorkerDispatch.StartRequest("task-1",next,null,null,null,attempt)).statusCode());
+            assertEquals(409,post(server,"start",TOKEN,req).statusCode());
         }
     }
 }

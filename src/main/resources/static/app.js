@@ -501,6 +501,7 @@ async function loadTasks(silent = false) {
                     ${tiDbDraft && !handoff?.confirmedAt && !running ? '' : running
                 ? `<button class="btn btn-danger btn-sm" data-action="stop-task" data-id="${esc(t.id)}" ${rt.status === 'STOPPING' ? 'disabled' : ''}>⏹ 停止</button>`
                 : `<button class="btn btn-secondary btn-sm" data-action="start-task" data-id="${esc(t.id)}">▶ 启动同步</button>`}
+                    ${state.user?.role==='ADMIN'&&t.postgresFencing&&t.workerNode==='AUTO'&&rt.workerNode&&(!running||rt.migrationState==='PENDING')?`<button class="btn btn-outline btn-sm" data-action="migrate-task" data-id="${esc(t.id)}">${rt.migrationState==='PENDING'?'重试迁移':'迁移节点'}</button>`:''}
                     <button class="btn btn-outline btn-sm" data-action="clone-task" data-id="${esc(t.id)}">📋 克隆</button>
                     ${tiDbDraft ? '' : `<button class="btn btn-outline btn-sm" data-action="yaml-task" data-id="${esc(t.id)}">📄 YAML</button>`}
                     ${state.dataSources.some(d => (d.id === t.sinkId && ['doris', ...NON_JDBC_SINKS].includes(d.type)) || (d.id === t.sourceId && ['oracle', 'mongodb', 'tidb', 'db2', 'vitess'].includes(d.type)))
@@ -534,6 +535,17 @@ async function loadTasks(silent = false) {
     }
 }
 
+async function migrateWorkerTask(id){
+    const rt=await api('/api/tasks/'+encodeURIComponent(id)+'/logs');
+    const nodes=await api('/api/workers');
+    const options=nodes.filter(n=>n.id!==rt.workerNode&&!n.maintenance&&n.status==='ONLINE').map(n=>n.id);
+    const destination=rt.migrationTarget||prompt('目标 Worker ID（在线候选：'+options.join(', ')+'）');
+    if(!destination)return;
+    if(!confirm('迁移会永久封存原节点任务；仅允许已停止、共享检查点一致的 PostgreSQL 隔离任务。失败只能重试原目标，不会自动回退。继续？'))return;
+    const result=await api('/api/tasks/'+encodeURIComponent(id)+'/migrate',{method:'POST',body:JSON.stringify({destination,confirm:'YES'})});
+    showToast(result.migrationState==='PENDING'?'迁移待确认，请修复节点后重试同一目标':'迁移请求已返回，请确认目标归属和状态后手动启动');
+    await refreshAll();
+}
 async function refreshWorkers(){
     const nodes=await api('/api/workers');
     const target=document.getElementById('workers-status');
@@ -1404,6 +1416,7 @@ document.addEventListener('click', e => {
         case 'edit-ds': editDataSource(id); break;
         case 'delete-ds': deleteDataSource(id); break;
         case 'tidb-handoff': manageTiDbHandoff(id).catch(error => showToast(error.message)); break;
+        case 'migrate-task': migrateWorkerTask(id).catch(e=>showToast(e.message)); break;
         case 'start-task': startTask(id); break;
         case 'stop-task': stopTask(id); break;
         case 'reset-position': resetTaskPosition(id); break;
