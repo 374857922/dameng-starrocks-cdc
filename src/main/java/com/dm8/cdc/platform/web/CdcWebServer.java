@@ -74,7 +74,15 @@ public class CdcWebServer {
     }
 
     public void start() throws IOException {
-        this.server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
+        String bind = System.getenv().getOrDefault("CDC_WEB_BIND", "127.0.0.1");
+        var address = java.net.InetAddress.getByName(bind);
+        var admin = store.findUser("admin");
+        if (!address.isLoopbackAddress() && admin != null && java.security.MessageDigest.isEqual(
+                AuthService.hashPassword("Admin@2026", admin.salt).getBytes(StandardCharsets.UTF_8),
+                admin.passwordHash.getBytes(StandardCharsets.UTF_8))) {
+            throw new IllegalStateException("请先在本机修改旧默认管理员密码，再开放非回环地址");
+        }
+        this.server = HttpServer.create(new InetSocketAddress(address, port), 0);
         this.server.setExecutor(Executors.newFixedThreadPool(16));
         this.server.createContext("/api/", this::handleApi);
         this.server.createContext("/", this::handleStatic);
@@ -91,9 +99,9 @@ public class CdcWebServer {
 
         this.server.start();
         LOG.info("======================================================================");
-        LOG.info("  Flink CDC 3.7.0 Dameng 8 -> StarRocks 可视化同步平台已启动!");
-        LOG.info("  访问地址: http://localhost:{}", port);
-        LOG.info("  默认账号: admin / Admin@2026 (登录后可在安全设置中修改密码)");
+        LOG.info("  DataSyncPilot 多源异构实时数据同步平台已启动!");
+        LOG.info("  HTTP 监听地址: {}:{}", bind, port);
+        LOG.info("  管理员账号: admin；首次初始化使用 CDC_ADMIN_INITIAL_PASSWORD");
         LOG.info("======================================================================");
     }
 

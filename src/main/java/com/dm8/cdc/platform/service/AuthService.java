@@ -239,8 +239,8 @@ public class AuthService {
 
     public boolean changePassword(
             String username, String oldPassword, String newPassword, String currentToken) {
-        if (newPassword == null || newPassword.length() < 6) {
-            throw new IllegalArgumentException("新密码长度不能少于 6 位");
+        if (newPassword == null || newPassword.length() < 12) {
+            throw new IllegalArgumentException("新密码长度不能少于 12 位");
         }
         PlatformModels.UserAccount account = store.findUser(username);
         if (account == null) {
@@ -270,8 +270,8 @@ public class AuthService {
         if (username == null || !username.matches("[A-Za-z0-9_.-]{3,32}")) {
             throw new IllegalArgumentException("用户名需为 3-32 位字母、数字或下划线");
         }
-        if (password == null || password.length() < 6) {
-            throw new IllegalArgumentException("密码长度不能少于 6 位");
+        if (password == null || password.length() < 12) {
+            throw new IllegalArgumentException("密码长度不能少于 12 位");
         }
         if (store.findUser(username) != null) {
             throw new IllegalArgumentException("用户已存在: " + username);

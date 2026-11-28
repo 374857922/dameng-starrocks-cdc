@@ -53,7 +53,7 @@ import java.util.concurrent.TimeUnit;
  *   <li><b>内存环形日志采集：</b>通过 {@link #installLog4jRingBuffer()} 动态挂载 Log4j2 Appender，
  *       捕获 {@code com.dm8.cdc} / {@code org.apache.flink.cdc} / {@code com.starrocks} 核心日志（最多保留 500 条），供 Web 端实时刷新排查。
  *   <li><b>同步位点持久化：</b>内置 MiniCluster 作业把检查点写入 {@code <数据目录>/checkpoints/<任务ID>}，
- *       取消或失败后保留；下次启动从最新完成的检查点恢复。源、目标、同步表、路由或转换配置变化时丢弃旧位点。
+ *       取消或失败后保留；下次启动从最新完成的检查点恢复。源、目标、同步表、路由或转换配置变化时保留旧位点并拒绝不兼容恢复。
  *       远程 Flink 集群的检查点与恢复不由控制台托管。
  * </ul>
  */
@@ -242,7 +242,6 @@ public class TaskRunnerService {
 
         org.apache.flink.configuration.Configuration flinkCfg = FlinkRecovery.jobConfiguration();
         flinkCfg.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, task.parallelism * 2)));
-        boolean positionDiscarded = false;
         Optional<FlinkRecovery.RetainedCheckpoint> resume = Optional.empty();
         if (remote != null) {
             flinkCfg.setString("rest.address", remote.host());
@@ -250,7 +249,7 @@ public class TaskRunnerService {
         } else {
             Path checkpointDir = checkpointDirectory(taskId);
             String fingerprint = positionFingerprint(task, src, sink);
-            positionDiscarded = discardIfStale(checkpointDir, fingerprint);
+            requireCompatiblePosition(checkpointDir, fingerprint);
             resume = FlinkRecovery.enableRetainedCheckpoints(flinkCfg, checkpointDir);
             Files.writeString(checkpointDir.resolve(FINGERPRINT_FILE), fingerprint, StandardCharsets.UTF_8);
         }
@@ -261,9 +260,6 @@ public class TaskRunnerService {
             rt.appendLog("[WARN] 远程 Flink 集群的检查点保留与恢复不由控制台托管，停止后再次启动按启动模式 "
                     + task.startupMode + " 重新开始");
         } else {
-            if (positionDiscarded) {
-                rt.appendLog("[INFO] 源、目标、同步表、路由或转换配置已变化，已丢弃旧同步位点");
-            }
             rt.appendLog(resume.map(c -> "[INFO] 从检查点 #" + c.id() + "（" + TIME_FMT.format(
                             Instant.ofEpochMilli(c.completedAt())) + " 完成）恢复同步位点")
                     .orElse("[INFO] 没有可恢复的检查点，按启动模式 " + task.startupMode + " 全新启动"));
@@ -466,21 +462,9 @@ public class TaskRunnerService {
         FlinkRecovery.deleteRecursively(checkpointDirectory(taskId));
     }
 
-    /**
-     * 任务或数据源保存后调用：已停止任务的保留检查点若不再匹配源、目标、同步表、路由或转换配置，立即丢弃。
-     * 运行中的任务在下次启动时由同一检查完成。
-     */
+    /** Configuration saves must never mutate retained checkpoints. Compatibility is checked on start. */
     public synchronized void reconcilePosition(String taskId) throws IOException {
-        PlatformModels.SyncTaskConfig task = store.findTask(taskId);
-        RunningTask rt = runningTasks.get(taskId);
-        if (task == null || (rt != null && isActive(rt.status))) {
-            return;
-        }
-        PlatformModels.DataSourceConfig src = store.findDataSource(task.sourceId);
-        PlatformModels.DataSourceConfig sink = store.findDataSource(task.sinkId);
-        if (src != null && sink != null) {
-            discardIfStale(checkpointDirectory(taskId), positionFingerprint(task, src, sink));
-        }
+        checkpointDirectory(taskId);
     }
 
     Path checkpointDirectory(String taskId) {
@@ -490,16 +474,12 @@ public class TaskRunnerService {
         return checkpointRoot.resolve(taskId);
     }
 
-    /** 检查点目录中的位点指纹与当前配置不一致（或缺失）时删除整个目录。 */
-    static boolean discardIfStale(Path checkpointDir, String fingerprint) throws IOException {
-        if (!Files.isDirectory(checkpointDir)) {
-            return false;
+    /** Fail closed without moving checkpoint files (Flink state handles can contain absolute paths). */
+    static void requireCompatiblePosition(Path checkpointDir, String fingerprint) throws IOException {
+        if (Files.isDirectory(checkpointDir) && !fingerprint.equals(readFingerprint(checkpointDir))
+                && FlinkRecovery.newestComplete(checkpointDir).isPresent()) {
+            throw new IllegalStateException("同步配置与保留检查点不匹配。旧位点已保留；请还原配置，或由管理员明确重置位点后重新启动");
         }
-        if (fingerprint.equals(readFingerprint(checkpointDir))) {
-            return false;
-        }
-        FlinkRecovery.deleteRecursively(checkpointDir);
-        return true;
     }
 
     private static String readFingerprint(Path checkpointDir) throws IOException {

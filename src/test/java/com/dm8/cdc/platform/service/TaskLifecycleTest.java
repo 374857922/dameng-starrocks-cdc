@@ -55,7 +55,17 @@ class TaskLifecycleTest {
     }
 
     @Test
-    void retainedCheckpointsResumeFromNewestAndPruneOtherJobs() throws Exception {
+    void newerJobWithLowerCheckpointIdWins() throws Exception {
+        Path root = directory.resolve("checkpoints");
+        Path old = completeCheckpoint(root, JOB_A, 999);
+        Path newer = completeCheckpoint(root, JOB_B, 1);
+        Files.setLastModifiedTime(old.resolve("_metadata"), java.nio.file.attribute.FileTime.fromMillis(1000));
+        Files.setLastModifiedTime(newer.resolve("_metadata"), java.nio.file.attribute.FileTime.fromMillis(2000));
+        assertEquals(newer, FlinkRecovery.newestComplete(root).orElseThrow().directory());
+    }
+
+    @Test
+    void retainedCheckpointsResumeFromNewestAndPreserveOtherJobs() throws Exception {
         Path root = directory.resolve("检查点 目录");
         Path resume = completeCheckpoint(root, JOB_A, 7);
         Files.createDirectories(root.resolve(JOB_B).resolve("chk-8"));
@@ -71,7 +81,7 @@ class TaskLifecycleTest {
         assertEquals(root.toAbsolutePath().toFile(), localFile(cfg.get(CheckpointingOptions.CHECKPOINTS_DIRECTORY)));
         assertEquals(resume.toAbsolutePath().toFile(), localFile(cfg.get(StateRecoveryOptions.SAVEPOINT_PATH)));
         assertTrue(Files.isDirectory(root.resolve(JOB_A)));
-        assertFalse(Files.exists(root.resolve(JOB_B)));
+        assertTrue(Files.exists(root.resolve(JOB_B)));
     }
 
     @Test
@@ -111,7 +121,7 @@ class TaskLifecycleTest {
     }
 
     @Test
-    void positionIsDiscardedWhenRoutingOrSourceChangesButNotForTuning() throws Exception {
+    void incompatiblePositionIsPreservedUntilExplicitReset() throws Exception {
         var store = new PlatformStore(directory.resolve("data").toFile());
         var runner = new TaskRunnerService(store, new DiagnosticService(), directory.resolve("data/checkpoints"));
         var source = store.saveDataSource(config("mysql"));
@@ -135,13 +145,17 @@ class TaskLifecycleTest {
         store.saveTask(task);
         assertEquals(true, runner.getRuntimeStatus(task.id).get("positionResetPending"));
         runner.reconcilePosition(task.id);
-        assertFalse(Files.exists(dir));
+        assertTrue(Files.exists(dir));
+        assertThrows(IllegalStateException.class, () -> TaskRunnerService.requireCompatiblePosition(
+                dir, TaskRunnerService.positionFingerprint(task, source, sink)));
 
         retainPosition(dir, TaskRunnerService.positionFingerprint(task, source, sink));
         source.host = "other-host";
         store.saveDataSource(source);
         runner.reconcilePosition(task.id);
-        assertFalse(Files.exists(dir));
+        assertTrue(Files.exists(dir));
+        assertThrows(IllegalStateException.class, () -> TaskRunnerService.requireCompatiblePosition(
+                dir, TaskRunnerService.positionFingerprint(task, source, sink)));
 
         retainPosition(dir, TaskRunnerService.positionFingerprint(task, source, sink));
         runner.discardPosition(task.id);

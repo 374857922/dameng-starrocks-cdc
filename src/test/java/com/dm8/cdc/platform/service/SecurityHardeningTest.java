@@ -14,6 +14,19 @@ import static org.junit.jupiter.api.Assertions.*;
 class SecurityHardeningTest {
 
     @Test
+    void bootstrapRequiresExplicitStrongPasswordAndNeverResetsExistingAdmin(@TempDir File tmpDir) {
+        assertThrows(IllegalStateException.class, () -> new PlatformStore(tmpDir, null));
+        assertThrows(IllegalStateException.class, () -> new PlatformStore(tmpDir, "Admin@2026"));
+        var first = new PlatformStore(tmpDir, "FirstBootstrap@2026");
+        assertNotNull(new AuthService(first).login("admin", "FirstBootstrap@2026", "local"));
+        var reopened = new PlatformStore(tmpDir, "DifferentBootstrap@2026");
+        var auth = new AuthService(reopened);
+        assertNotNull(auth.login("admin", "FirstBootstrap@2026", "local"));
+        assertNull(auth.login("admin", "DifferentBootstrap@2026", "local"));
+        assertThrows(IllegalArgumentException.class, () -> auth.createUser("tester", "Tester", "OPERATOR", "short"));
+    }
+
+    @Test
     void testAesGcmEncryptDecryptAndUniqueIv(@TempDir File tmpDir) {
         CryptoUtils crypto = new CryptoUtils(tmpDir);
         String c1 = crypto.encrypt("Secret@12345");
@@ -99,13 +112,13 @@ class SecurityHardeningTest {
         assertTrue(rawJson.contains("ENC(v1:"), "Stored JSON must encrypt datasource passwords");
 
         AuthService auth = new AuthService(store);
-        AuthService.SessionInfo s1 = auth.login("admin", "Admin@2026", "10.0.0.1");
-        AuthService.SessionInfo s2 = auth.login("admin", "Admin@2026", "10.0.0.1");
+        AuthService.SessionInfo s1 = auth.login("admin", "DataSyncPilotTest@2026", "10.0.0.1");
+        AuthService.SessionInfo s2 = auth.login("admin", "DataSyncPilotTest@2026", "10.0.0.1");
         assertNotNull(s1);
         assertNotNull(s2);
 
         // Changing password with s2 must revoke s1
-        assertTrue(auth.changePassword("admin", "Admin@2026", "NewStrong@2026", s2.token));
+        assertTrue(auth.changePassword("admin", "DataSyncPilotTest@2026", "NewStrong@2026", s2.token));
         assertNull(auth.validateToken(s1.token), "Old session must be revoked after password change");
         assertNotNull(auth.validateToken(s2.token));
 
@@ -124,12 +137,12 @@ class SecurityHardeningTest {
         for (int i = 0; i < AuthService.MAX_IP_LOGIN_FAILURES - 1; i++) {
             assertNull(auth.login("guess" + i, "wrong", "10.0.0.7"));
         }
-        assertNotNull(auth.login("admin", "Admin@2026", "10.0.0.7"));
+        assertNotNull(auth.login("admin", "DataSyncPilotTest@2026", "10.0.0.7"));
         assertNull(auth.login("guess-last", "wrong", "10.0.0.7"));
         var blocked = assertThrows(AuthService.ThrottledException.class,
-                () -> auth.login("admin", "Admin@2026", "10.0.0.7"));
+                () -> auth.login("admin", "DataSyncPilotTest@2026", "10.0.0.7"));
         assertTrue(blocked.getMessage().contains("该地址"));
-        assertNotNull(auth.login("admin", "Admin@2026", "10.0.0.8"));
+        assertNotNull(auth.login("admin", "DataSyncPilotTest@2026", "10.0.0.8"));
     }
 
     @Test
@@ -140,7 +153,7 @@ class SecurityHardeningTest {
         }
         // An attempt that cannot be counted is refused before the password is checked.
         assertThrows(AuthService.ThrottledException.class,
-                () -> auth.login("admin", "Admin@2026", "fresh-ip"));
+                () -> auth.login("admin", "DataSyncPilotTest@2026", "fresh-ip"));
         assertNull(auth.login("nobody", "wrong", "ip-0"), "Tracked keys keep working");
     }
 

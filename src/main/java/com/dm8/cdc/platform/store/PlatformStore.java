@@ -32,7 +32,7 @@ import java.util.UUID;
  *
  * <p>运维说明：
  * <ul>
- *   <li>首次启动时若数据文件不存在，自动初始化默认管理员账号（{@code admin / Admin@2026}）与预置数据源/示例任务。
+ *   <li>首次启动时若数据文件不存在，自动初始化默认管理员账号（通过 CDC_ADMIN_INITIAL_PASSWORD 初始化）与预置数据源/示例任务。
  *   <li>写入采用「先写并同步 {@code .tmp} 临时文件再原子替换」策略；文件系统不支持原子改名或写入失败时报错，绝不退化为直接覆盖。
  *   <li>数据文件存在但无法解析时拒绝启动且不修改该文件，避免以默认配置覆盖全部数据源、任务与用户。
  *   <li>更新数据源时若前端提交脱敏占位符 {@code ******}，自动保留原存储密码，避免误覆盖。
@@ -47,8 +47,15 @@ public class PlatformStore {
     private final CryptoUtils crypto;
     private final ObjectMapper mapper;
     private PlatformModels.PlatformState state;
+    private final String bootstrapPassword;
 
     public PlatformStore(File dataDir) {
+        this(dataDir, System.getenv("CDC_ADMIN_INITIAL_PASSWORD"));
+    }
+
+    /** Explicit bootstrap input for embedding and tests; existing administrators are not reset. */
+    public PlatformStore(File dataDir, String bootstrapPassword) {
+        this.bootstrapPassword = bootstrapPassword;
         if (!dataDir.exists() && !dataDir.mkdirs()) {
             throw new IllegalStateException("Cannot create data directory: " + dataDir);
         }
@@ -112,7 +119,7 @@ public class PlatformStore {
                 }
             }
         }
-        ensureDefaultAdmin();
+        migrated |= ensureDefaultAdmin();
         if (migrated) {
             persist();
         }
@@ -124,18 +131,24 @@ public class PlatformStore {
                 + "（原因: " + reason + "；请从备份恢复该文件后重启）", cause);
     }
 
-    private void ensureDefaultAdmin() {
+    private boolean ensureDefaultAdmin() {
         boolean hasAdmin = state.users.stream().anyMatch(u -> "admin".equalsIgnoreCase(u.username));
         if (!hasAdmin) {
+            if (bootstrapPassword == null || bootstrapPassword.isBlank() || bootstrapPassword.length() < 12
+                    || "Admin@2026".equals(bootstrapPassword)) {
+                throw new IllegalStateException("首次初始化管理员必须设置 CDC_ADMIN_INITIAL_PASSWORD（至少 12 位，禁止旧默认密码）");
+            }
             PlatformModels.UserAccount admin = new PlatformModels.UserAccount();
             admin.username = "admin";
             admin.displayName = "系统管理员";
             admin.role = "ADMIN";
             admin.salt = AuthService.generateSalt();
-            admin.passwordHash = AuthService.hashPassword("Admin@2026", admin.salt);
+            admin.passwordHash = AuthService.hashPassword(bootstrapPassword, admin.salt);
             admin.createdAt = System.currentTimeMillis();
             state.users.add(admin);
+            return true;
         }
+        return false;
     }
 
     private void seedDefaultDataSourcesAndSampleTask() {

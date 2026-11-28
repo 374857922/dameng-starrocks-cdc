@@ -9,7 +9,7 @@
     <version>3.7.0-SNAPSHOT</version>
     <packaging>jar</packaging>
 
-    <name>Flink CDC 3.7.0 Dameng 8 to StarRocks Realtime Sync</name>
+    <name>DataSyncPilot - Heterogeneous CDC Platform</name>
     <description>Apache Flink CDC 3.7.0 Pipeline Source Connector for Dameng 8 (DM8) with StarRocks Sink integration</description>
 
     <properties>
@@ -493,6 +493,9 @@
                 <artifactId>maven-surefire-plugin</artifactId>
                 <version>3.5.2</version>
                 <configuration>
+                    <environmentVariables>
+                        <CDC_ADMIN_INITIAL_PASSWORD>DataSyncPilotTest@2026</CDC_ADMIN_INITIAL_PASSWORD>
+                    </environmentVariables>
                     <additionalClasspathElements>
                         <additionalClasspathElement>${settings.localRepository}/org/apache/flink/flink-shaded-guava/33.4.0-jre-20.0/flink-shaded-guava-33.4.0-jre-20.0.jar</additionalClasspathElement>
                     </additionalClasspathElements>

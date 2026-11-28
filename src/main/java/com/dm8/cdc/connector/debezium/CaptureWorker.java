@@ -90,8 +90,18 @@ final class CaptureWorker implements Serializable {
         if (!level.matches("trace|debug|info|warn|error|off")) {
             throw new IllegalStateException("CDC_DM_DEBEZIUM_LOG_LEVEL 只能是 trace/debug/info/warn/error/off");
         }
-        return List.of(java, "-Dorg.slf4j.simpleLogger.log.io.debezium.connector.dm=" + level,
+        return List.of(java, "-Xmx" + heapMb(System.getenv("CDC_CAPTURE_WORKER_HEAP_MB")) + "m",
+                "-Dorg.slf4j.simpleLogger.log.io.debezium.connector.dm=" + level,
                 "-cp", classpath, MAIN_CLASS, config.toString());
+    }
+
+    static int heapMb(String value) {
+        if (value == null || value.isBlank()) return 1024;
+        try {
+            int mb = Integer.parseInt(value.trim());
+            if (mb >= 256 && mb <= 32768) return mb;
+        } catch (NumberFormatException ignored) { }
+        throw new IllegalStateException("CDC_CAPTURE_WORKER_HEAP_MB 必须为 256 至 32768 的整数");
     }
 
     private static Path configured(String property, String env, Path fallback) {

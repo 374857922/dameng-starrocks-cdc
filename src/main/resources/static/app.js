@@ -480,7 +480,7 @@ async function loadTasks(silent = false) {
             : rt.positionError
                 ? `<span>同步位点: <code>${esc(rt.positionError)}</code></span>`
                 : rt.positionResetPending
-                    ? '<span>下次启动: <code>配置已变化，丢弃旧位点重新开始</code></span>'
+                    ? '<span>下次启动: <code>配置已变化，旧位点保留；请还原配置或由管理员重置</code></span>'
                     : rt.resumeCheckpointId != null
                         ? `<span>下次启动: 从检查点 <code>#${esc(rt.resumeCheckpointId)}</code> (${esc(new Date(rt.resumeCheckpointTime).toLocaleString())}) 恢复</span>`
                         : `<span>下次启动: <code>按 ${esc(t.startupMode)} 全新开始</code></span>`;

@@ -82,12 +82,8 @@ public final class FlinkRecovery {
         Path root = dir.toAbsolutePath().normalize();
         Files.createDirectories(root);
         Optional<RetainedCheckpoint> resume = newestComplete(root);
-        Path keepJobDir = resume.map(c -> c.directory().getParent()).orElse(null);
-        for (Path jobDir : jobDirectories(root)) {
-            if (!jobDir.equals(keepJobDir)) {
-                deleteRecursively(jobDir);
-            }
-        }
+        // Keep previous job generations: incremental state handles may reference their files.
+        // Explicit position reset remains the administrator-controlled cleanup path.
         cfg.set(CheckpointingOptions.CHECKPOINT_STORAGE, "filesystem");
         cfg.set(CheckpointingOptions.CHECKPOINTS_DIRECTORY, flinkUri(root));
         cfg.set(CheckpointingOptions.EXTERNALIZED_CHECKPOINT_RETENTION,
@@ -127,8 +123,8 @@ public final class FlinkRecovery {
                 }
             }
         }
-        return complete.stream().max(Comparator.comparingLong(RetainedCheckpoint::id)
-                .thenComparingLong(RetainedCheckpoint::completedAt));
+        return complete.stream().max(Comparator.comparingLong(RetainedCheckpoint::completedAt)
+                .thenComparingLong(RetainedCheckpoint::id));
     }
 
     /** 删除目录及其全部内容；目录不存在时不做任何事。 */
