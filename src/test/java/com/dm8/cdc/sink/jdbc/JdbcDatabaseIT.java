@@ -144,6 +144,121 @@ class JdbcDatabaseIT {
         }
     }
 
+    private static com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig parityConfig() {
+        var ds = new com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig();
+        ds.id = "fixture";
+        ds.type = dialectName;
+        ds.username = user; ds.password = password;
+        if (List.of("mysql", "postgres").contains(dialectName)) {
+            var uri = java.net.URI.create(url.substring(5));
+            ds.host = uri.getHost(); ds.port = uri.getPort();
+            ds.databaseName = uri.getPath().substring(1);
+        } else {
+            ds.host = required("CDC_IT_HOST");
+            ds.port = Integer.parseInt(required("CDC_IT_PORT"));
+            ds.databaseName = required("CDC_IT_DATABASE");
+            if (List.of("dameng", "kingbase").contains(dialectName)) ds.captureEngine = "debezium";
+        }
+        return ds;
+    }
+
+    private static com.dm8.cdc.platform.service.ParityService.Request previewRequest(String table) {
+        return new com.dm8.cdc.platform.service.ParityService.Request(table, null, null, null, null);
+    }
+
+    @Test
+    void realReconciliationPreviewsRepairsAndRejectsStaleContent() throws Exception {
+        var schema = schema(DataTypes.STRING());
+        try (var src = new Fixture(schema, true); var dst = new Fixture(schema, true)) {
+            var ds = parityConfig();
+            var task = new com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig();
+            String table = src.table.identifier();
+            task.tables = List.of(table);
+            task.targetDatabase = namespace;
+            task.customMappings = java.util.Map.of(table, dst.table.identifier());
+            task.tablePrimaryKeys = java.util.Map.of(table, List.of("id", "tenant"));
+            String large = "中文🌍".repeat(90000);
+            byte[] bytes = new byte[1024*1024];
+            new java.util.Random(17).nextBytes(bytes);
+            var same = row(schema, 1, 1, large, bytes, "1.0000");
+            var missing = row(schema, 2, 1, large, bytes, "2.0000");
+            var correct = row(schema, 3, 1, "", null, null);
+            var wrong = row(schema, 3, 1, null, null, null);
+            var extra = row(schema, 4, 1, "target only", null, null);
+            try (var writer = new JdbcEventSinkWriter(config(false))) {
+                writer.write(src.event(),null);
+                for (var value : List.of(same,missing,correct)) writer.write(DataChangeEvent.insertEvent(src.table,value),null);
+                writer.flush(false);
+                writer.write(dst.event(),null);
+                for (var value : List.of(same,wrong,extra)) writer.write(DataChangeEvent.insertEvent(dst.table,value),null);
+                writer.flush(false);
+            }
+            var service = new com.dm8.cdc.platform.service.ParityService();
+            var preview = service.check(ds,ds,task,previewRequest(table));
+            assertEquals(3,preview.sourceRows()); assertEquals(3,preview.targetRows());
+            assertEquals(1,preview.missingTarget()); assertEquals(1,preview.targetOnly()); assertEquals(1,preview.changed());
+            var expected = new java.util.LinkedHashMap<String,String>();
+            for (var d : preview.keys()) if (d.expected()!=null) expected.put(d.key(),d.expected());
+            var keys = List.copyOf(expected.keySet());
+            assertEquals(2,keys.size());
+            assertThrows(IllegalArgumentException.class,()->service.repair(ds,ds,task,
+                    new com.dm8.cdc.platform.service.ParityService.Request(table,null,null,null,keys)));
+            var plan = new com.dm8.cdc.platform.service.ParityService.Request(table,null,null,null,keys,expected,true);
+            try (var writer = new JdbcEventSinkWriter(config(false))) {
+                writer.write(src.event(),null);
+                writer.write(DataChangeEvent.updateEvent(src.table,correct,row(schema,3,1,"changed after preview",null,null)),null);
+                writer.flush(false);
+            }
+            assertThrows(IllegalStateException.class,()->service.repair(ds,ds,task,plan));
+            assertEquals(3,dst.count(),"Stale plan must fail before inserting the missing row");
+            preview=service.check(ds,ds,task,previewRequest(table));
+            expected.clear();
+            for (var d : preview.keys()) if (d.expected()!=null) expected.put(d.key(),d.expected());
+            var repaired=service.repair(ds,ds,task,new com.dm8.cdc.platform.service.ParityService.Request(
+                    table,null,null,null,List.copyOf(expected.keySet()),expected,true));
+            assertEquals(1,repaired.inserted()); assertEquals(1,repaired.updated()); assertEquals(2,repaired.verified());
+            dst.assertRow(2,1,large,bytes,"2.0000");
+            dst.assertRow(3,1,"changed after preview",null,null);
+            var finalResult=service.check(ds,ds,task,previewRequest(table));
+            assertEquals(1,finalResult.differences()); assertEquals(1,finalResult.targetOnly());
+            assertEquals(4,dst.count(),"Target-only row must remain");
+        }
+    }
+
+    @Test
+    void stringCompositeKeysUseCanonicalTokensAndExactComparison() throws Exception {
+        var schema=Schema.newBuilder().physicalColumn("code",DataTypes.VARCHAR(32).notNull())
+                .physicalColumn("tenant",DataTypes.INT().notNull())
+                .physicalColumn("body",DataTypes.VARCHAR(100))
+                .primaryKey(List.of("code","tenant")).build();
+        try (var src=new Fixture(schema,true);var dst=new Fixture(schema,true)) {
+            var ds=parityConfig();
+            var task=new com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig();
+            String table=src.table.identifier();
+            task.tables=List.of(table);task.targetDatabase=namespace;
+            task.customMappings=java.util.Map.of(table,dst.table.identifier());
+            task.tablePrimaryKeys=java.util.Map.of(table,List.of("code","tenant"));
+            var generator=new BinaryRecordDataGenerator(schema.getColumnDataTypes().toArray(new DataType[0]));
+            try(var writer=new JdbcEventSinkWriter(config(false))) {
+                writer.write(src.event(),null);
+                for(String code:List.of("A","z","中文")) {
+                    writer.write(DataChangeEvent.insertEvent(src.table,generator.generate(new Object[]{
+                            BinaryStringData.fromString(code),1,BinaryStringData.fromString("value")})),null);
+                }
+                writer.flush(false);
+            }
+            var service=new com.dm8.cdc.platform.service.ParityService();
+            var result=service.check(ds,ds,task,previewRequest(table));
+            assertEquals(3,result.missingTarget());
+            var expected=new java.util.LinkedHashMap<String,String>();
+            for(var d:result.keys()) expected.put(d.key(),d.expected());
+            assertTrue(expected.containsKey("[\"中文\",\"1\"]"));
+            assertEquals(3,service.repair(ds,ds,task,new com.dm8.cdc.platform.service.ParityService.Request(
+                    table,null,null,null,List.copyOf(expected.keySet()),expected,true)).verified());
+            assertEquals(0,service.check(ds,ds,task,previewRequest(table)).differences());
+        }
+    }
+
     @Test
     void sameOrderReplayAndCompositeKeyChangesPreserveExactRows() throws Exception {
         var schema = schema(DataTypes.STRING());

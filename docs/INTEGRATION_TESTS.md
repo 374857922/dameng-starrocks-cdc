@@ -1,6 +1,6 @@
 # DataSyncPilot database acceptance suite
 
-The `jdbc-integration` Maven profile runs real JDBC target tests (not mocks). GitHub Actions starts isolated MySQL 8.4 and PostgreSQL 16 service containers, runs each independently and requires at least four tests with zero skips. Default `mvn clean verify` remains database-free.
+The `jdbc-integration` Maven profile runs real JDBC target tests (not mocks). GitHub Actions starts isolated MySQL 8.4 and PostgreSQL 16 service containers, runs each independently and requires at least six tests with zero skips. Default `mvn clean verify` remains database-free.
 
 ## Local licensed database acceptance
 
@@ -22,6 +22,8 @@ unset CDC_IT_PASSWORD CDC_IT_ALLOW_DDL
 
 For Kingbase use dialect `kingbase` and your `jdbc:kingbase8://host:port/db` URL/schema. SQL Server uses `sqlserver`; MySQL `mysql`; PostgreSQL `postgres`. The suite fails rather than skips when the explicitly selected database is inaccessible, a driver rejects its metadata, or the expected error classification is absent. Credentials come only from environment, never commit or upload local reports without inspection. CI uploads only disposable service database reports.
 
+For DM8/Kingbase/SQL Server parity cases also set `CDC_IT_HOST`, `CDC_IT_PORT`, and `CDC_IT_DATABASE` to the same dedicated endpoint as the JDBC URL. String-key tests deliberately fail if the native ordering is incompatible.
+
 ## Assertions
 
 | Case | Expected |
@@ -31,7 +33,7 @@ For Kingbase use dialect `kingbase` and your `jdbc:kingbase8://host:port/db` URL
 | Declared composite key missing physically | DDL metadata handler rejects before DML |
 | SQLSTATE 22 data rejection | earlier row committed, failing incident isolated, later row absent, close cannot retry; corrected event sequence produces exactly three rows |
 
-These are **target sink integration tests**. They do not start Flink, read source redo/binlog, prove checkpoint restoration, certify domestic databases or exercise StarRocks Stream Load. The corrected event test supplies a corrected event explicitly, not an automatic source replay.
+Two additional real DB cases cover reconciliation with composite numeric and string keys, large text/binary values, stale preview rejection, verified repair and preservation of target-only rows. These are **target sink and reconciliation integration tests**. They do not start Flink, read source redo/binlog, prove checkpoint restoration, certify domestic databases or exercise StarRocks Stream Load. The corrected event test supplies a corrected event explicitly, not an automatic source replay.
 
 ## Next end-to-end gate
 

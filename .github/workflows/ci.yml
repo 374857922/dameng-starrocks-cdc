@@ -158,7 +158,7 @@ jobs:
           reports = list(Path('target/failsafe-reports').glob('TEST-*JdbcDatabaseIT.xml'))
           assert len(reports) == 1, 'Expected one database acceptance report'
           root = ET.parse(reports[0]).getroot()
-          assert int(root.attrib['tests']) >= 4, root.attrib
+          assert int(root.attrib['tests']) >= 6, root.attrib
           assert all(int(root.attrib.get(k, '0')) == 0 for k in ('failures', 'errors', 'skipped')), root.attrib
           print('Executed real database tests:', root.attrib['tests'])
           PY
