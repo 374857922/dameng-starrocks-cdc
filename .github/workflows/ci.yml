@@ -1,0 +1,95 @@
+name: DataSyncPilot CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Java 17 / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            capture-worker/pom.xml
+
+      - name: Build and test platform and isolated worker
+        run: mvn -B -ntp clean verify
+
+      - name: Check packaged outputs and test reports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @(
+            'target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar',
+            'target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT-connector.jar',
+            'target/capture-worker/capture-worker.jar',
+            'target/capture-worker/lib',
+            'target/runtime-libs',
+            'target/surefire-reports',
+            'capture-worker/target/surefire-reports'
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) { throw "Missing build output: $path" }
+          }
+          foreach ($dir in @('target/surefire-reports', 'capture-worker/target/surefire-reports')) {
+            $reports = @(Get-ChildItem $dir -Filter 'TEST-*.xml')
+            if ($reports.Count -eq 0) { throw "No test reports in $dir" }
+            $executed = 0
+            foreach ($report in $reports) {
+              [xml]$result = Get-Content $report.FullName -Raw
+              $executed += [int]$result.testsuite.tests - [int]$result.testsuite.skipped
+              if ([int]$result.testsuite.failures -gt 0 -or [int]$result.testsuite.errors -gt 0) {
+                throw "Failed tests: $($report.Name)"
+              }
+            }
+            if ($executed -eq 0) { throw "No executed tests in $dir" }
+            Write-Host "$dir : $executed executed tests"
+          }
+
+      - name: Publish test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.os }}
+          path: |
+            target/surefire-reports/
+            capture-worker/target/surefire-reports/
+            target/invoker-reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish compiled platform and worker JARs
+        uses: actions/upload-artifact@v4
+        with:
+          name: datasyncpilot-jars-${{ matrix.os }}
+          path: |
+            target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar
+            target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT-connector.jar
+            target/capture-worker/capture-worker.jar
+          if-no-files-found: error
+          retention-days: 14
