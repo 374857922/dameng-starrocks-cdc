@@ -744,6 +744,7 @@ public class CdcWebServer {
         copy.lowerCaseTableName = tpl.lowerCaseTableName;
         copy.dlqEnabled = tpl.dlqEnabled;
         copy.allowKeyless = false; // every new task must explicitly accept unsafe keyless writes
+        copy.postgresFencing = tpl.postgresFencing; // cannot silently clone a protected job into an unprotected one
         copy.tableColumns = tpl.tableColumns == null ? new LinkedHashMap<>()
                 : new LinkedHashMap<>(tpl.tableColumns);
         copy.customMappings = tpl.customMappings == null

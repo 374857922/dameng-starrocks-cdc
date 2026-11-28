@@ -12,7 +12,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class PostgresLeaseSession implements AutoCloseable {
     private static final String SCHEMA="public",TABLE="datasyncpilot_task_lease";
     private static final Duration TTL=Duration.ofSeconds(30);
-    private final PostgresTaskLease lease=new PostgresTaskLease(SCHEMA,TABLE);
+    private final PostgresTaskLease lease;
+    private final String schema,table;
     private final String url,user,password;
     private final Runnable onLost;
     private final PostgresTaskLease.Grant grant;
@@ -24,6 +25,10 @@ final class PostgresLeaseSession implements AutoCloseable {
         return new PostgresLeaseSession(DiagnosticService.buildJdbcUrl(sink),sink.username,sink.password,taskId,onLost);
     }
     PostgresLeaseSession(String url,String user,String password,String taskId,Runnable onLost)throws SQLException{
+        this(url,user,password,taskId,onLost,SCHEMA,TABLE);
+    }
+    PostgresLeaseSession(String url,String user,String password,String taskId,Runnable onLost,String schema,String table)throws SQLException{
+        this.schema=schema;this.table=table;this.lease=new PostgresTaskLease(schema,table);
         this.url=url;this.user=user;this.password=password;this.onLost=onLost;
         // Hash to handle historical task identifiers safely and keep key length fixed.
         String key="dsp:"+java.util.HexFormat.of().formatHex(sha256(taskId));
@@ -45,7 +50,7 @@ final class PostgresLeaseSession implements AutoCloseable {
             return c;
         }catch(SQLException e){c.close();throw e;}
     }
-    JdbcFence fence(){return new JdbcFence(SCHEMA,TABLE,grant.taskKey(),grant.owner(),grant.epoch());}
+    JdbcFence fence(){return new JdbcFence(schema,table,grant.taskKey(),grant.owner(),grant.epoch());}
     String state(){return state;}
     private void renew(){
         if(closed.get())return;

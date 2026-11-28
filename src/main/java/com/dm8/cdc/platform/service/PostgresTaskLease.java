@@ -7,7 +7,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 /**
- * PostgreSQL lease/fencing primitive. Not enabled in task dispatch or CDC sinks.
+ * PostgreSQL lease/fencing primitive used by opt-in managed PostgreSQL JDBC tasks.
  * Correctness requires all protected writes and the fence check to share one target transaction.
  */
 public final class PostgresTaskLease {

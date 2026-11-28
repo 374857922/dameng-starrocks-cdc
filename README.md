@@ -248,3 +248,5 @@ java -cp "target/classes;target/runtime-libs/flink-core-api-2.2.0.jar;target/run
 V0.4.1 支持 Docker Compose 单机、多 Worker、跨服务器 Worker 部署模板；周期节点探测及 JVM/CPU/内存/磁盘指标，管理员可切换维护模式阻止新任务和重启，现有任务须手工停机排空。详见 [容器部署](docs/DOCKER_DEPLOYMENT.md)。
 
 V0.4.2 新增可选共享检查点 URI 和可信节点文件热重载。默认本地存储不变；MinIO/HDFS 需要匹配 Flink 文件系统插件及真实环境验收，不允许自动跨节点迁移。详见 [共享检查点配置](docs/SHARED_CHECKPOINTS.md)。
+
+V0.4.4 实验性 PostgreSQL 事务写入隔离：管理员可对预建主键表、关闭 DDL、并行度 1 的任务启用租约，执行 JVM 自动续租，失效请求取消；自研 JDBC Sink 每次写入事务检查 epoch。详见 [共享存储与租约](docs/SHARED_CHECKPOINTS.md)，暂不提供跨节点自动迁移。

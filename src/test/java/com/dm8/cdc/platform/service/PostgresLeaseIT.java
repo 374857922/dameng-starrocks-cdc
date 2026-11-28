@@ -13,6 +13,39 @@ class PostgresLeaseIT {
     private static Connection connect()throws SQLException{
         return DriverManager.getConnection(System.getenv("CDC_IT_URL"),System.getenv("CDC_IT_USER"),System.getenv("CDC_IT_PASSWORD"));
     }
+    @Test void managedRenewalAndLossCallback()throws Exception{
+        assertEquals("YES",System.getenv("CDC_IT_ALLOW_DDL"));
+        String schema=System.getenv("CDC_IT_NAMESPACE");
+        assertTrue(schema.matches("[A-Za-z_][A-Za-z0-9_]{0,62}"));
+        String name="dsp_session_"+UUID.randomUUID().toString().replace("-","");
+        String table="\""+schema+"\".\""+name+"\"";
+        var lost=new CountDownLatch(1);
+        try(var c=connect();var st=c.createStatement()){
+            st.execute("CREATE TABLE "+table+" (task_key VARCHAR(128) PRIMARY KEY,owner_id UUID NOT NULL,epoch BIGINT NOT NULL,expires_at TIMESTAMPTZ NOT NULL)");
+            try(var session=new PostgresLeaseSession(System.getenv("CDC_IT_URL"),System.getenv("CDC_IT_USER"),
+                    System.getenv("CDC_IT_PASSWORD"),"session-test",lost::countDown,schema,name)){
+                var fence=session.fence();
+                java.time.Instant initial;
+                try(var rs=st.executeQuery("SELECT expires_at FROM "+table)){assertTrue(rs.next());initial=rs.getTimestamp(1).toInstant();}
+                long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(15);
+                boolean renewed=false;
+                while(System.nanoTime()<deadline){
+                    try(var rs=st.executeQuery("SELECT expires_at FROM "+table)){
+                        assertTrue(rs.next());if(rs.getTimestamp(1).toInstant().isAfter(initial)){renewed=true;break;}
+                    }
+                    Thread.sleep(200);
+                }
+                assertTrue(renewed,"Managed session must renew");
+                var lease=new PostgresTaskLease(schema,name);
+                var grant=new PostgresTaskLease.Grant(fence.taskKey(),fence.owner(),fence.epoch(),initial);
+                assertTrue(lease.release(c,grant));
+                assertNotNull(lease.acquire(c,fence.taskKey(),UUID.randomUUID(),Duration.ofSeconds(30)).orElseThrow());
+                assertTrue(lost.await(15,TimeUnit.SECONDS),"Loss must notify execution");
+                assertEquals("LOST",session.state());
+            }finally{st.execute("DROP TABLE "+table);}
+        }
+    }
+
     @Test void concurrentOwnerFencingAndMonotonicEpoch()throws Exception{
         assertEquals("YES",System.getenv("CDC_IT_ALLOW_DDL"));
         String schema=System.getenv("CDC_IT_NAMESPACE");

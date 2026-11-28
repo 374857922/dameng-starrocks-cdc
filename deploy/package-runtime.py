@@ -20,6 +20,7 @@ files = [
     root / "deploy/worker-container-nginx.conf",
     root / "deploy/docker-config.example.env",
     root / "deploy/container-nodes.example.json",
+    root / "deploy/postgres-task-lease.sql",
 ]
 for directory in (target / "runtime-libs", target / "capture-worker/lib"):
     jars = sorted(directory.glob("*.jar"))
