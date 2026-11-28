@@ -85,6 +85,15 @@ public class JdbcMetadataApplier implements MetadataApplier {
 
         try (Connection conn = DriverManager.getConnection(
                 config.getUrl(), config.getUsername(), config.getPassword())) {
+            if(config.getFence()!=null){
+                // Fenced mode deliberately permits no DDL, even a retry of an existing schema change.
+                if(!(event instanceof CreateTableEvent cte))throw new IllegalStateException("Fenced mode requires precreated schema; DDL evolution disabled");
+                conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                conn.setAutoCommit(false);
+                try{config.fenceTransaction(conn);JdbcPrimaryKeyGuard.verify(conn,dialect,cte.tableId(),cte.getSchema().primaryKeys());conn.commit();}
+                catch(Exception e){conn.rollback();throw e;}
+                return;
+            }
             conn.setAutoCommit(true);
             if (event instanceof CreateTableEvent) {
                 CreateTableEvent cte = (CreateTableEvent) event;

@@ -124,7 +124,7 @@ class SharedCheckpointRemoteTest {
             }
             if(sequence!=prior+1)throw new IllegalStateException("Source/state inconsistency");
             counter.update(prior+1);
-            Thread.sleep(10);
+            // Do not throttle a downstream operator: queued source records can delay aligned barriers for minutes.
             return sequence;
         }
     }

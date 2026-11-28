@@ -16,6 +16,7 @@ public class JdbcSinkConfig implements Serializable {
     private final boolean ignoreDropColumn;
     private final boolean dlqEnabled;
     private final boolean allowKeyless;
+    private final JdbcFence fence;
 
     public JdbcSinkConfig(
             String dialect,
@@ -51,6 +52,15 @@ public class JdbcSinkConfig implements Serializable {
             String dialect, String url, String username, String password, int batchSize,
             long flushIntervalMs, boolean autoCreateTable, boolean ignoreDropColumn, boolean dlqEnabled,
             boolean allowKeyless) {
+        this(dialect,url,username,password,batchSize,flushIntervalMs,autoCreateTable,ignoreDropColumn,dlqEnabled,allowKeyless,null);
+    }
+
+    public JdbcSinkConfig(String dialect,String url,String username,String password,int batchSize,long flushIntervalMs,
+            boolean autoCreateTable,boolean ignoreDropColumn,boolean dlqEnabled,boolean allowKeyless,JdbcFence fence){
+        if(fence!=null&&(!"postgres".equalsIgnoreCase(dialect)||url==null||!url.startsWith("jdbc:postgresql:")
+                ||autoCreateTable||allowKeyless))
+            throw new IllegalArgumentException("Fenced sink requires PostgreSQL, precreated tables and primary keys");
+        this.fence=fence;
         this.allowKeyless = allowKeyless;
         this.dlqEnabled = dlqEnabled;
         this.dialect = dialect;
@@ -62,6 +72,9 @@ public class JdbcSinkConfig implements Serializable {
         this.autoCreateTable = autoCreateTable;
         this.ignoreDropColumn = ignoreDropColumn;
     }
+
+    public JdbcFence getFence(){return fence;}
+    void fenceTransaction(java.sql.Connection conn)throws java.sql.SQLException{if(fence!=null)fence.verify(conn);}
 
     public String getDialect() {
         return dialect;

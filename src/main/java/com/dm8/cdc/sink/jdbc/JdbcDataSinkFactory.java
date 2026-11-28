@@ -45,6 +45,7 @@ public class JdbcDataSinkFactory implements DataSinkFactory {
         optional.add(JdbcDataSinkOptions.IGNORE_DROP_COLUMN);
         optional.add(JdbcDataSinkOptions.DLQ_ENABLED);
         optional.add(JdbcDataSinkOptions.ALLOW_KEYLESS);
+        optional.add(JdbcDataSinkOptions.FENCE);
         return optional;
     }
 
@@ -62,7 +63,7 @@ public class JdbcDataSinkFactory implements DataSinkFactory {
                 cfg.get(JdbcDataSinkOptions.AUTO_CREATE_TABLE),
                 cfg.get(JdbcDataSinkOptions.IGNORE_DROP_COLUMN),
                 cfg.get(JdbcDataSinkOptions.DLQ_ENABLED),
-                cfg.get(JdbcDataSinkOptions.ALLOW_KEYLESS));
+                cfg.get(JdbcDataSinkOptions.ALLOW_KEYLESS),JdbcFence.parse(cfg.get(JdbcDataSinkOptions.FENCE)));
         return new JdbcDataSink(sinkConfig);
     }
 }

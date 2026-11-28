@@ -137,6 +137,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         closeConnectionQuietly();
         this.connection = DriverManager.getConnection(
                 config.getUrl(), config.getUsername(), config.getPassword());
+        if(config.getFence()!=null)this.connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         this.connection.setAutoCommit(false);
     }
 
@@ -200,6 +201,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 if (connection == null || connection.isClosed()) {
                     openConnection();
                 }
+                config.fenceTransaction(connection);
                 executing = true;
                 executeBatch(buffer);
                 executing = false;
@@ -222,6 +224,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 } catch (SQLException rollback) {
                     e.addSuppressed(rollback);
                 }
+                if(config.getFence()!=null&&"55000".equals(e.getSQLState()))throw new IOException("PostgreSQL fencing rejected stale execution",e);
                 if (config.isDlqEnabled() && executing && rolledBack && isRowError(e)) {
                     flushIndividually();
                     lastFlushTimeMs = System.currentTimeMillis();
@@ -258,6 +261,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         while (iterator.hasNext()) {
             DataChangeEvent event = iterator.next();
             try {
+                config.fenceTransaction(connection);
                 executeBatch(List.of(event));
             } catch (SQLException e) {
                 try {

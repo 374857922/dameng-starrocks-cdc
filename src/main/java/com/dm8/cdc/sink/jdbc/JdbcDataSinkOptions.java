@@ -63,6 +63,9 @@ public final class JdbcDataSinkOptions {
                     .defaultValue(false)
                     .withDescription("Explicitly allow unsafe keyless writes (duplicates or broad deletes on recovery).");
 
+    public static final ConfigOption<String> FENCE = ConfigOptions.key("sink.postgres-fence")
+            .stringType().defaultValue("").withDescription("Internal lease identity: schema/table/task/owner/epoch; requires precreated keyed PostgreSQL target.");
+
     public static final ConfigOption<Boolean> IGNORE_DROP_COLUMN =
             ConfigOptions.key("ignore-drop-column")
                     .booleanType()
