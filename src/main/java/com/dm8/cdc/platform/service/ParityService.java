@@ -4,6 +4,9 @@ import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
 import com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig;
 import com.dm8.cdc.sink.jdbc.JdbcDialect;
 import java.math.BigDecimal;
+import java.io.*;
+import java.security.DigestOutputStream;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -15,14 +18,23 @@ import java.util.*;
 public final class ParityService {
     private static final int SEGMENT_SIZE = 10000;
     private static final int MAX_DIFFERENCES = 500;
+    private static final int MAX_SEGMENTS = 10000;
+    private static final int MAX_REPAIR_LOB = 4 * 1024 * 1024;
+    private static final int MAX_REPAIR_ROW = 16 * 1024 * 1024;
+    private static final ObjectMapper JSON = new ObjectMapper();
 
-    public record Request(String table, String timeColumn, String from, String to, List<String> keys) {}
-    public record Difference(String key, String state) {}
+    public record Request(String table, String timeColumn, String from, String to, List<String> keys,
+            Map<String, String> expected, boolean confirmQuiesced) {
+        public Request(String table, String timeColumn, String from, String to, List<String> keys) {
+            this(table, timeColumn, from, to, keys, null, false);
+        }
+    }
+    public record Difference(String key, String state, String expected) {}
     public record Segment(String firstKey, String lastKey, long sourceRows, long targetRows,
             String sourceChecksum, String targetChecksum) {}
     public record Result(long sourceRows, long targetRows, long differences, List<Difference> keys,
-            List<Segment> segments) {}
-    public record RepairResult(int inserted, int updated, int unchangedOrMissing) {}
+            List<Segment> segments, long missingTarget, long targetOnly, long changed, boolean segmentsTruncated) {}
+    public record RepairResult(int inserted, int updated, int unchangedOrMissing, int verified) {}
 
     public List<String> columns(DataSourceConfig source, String name) throws SQLException {
         if ("mongodb".equalsIgnoreCase(source.type)) {
@@ -46,25 +58,30 @@ public final class ParityService {
             List<Segment> segments = new ArrayList<>();
             long sourceRows = 0;
             long targetRows = 0;
-            long failures = 0;
+            long failures = 0, missing = 0, extra = 0, changed = 0;
+            boolean truncated = false;
             for (Row src = left.next(), dst = right.next(); src != null || dst != null;) {
                 MessageDigest srcDigest = digest();
                 MessageDigest dstDigest = digest();
                 long srcCount = 0;
                 long dstCount = 0;
-                String firstKey = minimum(src, dst).toPlainString();
+                String firstKey = minimum(src, dst).token();
                 String lastKey = firstKey;
                 for (int index = 0; index < SEGMENT_SIZE && (src != null || dst != null); index++) {
-                    BigDecimal key = minimum(src, dst);
-                    lastKey = key.toPlainString();
+                    Key key = minimum(src, dst);
+                    lastKey = key.token();
                     boolean hasSrc = src != null && src.key.compareTo(key) == 0;
                     boolean hasDst = dst != null && dst.key.compareTo(key) == 0;
                     boolean differs = !hasSrc || !hasDst || !Arrays.equals(src.hash, dst.hash);
                     if (differs) {
                         failures++;
+                        if (!hasSrc) extra++;
+                        else if (!hasDst) missing++;
+                        else changed++;
                         if (differences.size() < MAX_DIFFERENCES) {
                             differences.add(new Difference(lastKey,
-                                    !hasSrc ? "TARGET_ONLY" : !hasDst ? "MISSING_TARGET" : "DIFFERENT"));
+                                    !hasSrc ? "TARGET_ONLY" : !hasDst ? "MISSING_TARGET" : "DIFFERENT",
+                                    hasSrc ? pair.proof(key, src, hasDst ? dst : null) : null));
                         }
                     }
                     if (hasSrc) {
@@ -80,70 +97,125 @@ public final class ParityService {
                 }
                 sourceRows += srcCount;
                 targetRows += dstCount;
-                segments.add(new Segment(firstKey, lastKey, srcCount, dstCount,
-                        HexFormat.of().formatHex(srcDigest.digest()), HexFormat.of().formatHex(dstDigest.digest())));
+                if (segments.size() < MAX_SEGMENTS) {
+                    segments.add(new Segment(firstKey, lastKey, srcCount, dstCount,
+                            HexFormat.of().formatHex(srcDigest.digest()), HexFormat.of().formatHex(dstDigest.digest())));
+                } else truncated = true;
             }
-            return new Result(sourceRows, targetRows, failures, differences, segments);
+            return new Result(sourceRows, targetRows, failures, differences, segments, missing, extra, changed, truncated);
         }
     }
 
     public RepairResult repair(DataSourceConfig source, DataSourceConfig target, SyncTaskConfig task, Request request)
             throws SQLException {
-        if (request.keys == null || request.keys.isEmpty() || request.keys.size() > MAX_DIFFERENCES) {
-            throw new IllegalArgumentException("请选择 1 至 500 个待修复主键");
-        }
-        Set<BigDecimal> keys = new TreeSet<>();
-        for (String key : request.keys) {
-            if (key == null || !key.matches("-?[0-9]{1,80}(\\.[0-9]{1,80})?")) {
-                throw new IllegalArgumentException("补数主键必须是有效的十进制数值");
-            }
-            keys.add(new BigDecimal(key));
+        if (!request.confirmQuiesced || request.keys == null || request.keys.isEmpty()
+                || request.keys.size() > MAX_DIFFERENCES || request.expected == null
+                || request.expected.size() != request.keys.size()) {
+            throw new IllegalArgumentException("补数要求确认源/目标停写，并提交最近对账预览中的 1 至 500 个主键及校验凭据");
         }
         try (var pair = new Tables(source, target, task, request)) {
             boolean starrocks = "starrocks".equals(pair.target.type);
             if (starrocks && pair.targetColumns.size() != pair.target.columns().size()) {
                 throw new IllegalArgumentException("StarRocks 补数要求任务覆盖目标表全部字段");
             }
+            Set<Key> keys = new TreeSet<>();
+            for (String token : request.keys) {
+                Key key = Key.parse(token, pair.keyKinds);
+                if (!key.token().equals(token) || !keys.add(key) || !request.expected.containsKey(token)) {
+                    throw new IllegalArgumentException("重复或非法主键，请重新对账");
+                }
+            }
             if (!starrocks) pair.target.connection.setAutoCommit(false);
-            var starrocksRows = new ArrayList<Row>();
-            int inserted = 0;
-            int updated = 0;
+            int inserted = 0, updated = 0, verified = 0;
             try {
-                for (BigDecimal key : keys) {
-                    Row src = pair.find(true, key);
-                    if (src == null) {
-                        continue;
-                    }
-                    Row dst = pair.find(false, key);
+                // Preflight the entire preview before the first write. Do not accumulate LOB payloads.
+                for (Key key : keys) pair.requirePreview(key, request.expected.get(key.token()), false);
+                for (Key key : keys) {
+                    Row src = pair.requirePreview(key, request.expected.get(key.token()), true);
+                    Row dst = pair.find(false, key, false);
                     if (dst == null) {
-                        if (starrocks) starrocksRows.add(src);
-                        else pair.insert(List.of(src));
-                        inserted++;
+                        pair.insert(List.of(src)); inserted++;
                     } else if (!Arrays.equals(src.hash, dst.hash)) {
-                        if (starrocks) starrocksRows.add(src);
+                        if (starrocks) pair.insert(List.of(src));
                         else pair.update(src);
                         updated++;
                     }
+                    Row actual = pair.find(false, key, false);
+                    if (actual == null || !Arrays.equals(src.hash, actual.hash)) {
+                        throw new SQLException("补数后校验失败，请重新对账");
+                    }
+                    verified++;
                 }
-                if (starrocks) pair.insert(starrocksRows);
-                else pair.target.connection.commit();
+                if (!starrocks) pair.target.connection.commit();
             } catch (SQLException | RuntimeException e) {
-                try {
-                    if (!starrocks) pair.target.connection.rollback();
-                } catch (SQLException rollback) {
-                    e.addSuppressed(rollback);
+                if (!starrocks) {
+                    try { pair.target.connection.rollback(); } catch (SQLException rollback) { e.addSuppressed(rollback); }
+                } else {
+                    throw new SQLException("StarRocks 不支持本次多行补数的原子回滚，可能已部分写入；请重新对账", e);
                 }
                 throw e;
             }
-            return new RepairResult(inserted, updated, keys.size() - inserted - updated);
+            return new RepairResult(inserted, updated, keys.size() - inserted - updated, verified);
         }
     }
 
-    private static BigDecimal minimum(Row a, Row b) {
+    private static Key minimum(Row a, Row b) {
         return a == null ? b.key : b == null || a.key.compareTo(b.key) <= 0 ? a.key : b.key;
     }
 
-    private record Row(BigDecimal key, byte[] hash, Object[] values) {}
+    enum KeyKind { NUMBER, TEXT }
+
+    /** Numeric single keys retain their old decimal API format; other keys use JSON arrays of strings. */
+    record Key(List<Object> parts) implements Comparable<Key> {
+        Key { parts = List.copyOf(parts); }
+        @Override public int compareTo(Key other) {
+            for (int i = 0; i < parts.size(); i++) {
+                Object a = parts.get(i), b = other.parts.get(i);
+                int cmp = a instanceof BigDecimal n ? n.compareTo((BigDecimal)b)
+                        : Arrays.compareUnsigned(((String)a).getBytes(StandardCharsets.UTF_8),
+                                ((String)b).getBytes(StandardCharsets.UTF_8));
+                if (cmp != 0) return cmp;
+            }
+            return 0;
+        }
+        String token() {
+            if (parts.size() == 1 && parts.get(0) instanceof BigDecimal n) return decimal(n);
+            try {
+                return JSON.writeValueAsString(parts.stream().map(v -> v instanceof BigDecimal n ? decimal(n) : v).toList());
+            } catch (IOException e) { throw new IllegalStateException(e); }
+        }
+        static Key parse(String token, List<KeyKind> kinds) {
+            if (token == null || token.length() > 32768) throw new IllegalArgumentException("非法对账主键");
+            try {
+                List<String> values = new ArrayList<>();
+                if (kinds.size() == 1 && kinds.get(0) == KeyKind.NUMBER) values.add(token);
+                else {
+                    var array = JSON.readTree(token);
+                    if (array == null || !array.isArray()) throw new IllegalArgumentException("主键必须为 JSON 数组");
+                    for (var item : array) {
+                        if (!item.isTextual()) throw new IllegalArgumentException("主键分量必须为字符串");
+                        values.add(item.asText());
+                    }
+                }
+                if (values.size() != kinds.size()) throw new IllegalArgumentException("主键列数不匹配");
+                List<Object> parts = new ArrayList<>();
+                for (int i=0;i<kinds.size();i++) {
+                    String value = values.get(i);
+                    if (kinds.get(i) == KeyKind.NUMBER) {
+                        if (!value.matches("-?[0-9]{1,80}(\\\\.[0-9]{1,80})?")) throw new IllegalArgumentException("非法数值主键");
+                        parts.add(new BigDecimal(value).stripTrailingZeros());
+                    } else {
+                        if (value.length() > 4096) throw new IllegalArgumentException("字符串主键过长");
+                        parts.add(value);
+                    }
+                }
+                return new Key(parts);
+            } catch (IOException e) { throw new IllegalArgumentException("主键格式错误", e); }
+        }
+        static String decimal(BigDecimal value) { return value.stripTrailingZeros().toPlainString(); }
+    }
+
+    private record Row(Key key, byte[] hash, Object[] values) {}
 
     private static MessageDigest digest() {
         try {
@@ -153,40 +225,97 @@ public final class ParityService {
         }
     }
 
-    private static Object readValue(ResultSet rows, int index) throws SQLException {
-        Object value = rows.getObject(index);
-        if (value instanceof Clob || value instanceof Blob || value instanceof SQLXML || value instanceof java.sql.Array) {
-            throw new IllegalArgumentException("对账字段包含不支持的大对象或复合类型，请通过字段映射排除");
-        }
-        return value;
+    private static KeyKind keyKind(int type) {
+        return switch (type) {
+            case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT, Types.NUMERIC, Types.DECIMAL -> KeyKind.NUMBER;
+            case Types.CHAR, Types.VARCHAR, Types.NCHAR, Types.NVARCHAR -> KeyKind.TEXT;
+            default -> throw new IllegalArgumentException("对账主键仅支持精确数值和普通字符串类型");
+        };
     }
 
-    private static void hashValue(MessageDigest md, Object value) {
-        if (value == null) {
-            md.update(ByteBuffer.allocate(4).putInt(-1).array());
-            return;
+    static byte[] fieldHash(Object value) throws SQLException {
+        var md = digest();
+        if (value == null) { md.update((byte)0); return md.digest(); }
+        if (value instanceof byte[] binary) { md.update((byte)2); md.update(binary); }
+        else if (value instanceof Blob blob) {
+            try (var in = blob.getBinaryStream()) { binaryHash(md, in, false, null); }
+            catch (IOException e) { throw new SQLException("BLOB 读取失败", e); }
+            finally { blob.free(); }
+        } else if (value instanceof Clob clob) {
+            try (var reader = clob.getCharacterStream()) { textHash(md, reader, false, null); }
+            catch (IOException e) { throw new SQLException("CLOB 读取失败", e); }
+            finally { clob.free(); }
+        } else if (value instanceof CharSequence text) {
+            md.update((byte)1); md.update(text.toString().getBytes(StandardCharsets.UTF_8));
+        } else {
+            if (value instanceof SQLXML || value instanceof java.sql.Array || value instanceof Struct
+                    || value instanceof Ref || value instanceof RowId) throw new IllegalArgumentException("不支持的对账字段类型");
+            md.update((byte)3);
+            String normalized = value instanceof Boolean bool ? (bool ? "1" : "0")
+                    : value instanceof Double d && !Double.isFinite(d) ? d.toString()
+                    : value instanceof Float f && !Float.isFinite(f) ? f.toString()
+                    : value instanceof Number ? new BigDecimal(value.toString()).stripTrailingZeros().toPlainString()
+                    : value instanceof Timestamp time ? time.toLocalDateTime().toString() : value.toString();
+            md.update(normalized.getBytes(StandardCharsets.UTF_8));
         }
-        String normalized = value instanceof Boolean bool ? (bool ? "1" : "0")
-                : value instanceof Double d && !Double.isFinite(d) ? d.toString()
-                : value instanceof Float f && !Float.isFinite(f) ? f.toString()
-                : value instanceof Number ? new BigDecimal(value.toString()).stripTrailingZeros().toPlainString()
-                : value instanceof Timestamp time ? time.toLocalDateTime().toString() : value.toString();
-        byte[] bytes = value instanceof byte[] binary ? binary : normalized.getBytes(StandardCharsets.UTF_8);
-        md.update(ByteBuffer.allocate(4).putInt(bytes.length).array());
-        md.update(bytes);
+        return md.digest();
+    }
+
+    /** A streaming field digest with identical framing for CLOB and VARCHAR / BLOB and byte[]. */
+    private static Object textHash(MessageDigest md, Reader reader, boolean retain, int[] budget) throws IOException {
+        if (reader == null) { md.update((byte)0); return null; }
+        md.update((byte)1);
+        StringBuilder value = retain ? new StringBuilder() : null;
+        try (var writer = new OutputStreamWriter(new DigestOutputStream(OutputStream.nullOutputStream(), md), StandardCharsets.UTF_8)) {
+            char[] buf = new char[8192];
+            int n, total = 0;
+            while ((n = reader.read(buf)) != -1) {
+                writer.write(buf, 0, n);
+                if (retain) {
+                    total += n;
+                    consumeBudget(total, n * 2, budget);
+                    value.append(buf, 0, n);
+                }
+            }
+        }
+        return retain ? value.toString() : null;
+    }
+
+    private static Object binaryHash(MessageDigest md, InputStream in, boolean retain, int[] budget) throws IOException {
+        if (in == null) { md.update((byte)0); return null; }
+        md.update((byte)2);
+        ByteArrayOutputStream value = retain ? new ByteArrayOutputStream() : null;
+        byte[] buf = new byte[8192]; int n, total = 0;
+        while ((n = in.read(buf)) != -1) {
+            md.update(buf, 0, n);
+            if (retain) {
+                total += n; consumeBudget(total, n, budget); value.write(buf, 0, n);
+            }
+        }
+        return retain ? value.toByteArray() : null;
+    }
+
+    private static void consumeBudget(int field, int bytes, int[] budget) throws IOException {
+        if (field > MAX_REPAIR_LOB || (budget[0] -= bytes) < 0) throw new IOException("补数大字段超过单字段/单行内存预算");
     }
 
     private static final class Cursor implements AutoCloseable {
         private final PreparedStatement statement;
         private final ResultSet rows;
-        private BigDecimal previous;
-        private final int columnCount;
+        private Key previous;
+        private final List<KeyKind> keyKinds;
+        private final int[] types;
+        private final boolean retain;
 
-        Cursor(PreparedStatement statement) throws SQLException {
+        Cursor(PreparedStatement statement, List<KeyKind> keyKinds, boolean retain) throws SQLException {
             this.statement = statement;
+            this.keyKinds = keyKinds;
+            this.retain = retain;
             try {
                 this.rows = statement.executeQuery();
-                this.columnCount = rows.getMetaData().getColumnCount();
+                var meta = rows.getMetaData();
+                this.types = new int[meta.getColumnCount()];
+                for (int i=0;i<types.length;i++) types[i]=meta.getColumnType(i+1);
             } catch (SQLException e) {
                 statement.close();
                 throw e;
@@ -194,29 +323,53 @@ public final class ParityService {
         }
 
         Row next() throws SQLException {
-            if (!rows.next()) {
-                return null;
+            if (!rows.next()) return null;
+            List<Object> parts = new ArrayList<>();
+            for (int i=0;i<keyKinds.size();i++) {
+                Object key = keyKinds.get(i)==KeyKind.NUMBER ? rows.getBigDecimal(i+1) : rows.getString(i+1);
+                if (key == null || (key instanceof String str && str.length()>4096)) throw new IllegalArgumentException("主键为空或过长");
+                parts.add(key instanceof BigDecimal n ? n.stripTrailingZeros() : key);
             }
-            BigDecimal key = rows.getBigDecimal(1);
-            if (key == null || (previous != null && previous.compareTo(key) >= 0)) {
-                throw new IllegalArgumentException("对账要求唯一、非空且按数值升序的单列主键");
+            Key key = new Key(parts);
+            if (previous != null && previous.compareTo(key) >= 0) {
+                throw new IllegalArgumentException("数据库主键排序与统一数值/UTF-8 二进制排序不一致或主键重复；拒绝生成不可靠对账结果");
             }
             previous = key;
-            Object[] values = new Object[columnCount];
-            values[0] = key;
+            Object[] values = retain ? new Object[types.length] : null;
+            int[] budget = { MAX_REPAIR_ROW };
             var md = digest();
-            hashValue(md, key);
-            for (int i = 1; i < values.length; i++) {
-                values[i] = readValue(rows, i + 1);
-                hashValue(md, values[i]);
+            for (int i=0;i<types.length;i++) {
+                if (i < parts.size()) {
+                    md.update(fieldHash(parts.get(i)));
+                    if (retain) values[i] = parts.get(i);
+                    continue;
+                }
+                var field = digest();
+                Object value;
+                try {
+                    switch (types[i]) {
+                        case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR,
+                                Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB -> {
+                            try (var reader = rows.getCharacterStream(i+1)) { value=textHash(field,reader,retain,budget); }
+                        }
+                        case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> {
+                            try (var in=rows.getBinaryStream(i+1)) { value=binaryHash(field,in,retain,budget); }
+                        }
+                        default -> {
+                            value=rows.getObject(i+1);
+                            md.update(fieldHash(value));
+                            if (retain) values[i]=value;
+                            continue;
+                        }
+                    }
+                } catch (IOException e) { throw new SQLException("大字段读取/补数预算失败",e); }
+                md.update(field.digest());
+                if (retain) values[i]=value;
             }
             return new Row(key, md.digest(), values);
         }
 
-        @Override
-        public void close() throws SQLException {
-            statement.close();
-        }
+        @Override public void close() throws SQLException { statement.close(); }
     }
 
     private static final class Table implements AutoCloseable {
@@ -272,6 +425,8 @@ public final class ParityService {
         private final Table target;
         private final List<String> sourceColumns = new ArrayList<>();
         private final List<String> targetColumns = new ArrayList<>();
+        private final List<KeyKind> keyKinds;
+        private final String proofScope;
         private final String timeColumn;
         private final Timestamp from;
         private final Timestamp to;
@@ -296,8 +451,8 @@ public final class ParityService {
             }
             var keys = task.tablePrimaryKeys == null ? List.<String>of()
                     : task.tablePrimaryKeys.getOrDefault(table, List.of());
-            if (keys.size() != 1) {
-                throw new IllegalArgumentException("对账要求任务已保存单列数值主键，请通过源表选择器更新任务");
+            if (keys.isEmpty() || keys.size() > 16) {
+                throw new IllegalArgumentException("对账要求任务保存 1 至 16 列物理主键，请通过源表选择器更新任务");
             }
             timeColumn = hasText(request.timeColumn) ? request.timeColumn : null;
             from = timestamp(request.from);
@@ -323,17 +478,23 @@ public final class ParityService {
                         sourceColumns.add(findColumn(sourceNames, column));
                     }
                 }
-                String pk = findColumn(sourceColumns, keys.get(0));
-                sourceColumns.remove(pk);
-                sourceColumns.add(0, pk);
+                List<String> pks = keys.stream().map(k -> findColumn(sourceColumns, k)).toList();
+                if (new HashSet<>(pks).size() != pks.size()) throw new IllegalArgumentException("重复主键列");
+                sourceColumns.removeAll(pks);
+                sourceColumns.addAll(0, pks);
                 for (String column : sourceColumns) {
                     findColumn(sourceNames, column);
                     String destination = mapped == null || mapped.isEmpty() ? column
                             : mapped.get(findColumn(new ArrayList<>(mapped.keySet()), column));
                     targetColumns.add(findColumn(targetNames, destination));
                 }
-                verifyKey(source, sourceColumns.get(0));
-                verifyKey(target, targetColumns.get(0));
+                if (new HashSet<>(targetColumns).size()!=targetColumns.size()) throw new IllegalArgumentException("目标字段映射重复");
+                keyKinds = verifyKey(source, sourceColumns.subList(0, keys.size()));
+                if (!keyKinds.equals(verifyKey(target, targetColumns.subList(0, keys.size()))))
+                    throw new IllegalArgumentException("源与目标主键类型不兼容");
+                proofScope = TaskRunnerService.positionFingerprint(task,src,dst) + "|" + table
+                        + "|" + Objects.toString(request.timeColumn,"") + "|" + Objects.toString(request.from,"")
+                        + "|" + Objects.toString(request.to,"") + "|" + sourceColumns + "|" + targetColumns;
                 if (timeColumn != null) {
                     findColumn(sourceColumns, timeColumn);
                 }
@@ -343,50 +504,42 @@ public final class ParityService {
             }
         }
 
-        private static void verifyKey(Table table, String expected) throws SQLException {
-            String sql = "SELECT " + table.quote(expected) + " FROM " + table.name + " WHERE 1=0";
+        private static List<KeyKind> verifyKey(Table table, List<String> expected) throws SQLException {
+            String sql = "SELECT " + columnSql(table, expected) + " FROM " + table.name + " WHERE 1=0";
             String[] path = table.tablePath;
             try (Statement statement = table.connection.createStatement(); ResultSet rows = statement.executeQuery(sql)) {
-                if (switch (rows.getMetaData().getColumnType(1)) {
-                    case Types.TINYINT, Types.SMALLINT, Types.INTEGER, Types.BIGINT, Types.NUMERIC, Types.DECIMAL -> false;
-                    default -> true;
-                }) {
-                    throw new IllegalArgumentException("对账主键必须为数值类型");
-                }
-            }
-            if ("starrocks".equals(table.type)) {
-                try (Statement statement = table.connection.createStatement();
-                        ResultSet rows = statement.executeQuery("SHOW CREATE TABLE " + table.name)) {
-                    String ddl = rows.next() ? rows.getString(2) : "";
-                    String key = java.util.regex.Pattern.quote(expected);
-                    var primary = java.util.regex.Pattern.compile("(?i)\\bPRIMARY\\s+KEY\\s*\\(\\s*`?" + key + "`?\\s*\\)");
-                    if (!primary.matcher(ddl).find()) {
-                        throw new IllegalArgumentException("目标 StarRocks 表须使用对应的单列主键模型");
+                var meta = rows.getMetaData();
+                List<KeyKind> kinds = new ArrayList<>();
+                for (int i=1;i<=expected.size();i++) kinds.add(keyKind(meta.getColumnType(i)));
+                if ("starrocks".equals(table.type)) {
+                    try (Statement st = table.connection.createStatement(); ResultSet ddlRows = st.executeQuery("SHOW CREATE TABLE " + table.name)) {
+                        String ddl = ddlRows.next() ? ddlRows.getString(2) : "";
+                        var pattern = java.util.regex.Pattern.compile("(?i)\\\\bPRIMARY\\\\s+KEY\\\\s*\\\\(([^)]*)\\\\)");
+                        var match = pattern.matcher(ddl);
+                        if (!match.find()) throw new IllegalArgumentException("StarRocks 必须使用主键模型");
+                        var actual = Arrays.stream(match.group(1).split(",")).map(v->v.trim().replace("`","")).toList();
+                        if (!new HashSet<>(actual).equals(new HashSet<>(expected)) || actual.size()!=expected.size())
+                            throw new IllegalArgumentException("StarRocks 物理主键不匹配");
                     }
-                }
-            } else {
-                try (Statement statement = table.connection.createStatement();
-                        ResultSet rows = statement.executeQuery(sql)) {
-                    var meta = rows.getMetaData();
-                    String catalog = meta.getCatalogName(1);
-                    String schema = meta.getSchemaName(1);
-                    String name = meta.getTableName(1);
-                    if (name == null || name.isBlank()) name = path[path.length - 1];
-                    if ((schema == null || schema.isBlank()) && path.length > 1 && !"mysql".equals(table.type)) {
-                        schema = path[path.length - 2];
-                    }
-                    if ((catalog == null || catalog.isBlank())
-                            && (path.length == 3 || path.length == 2 && "mysql".equals(table.type))) {
-                        catalog = path[0];
-                    }
-                    try (ResultSet keys = table.connection.getMetaData().getPrimaryKeys(
-                            catalog == null || catalog.isBlank() ? table.connection.getCatalog() : catalog,
-                            schema == null || schema.isBlank() ? null : schema, name)) {
-                        if (!keys.next() || !expected.equalsIgnoreCase(keys.getString("COLUMN_NAME")) || keys.next()) {
-                            throw new IllegalArgumentException("源表及目标表必须使用映射后的单列主键");
+                } else {
+                    String catalog=meta.getCatalogName(1), schema=meta.getSchemaName(1), name=meta.getTableName(1);
+                    if (name==null || name.isBlank()) name=path[path.length-1];
+                    boolean mysql=table.dialect instanceof JdbcDialect.MySqlDialect;
+                    if (schema==null || schema.isBlank()) schema=path.length>1 && !mysql ? path[path.length-2] : null;
+                    if (catalog==null || catalog.isBlank()) catalog=path.length==3 || path.length==2 && mysql ? path[0] : table.connection.getCatalog();
+                    if (!mysql && (schema==null || schema.isBlank())) schema=table.connection.getSchema();
+                    if (mysql ? catalog==null || catalog.isBlank() : schema==null || schema.isBlank())
+                        throw new SQLException("无法确定主键元数据的命名空间");
+                    Set<String> physical=new HashSet<>();
+                    try (ResultSet keys=table.connection.getMetaData().getPrimaryKeys(catalog,schema,name)) {
+                        while(keys.next()) {
+                            if (!name.equals(keys.getString("TABLE_NAME")) || !physical.add(keys.getString("COLUMN_NAME")))
+                                throw new SQLException("主键元数据不明确");
                         }
                     }
+                    if (!physical.equals(new HashSet<>(expected))) throw new IllegalArgumentException("源/目标物理主键不匹配");
                 }
+                return List.copyOf(kinds);
             }
         }
 
@@ -401,55 +554,77 @@ public final class ParityService {
             return matches.get(0);
         }
 
-        Cursor scan(boolean left) throws SQLException {
-            Table table = left ? source : target;
-            table.beginRead();
-            return query(left, null);
+        String proof(Key key, Row src, Row dst) throws SQLException {
+            var md=digest();
+            md.update(fieldHash(proofScope));
+            md.update(fieldHash(key.token()));
+            md.update(src.hash);
+            md.update((byte)(dst==null ? 0 : 1));
+            if (dst!=null) md.update(dst.hash);
+            return HexFormat.of().formatHex(md.digest());
         }
 
-        Row find(boolean left, BigDecimal key) throws SQLException {
-            try (Cursor cursor = query(left, key)) {
-                Row row = cursor.next();
-                if (row != null && cursor.next() != null) {
-                    throw new IllegalArgumentException("主键查询返回多行");
-                }
+        Row requirePreview(Key key, String expected, boolean retain) throws SQLException {
+            Row src=find(true,key,retain), dst=find(false,key,false);
+            if (src==null || expected==null || !proof(key,src,dst).equals(expected))
+                throw new IllegalStateException("对账预览已失效，数据或配置发生变化，请重新对账");
+            return src;
+        }
+
+        Cursor scan(boolean left) throws SQLException {
+            Table table=left ? source : target;
+            table.beginRead();
+            return query(left,null,false);
+        }
+
+        Row find(boolean left, Key key, boolean retain) throws SQLException {
+            try (Cursor cursor=query(left,key,retain)) {
+                Row row=cursor.next();
+                if (row!=null && (row.key.compareTo(key)!=0 || cursor.next()!=null))
+                    throw new IllegalArgumentException("主键查询结果不精确（可能存在排序规则或大小写差异）");
                 return row;
             }
         }
 
-        Cursor query(boolean left, BigDecimal key) throws SQLException {
-            Table table = left ? source : target;
-            List<String> columns = left ? sourceColumns : targetColumns;
-            String keySql = table.quote(columns.get(0));
-            String sql = "SELECT " + columnSql(table, columns) + " FROM " + table.name;
-            List<String> conditions = new ArrayList<>();
-            if (key != null) {
-                conditions.add(keySql + " = ?");
+        Cursor query(boolean left, Key key, boolean retain) throws SQLException {
+            Table table=left ? source : target;
+            List<String> columns=left ? sourceColumns : targetColumns;
+            List<String> pk=columns.subList(0,keyKinds.size());
+            String sql="SELECT "+columnSql(table,columns)+" FROM "+table.name;
+            List<String> conditions=new ArrayList<>();
+            if(key!=null) for(String col:pk) conditions.add(table.quote(col)+" = ?");
+            boolean scoped=timeColumn!=null && (key==null || left);
+            if(scoped) {
+                String timeSql=table.quote(columns.get(sourceColumns.indexOf(findColumn(sourceColumns,timeColumn))));
+                if(from!=null) conditions.add(timeSql+" >= ?");
+                if(to!=null) conditions.add(timeSql+" < ?");
             }
-            // Apply the scope to source repairs only, so an existing out-of-scope target row can be updated.
-            boolean scoped = timeColumn != null && (key == null || left);
-            if (scoped) {
-                String timeSql = table.quote(columns.get(sourceColumns.indexOf(findColumn(sourceColumns, timeColumn))));
-                if (from != null) conditions.add(timeSql + " >= ?");
-                if (to != null) conditions.add(timeSql + " < ?");
+            if(!conditions.isEmpty()) sql+=" WHERE "+String.join(" AND ",conditions);
+            List<String> order=new ArrayList<>();
+            for(int i=0;i<pk.size();i++) {
+                String col=table.quote(pk.get(i));
+                if(keyKinds.get(i)==KeyKind.TEXT) {
+                    if(table.dialect instanceof JdbcDialect.MySqlDialect && !"starrocks".equals(table.type))
+                        col="CAST("+col+" AS BINARY)";
+                    else if("postgres".equals(table.type)) col="convert_to("+col+", 'UTF8')";
+                }
+                order.add(col);
             }
-            if (!conditions.isEmpty()) sql += " WHERE " + String.join(" AND ", conditions);
-            sql += " ORDER BY " + keySql;
-            var statement = table.connection.prepareStatement(sql);
+            sql+=" ORDER BY "+String.join(", ",order);
+            var statement=table.connection.prepareStatement(sql);
             try {
                 statement.setQueryTimeout(120);
-                if (key == null) {
-                    boolean mysqlStreaming = table.connection.getClass().getName().startsWith("com.mysql.cj.jdbc.");
+                if(key==null) {
+                    boolean mysqlStreaming=table.connection.getClass().getName().startsWith("com.mysql.cj.jdbc.");
                     statement.setFetchSize(mysqlStreaming ? Integer.MIN_VALUE : 1000);
                 }
-                int param = 1;
-                if (key != null) statement.setBigDecimal(param++, key);
-                if (scoped && from != null) statement.setTimestamp(param++, from);
-                if (scoped && to != null) statement.setTimestamp(param, to);
-                return new Cursor(statement);
-            } catch (SQLException | RuntimeException e) {
-                statement.close();
-                throw e;
+                int param=1;
+                if(key!=null) for(Object value:key.parts) statement.setObject(param++,value);
+                if(scoped && from!=null) statement.setTimestamp(param++,from);
+                if(scoped && to!=null) statement.setTimestamp(param,to);
+                return new Cursor(statement,keyKinds,retain);
+            } catch(SQLException|RuntimeException e) {
+                statement.close(); throw e;
             }
         }
 
@@ -470,19 +645,17 @@ public final class ParityService {
         }
 
         void update(Row row) throws SQLException {
-            if (targetColumns.size() == 1) {
-                return;
-            }
-            var assignments = targetColumns.subList(1, targetColumns.size()).stream()
-                    .map(c -> target.quote(c) + " = ?").toList();
-            try (var statement = target.connection.prepareStatement("UPDATE " + target.name + " SET "
-                    + String.join(", ", assignments) + " WHERE " + target.quote(targetColumns.get(0)) + " = ?")) {
+            int keyCount=keyKinds.size();
+            if(targetColumns.size()==keyCount) return;
+            var assignments=targetColumns.subList(keyCount,targetColumns.size()).stream().map(c->target.quote(c)+" = ?").toList();
+            var predicate=targetColumns.subList(0,keyCount).stream().map(c->target.quote(c)+" = ?").toList();
+            try(var statement=target.connection.prepareStatement("UPDATE "+target.name+" SET "
+                    +String.join(", ",assignments)+" WHERE "+String.join(" AND ",predicate))) {
                 statement.setQueryTimeout(120);
-                for (int i = 1; i < row.values.length; i++) statement.setObject(i, row.values[i]);
-                statement.setBigDecimal(row.values.length, row.key);
-                if (statement.executeUpdate() != 1) {
-                    throw new SQLException("目标记录已发生并发变化");
-                }
+                int param=1;
+                for(int i=keyCount;i<row.values.length;i++) statement.setObject(param++,row.values[i]);
+                for(Object value:row.key.parts) statement.setObject(param++,value);
+                if(statement.executeUpdate()!=1) throw new SQLException("目标记录已发生并发变化");
             }
         }
 
