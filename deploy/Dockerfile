@@ -4,7 +4,8 @@ FROM ${JAVA_IMAGE}
 WORKDIR /opt/datasyncpilot
 RUN groupadd -g 10001 datasync && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin datasync \
     && mkdir -p /var/lib/datasyncpilot /opt/datasyncpilot/vendor \
-    && chown 10001:10001 /var/lib/datasyncpilot
+    && touch /var/lib/datasyncpilot/.volume-owner \
+    && chown -R 10001:10001 /var/lib/datasyncpilot
 COPY target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar target/
 COPY target/runtime-libs/ target/runtime-libs/
 COPY target/capture-worker/ target/capture-worker/

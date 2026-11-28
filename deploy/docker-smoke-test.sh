@@ -11,10 +11,11 @@ cluster=()
 cleanup() {
   rc=$?
   if [[ ${#cluster[@]} -gt 0 ]]; then
-    if [[ $rc -ne 0 ]]; then "${cluster[@]}" ps || true; fi
+    if [[ $rc -ne 0 ]]; then "${cluster[@]}" ps || true; "${cluster[@]}" logs --tail=80 || true; fi
     "${cluster[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
   if [[ ${#standalone[@]} -gt 0 ]]; then
+    if [[ $rc -ne 0 ]]; then "${standalone[@]}" ps || true; "${standalone[@]}" logs --tail=80 || true; fi
     "${standalone[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
   docker image rm "$image" >/dev/null 2>&1 || true
