@@ -49,6 +49,7 @@ chmod 644 "$tmp/truststore.p12"
 cp deploy/container-nodes.example.json "$tmp/nodes.json"
 chmod 644 "$tmp/nodes.json"
 umask 077
+printf 'CDC_ADMIN_INITIAL_PASSWORD=%s\nCDC_JVM_HEAP=512m\n' "$password" > "$tmp/standalone.env"
 printf 'CDC_ADMIN_INITIAL_PASSWORD=%s\nCDC_JVM_HEAP=512m\nDSP_WORKER_A_TOKEN=%s\nDSP_WORKER_B_TOKEN=%s\nJAVA_TOOL_OPTIONS=-Djavax.net.ssl.trustStore=/etc/datasyncpilot/truststore.p12 -Djavax.net.ssl.trustStorePassword=%s\n' \
   "$password" "$token_a" "$token_b" "$trustpass" > "$tmp/master.env"
 printf 'CDC_WORKER_TOKEN=%s\nCDC_WORKER_CAPACITY=2\nCDC_JVM_HEAP=512m\n' "$token_a" > "$tmp/worker-a.env"
@@ -70,7 +71,8 @@ DSP_WORKER_ENV=$tmp/worker-a.env
 DSP_WORKER_TLS=$tmp/tls-a
 DSP_WORKER_BIND_IP=127.0.0.1
 EOF
-standalone=("${compose[@]}" -f deploy/compose.standalone.yaml)
+sed "s|^DSP_MASTER_ENV=.*|DSP_MASTER_ENV=$tmp/standalone.env|" "$tmp/docker.env" > "$tmp/standalone-docker.env"
+standalone=(docker compose --project-name "$project" --env-file "$tmp/standalone-docker.env" -f deploy/compose.standalone.yaml)
 cluster=("${compose[@]}" -f deploy/compose.master.yaml -f deploy/compose.cluster.yaml)
 "${standalone[@]}" config --quiet
 "${cluster[@]}" config --quiet

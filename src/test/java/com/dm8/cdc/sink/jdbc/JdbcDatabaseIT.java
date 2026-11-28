@@ -167,6 +167,43 @@ class JdbcDatabaseIT {
     }
 
     @Test
+    void postgresSinkFencesStaleWriterAndMetadata() throws Exception {
+        if(!"postgres".equals(dialectName))return;
+        String leaseName="dsp_fence_"+UUID.randomUUID().toString().replace("-","");
+        String leaseTable=dialect.quoteIdentifier(namespace)+"."+dialect.quoteIdentifier(leaseName);
+        var lease=new com.dm8.cdc.platform.service.PostgresTaskLease(namespace,leaseName);
+        try(var conn=connect();var st=conn.createStatement()){
+            st.execute("CREATE TABLE "+leaseTable+" (task_key VARCHAR(128) PRIMARY KEY,owner_id UUID NOT NULL,epoch BIGINT NOT NULL,expires_at TIMESTAMPTZ NOT NULL)");
+            try(var f=new Fixture(schema(DataTypes.STRING()),true)){
+                var a=lease.acquire(conn,"task",UUID.randomUUID(),java.time.Duration.ofSeconds(30)).orElseThrow();
+                var fenceA=new JdbcFence(namespace,leaseName,"task",a.owner(),a.epoch());
+                var ca=new JdbcSinkConfig(dialectName,url,user,password,100,60000,false,false,true,false,fenceA);
+                new JdbcMetadataApplier(ca).applySchemaChange(f.event());
+                try(var old=new JdbcEventSinkWriter(ca)){
+                    old.write(f.event(),null);
+                    old.write(DataChangeEvent.insertEvent(f.table,row(f.schema,1,1,"old",null,null)),null);
+                    old.flush(false);
+                    assertTrue(lease.release(conn,a));
+                    var b=lease.acquire(conn,"task",UUID.randomUUID(),java.time.Duration.ofSeconds(30)).orElseThrow();
+                    var cb=new JdbcSinkConfig(dialectName,url,user,password,100,60000,false,false,false,false,
+                            new JdbcFence(namespace,leaseName,"task",b.owner(),b.epoch()));
+                    try(var current=new JdbcEventSinkWriter(cb)){
+                        current.write(f.event(),null);
+                        current.write(DataChangeEvent.insertEvent(f.table,row(f.schema,1,1,"new",null,null)),null);
+                        current.flush(false);
+                    }
+                    old.write(DataChangeEvent.insertEvent(f.table,row(f.schema,1,1,"stale",null,null)),null);
+                    assertThrows(IOException.class,()->old.flush(false));
+                    assertThrows(org.apache.flink.cdc.common.exceptions.SchemaEvolveException.class,
+                            ()->new JdbcMetadataApplier(ca).applySchemaChange(f.event()));
+                    f.assertRow(1,1,"new",null,null);
+                    assertEquals(1,f.count());
+                }
+            }finally{st.execute("DROP TABLE "+leaseTable);}
+        }
+    }
+
+    @Test
     void realReconciliationPreviewsRepairsAndRejectsStaleContent() throws Exception {
         var schema = schema(DataTypes.STRING());
         try (var src = new Fixture(schema, true); var dst = new Fixture(schema, true)) {
