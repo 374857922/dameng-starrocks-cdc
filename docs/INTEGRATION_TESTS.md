@@ -36,3 +36,31 @@ These are **target sink integration tests**. They do not start Flink, read sourc
 ## Next end-to-end gate
 
 Use authorized DM8/Kingbase source instances and StarRocks/JDBC targets with independently verified test data. Required scenarios: initial snapshot and changes during snapshot, source commit/rollback, inserts/updates/deletes including PK changes, large CLOB/BLOB and literal placeholders, actual kill/restart from retained checkpoint, target interruption, source interruption, DDL, and exact final source/target parity after quiescing writes. Record engine version, driver and vendor JAR hashes, event/offset observations, checkpoint ID, counts, canonical row hashes, lag and error results. No real source capture certification until those tests run successfully.
+
+## Domestic source end-to-end recovery test
+
+A separate opt-in `cdc-e2e` profile starts the packaged application as a real child JVM. It supports DM8 or Kingbase source and StarRocks, MySQL or PostgreSQL target. It needs the already authorized/pinned vendor connector JAR in the normal deployment location and a correctly configured source logging/replication environment. The suite does not install vendor binaries or alter server-wide configuration.
+
+Set the following environment variables for **isolated, dedicated test databases only**. No production connection is acceptable.
+
+| Variable | Example / meaning |
+|---|---|
+| CDC_E2E_ALLOW_DDL | YES (explicit fixture DDL permission) |
+| CDC_E2E_SOURCE_TYPE | dameng or kingbase |
+| CDC_E2E_SOURCE_HOST / PORT | 127.0.0.1 / 5236 |
+| CDC_E2E_SOURCE_DATABASE | DAMENG or the Kingbase database |
+| CDC_E2E_SOURCE_NAMESPACE | dedicated existing source schema |
+| CDC_E2E_SOURCE_USER / PASSWORD | test credentials |
+| CDC_E2E_TARGET_TYPE | starrocks, mysql or postgres |
+| CDC_E2E_TARGET_HOST / PORT | target JDBC endpoint |
+| CDC_E2E_TARGET_DATABASE | existing test database |
+| CDC_E2E_TARGET_NAMESPACE | existing target database/schema |
+| CDC_E2E_TARGET_USER / PASSWORD | test credentials |
+| CDC_E2E_TARGET_LOAD_URL | StarRocks only, e.g. 127.0.0.1:8040 |
+
+Run `mvn -B -ntp -Pcdc-e2e verify` from the repository root (one integration profile at a time).
+The test creates unique tables on both sides, seeds snapshot rows (including Unicode and CLOB/TEXT), runs real CDC, compares every field, tests committed/rolled-back transactions, waits for a completed checkpoint, kills the JVM and its descendants, writes during downtime, restarts with the same YAML/checkpoint directory, and requires exact parity including a deletion during downtime and a new completed checkpoint. A final post-recovery change must also arrive. It refuses to proceed when the process exits or an expected phase times out.
+
+Only the tables actually created by this test are dropped in cleanup. Kingbase can leave a uniquely named replication slot `dbz_kb_<task-id>`; after all workers stop, inspect and remove that test-only slot using the DBA-approved command. Do not remove slots belonging to other jobs. If a test is interrupted, check for leftover child processes, fixture tables and that slot. The temporary working directory is private; YAML is deleted in finally, successful runs remove temporary checkpoints/logs, failed runs retain them for investigation and may contain sensitive data. Do not upload them publicly. The test uses a 256 KiB-class text fixture below StarRocks' 1 MiB limit. Strict LOB policy may intentionally fail if the vendor capture cannot provide complete data; this is a failed acceptance gate, not a reason to fall back silently.
+
+This profile is not run automatically on GitHub-hosted runners (licensed source and vendor JAR are not present). It has been authored but not certified against real DM8/Kingbase here. It does not prove event-by-event exactly-once or cover 72-hour stress/DDL evolution/network partition yet.

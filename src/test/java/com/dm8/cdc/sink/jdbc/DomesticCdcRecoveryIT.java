@@ -1,0 +1,321 @@
+package com.dm8.cdc.sink.jdbc;
+
+import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
+import com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig;
+import com.dm8.cdc.platform.service.DiagnosticService;
+import com.dm8.cdc.platform.service.FlinkRecovery;
+import com.dm8.cdc.platform.service.PipelineYamlBuilder;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.CleanupMode;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.File;
+import java.math.BigDecimal;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Real, opt-in domestic source -> packaged Flink process -> database recovery acceptance gate. */
+class DomesticCdcRecoveryIT {
+    @TempDir(cleanup = CleanupMode.ON_SUCCESS) Path work;
+    private static final Duration PHASE_TIMEOUT = Duration.ofMinutes(3);
+    private static final String LARGE = "数据同步-中文-".repeat(12000);
+
+    record Row(String body, String amount) {}
+
+    @Test
+    @Timeout(value = 20, unit = TimeUnit.MINUTES)
+    void snapshotStreamingRollbackAndForcedProcessRecovery() throws Exception {
+        assertEquals("YES", System.getenv("CDC_E2E_ALLOW_DDL"), "Use only isolated databases and explicitly authorize fixture DDL");
+        var source = config("SOURCE", List.of("dameng", "kingbase"));
+        var target = config("TARGET", List.of("starrocks", "mysql", "postgres"));
+        String token = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+        String sourceNamespace = identifier(required("SOURCE_NAMESPACE"));
+        String targetNamespace = identifier(required("TARGET_NAMESPACE"));
+        String sourceLeaf = source.type.equals("dameng") ? "DSP_E2E_" + token.toUpperCase(java.util.Locale.ROOT) : "dsp_e2e_" + token;
+        String targetLeaf = "dsp_e2e_dst_" + token;
+        String id = source.type.equals("dameng") ? "ID" : "id";
+        String body = source.type.equals("dameng") ? "BODY" : "body";
+        String amount = source.type.equals("dameng") ? "AMOUNT" : "amount";
+        var src = new Endpoint(source, sourceNamespace, sourceLeaf, id, body, amount);
+        var dst = new Endpoint(target, targetNamespace, targetLeaf, id, body, amount);
+        Path yaml = work.resolve("pipeline.yaml");
+        Path checkpoints = work.resolve("checkpoints");
+        Path firstLog = work.resolve("first.log"), secondLog = work.resolve("recovered.log");
+        Process process = null;
+        try (src; dst) {
+            src.create();
+            dst.create();
+            // Use a unique task id for the Kingbase logical replication slot.
+            var task = new SyncTaskConfig();
+            task.id = token;
+            task.name = "DataSyncPilot acceptance " + token;
+            task.tables = List.of(src.namespace + "." + src.leaf);
+            task.targetDatabase = dst.namespace;
+            task.customMappings = Map.of(task.tables.get(0), dst.namespace + "." + dst.leaf);
+            task.lowerCaseTableName = false;
+            task.tablePrimaryKeys = Map.of(task.tables.get(0), List.of(id));
+            task.autoCreateTable = false;
+            task.flushIntervalMs = 1000L;
+            task.sinkBatchSize = 10;
+            task.parallelism = 1;
+            writePrivate(yaml, PipelineYamlBuilder.buildYaml(source, target, task, false));
+            System.out.println("E2E fixture token=" + token + "; source=" + src.namespace + "." + src.leaf
+                    + "; target=" + dst.namespace + "." + dst.leaf + "; diagnostics=" + work);
+            if ("kingbase".equals(source.type)) System.out.println("Test-only replication slot: dbz_kb_" + token);
+
+            try {
+                src.insert(1, LARGE, "12.3400");
+                src.insert(2, "will delete while offline", "1.0000");
+                src.insert(3, null, null);
+                process = launch(yaml, checkpoints, firstLog);
+                awaitParity(process, src, dst, "initial snapshot");
+                src.update(1, "committed update 中文", "5.4321");
+                src.insert(4, LARGE + "new", "-0.0010");
+                src.rollbackInsert(99);
+                awaitParity(process, src, dst, "streaming CRUD and rollback");
+                long committedObservedAt = System.currentTimeMillis();
+                var checkpoint = awaitCheckpoint(process, checkpoints, committedObservedAt, null);
+                stop(process); process = null;
+                System.out.println("Killed first JVM after checkpoint #" + checkpoint.id());
+
+                src.delete(2); // fresh snapshot alone must not hide an offline delete in a pre-existing target
+                src.update(1, LARGE + "offline", "999.0001");
+                src.insert(5, "offline insert", null);
+                src.rollbackInsert(98);
+                assertNotEquals(src.read(), dst.read(), "Offline changes must not have reached stopped target");
+                long restartAt = System.currentTimeMillis();
+                process = launch(yaml, checkpoints, secondLog);
+                awaitParity(process, src, dst, "restore including offline delete/update/insert");
+                assertTrue(logContains(secondLog, "Resuming from retained checkpoint #" + checkpoint.id()),
+                        "Restart did not select the retained checkpoint; inspect " + secondLog);
+                src.update(5, "after restart", "7.0000");
+                awaitParity(process, src, dst, "post-recovery streaming");
+                var recovered = awaitCheckpoint(process, checkpoints, restartAt, checkpoint.directory().getParent());
+                System.out.println("New job completed checkpoint #" + recovered.id());
+                assertEquals(src.read(), dst.read());
+            } finally {
+                try { if (process != null) stop(process); }
+                finally { Files.deleteIfExists(yaml); }
+            }
+        }
+    }
+
+    private static DataSourceConfig config(String prefix, List<String> allowed) {
+        var ds = new DataSourceConfig();
+        ds.type = required(prefix + "_TYPE");
+        if (!allowed.contains(ds.type)) throw new IllegalArgumentException("Unsupported " + prefix + " dialect");
+        ds.captureEngine = "debezium";
+        ds.host = required(prefix + "_HOST");
+        ds.port = Integer.parseInt(required(prefix + "_PORT"));
+        ds.databaseName = required(prefix + "_DATABASE");
+        ds.username = required(prefix + "_USER");
+        ds.password = required(prefix + "_PASSWORD");
+        if ("starrocks".equals(ds.type)) ds.loadUrl = required(prefix + "_LOAD_URL");
+        DiagnosticService.validateDataSourceConfig(ds);
+        return ds;
+    }
+
+    private static String required(String suffix) {
+        String name = "CDC_E2E_" + suffix;
+        String value = System.getenv(name);
+        if (value == null || value.isBlank()) throw new IllegalStateException("Missing " + name);
+        return value;
+    }
+
+    private static String identifier(String name) {
+        if (!name.matches("[A-Za-z_][A-Za-z0-9_]{0,63}")) throw new IllegalArgumentException("Use a simple dedicated namespace");
+        return name;
+    }
+
+    private static void writePrivate(Path file, String content) throws Exception {
+        if (Files.getFileStore(file.getParent()).supportsFileAttributeView("posix")) {
+            Files.createFile(file, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
+        } else {
+            Files.createFile(file);
+        }
+        Files.writeString(file, content);
+    }
+
+    private static Process launch(Path yaml, Path checkpoints, Path log) throws Exception {
+        Path root = Path.of("").toAbsolutePath();
+        Path libs = root.resolve("target/runtime-libs");
+        Path jar = root.resolve("target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar");
+        Path runtime = libs.resolve("flink-cdc-runtime-3.7.0-2.2.jar");
+        assertTrue(Files.isRegularFile(jar) && Files.isRegularFile(runtime), "Run the packaged verify lifecycle");
+        String java = Path.of(System.getProperty("java.home"), "bin",
+                System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win") ? "java.exe" : "java").toString();
+        String cp = String.join(File.pathSeparator, jar.toString(), runtime.toString(), libs.resolve("*").toString());
+        writePrivate(log, "");
+        var builder = new ProcessBuilder(java, "-Xmx2g", "-cp", cp, "com.dm8.cdc.app.DamengToStarRocksApp",
+                "--yaml", yaml.toString(), "--checkpoint-dir", checkpoints.toString());
+        builder.directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
+        // Do not pass the test credential environment to capture children; the private YAML contains the required credentials.
+        builder.environment().keySet().removeIf(key -> key.startsWith("CDC_E2E_"));
+        return builder.start();
+    }
+
+    private static void stop(Process process) throws Exception {
+        var children = process.descendants().toList();
+        process.destroyForcibly();
+        for (var child : children) if (child.isAlive()) child.destroyForcibly();
+        assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Flink JVM did not stop");
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+        for (var child : children) {
+            while (child.isAlive() && System.nanoTime() < deadline) Thread.sleep(100);
+            assertFalse(child.isAlive(), "Capture child did not stop: " + child.pid());
+        }
+    }
+
+    private static void requireAlive(Process process, String phase) {
+        assertTrue(process.isAlive(), "Flink exited during " + phase + "; inspect the private process log");
+    }
+
+    private static void awaitParity(Process process, Endpoint src, Endpoint dst, String phase) throws Exception {
+        Map<Long, Row> expected = src.read();
+        long deadline = System.nanoTime() + PHASE_TIMEOUT.toNanos();
+        Map<Long, Row> actual = Map.of();
+        while (System.nanoTime() < deadline) {
+            requireAlive(process, phase);
+            actual = dst.read();
+            if (expected.equals(actual)) return;
+            Thread.sleep(1000);
+        }
+        // Do not dump row images (including large CLOB values) into the test report.
+        fail(phase + ": expected keys=" + expected.keySet() + ", actual keys=" + actual.keySet() + "; row values may differ");
+    }
+
+    private static FlinkRecovery.RetainedCheckpoint awaitCheckpoint(Process process, Path root, long after,
+            Path previousJob) throws Exception {
+        long deadline = System.nanoTime() + PHASE_TIMEOUT.toNanos();
+        while (System.nanoTime() < deadline) {
+            requireAlive(process, "checkpoint");
+            var newest = FlinkRecovery.newestComplete(root);
+            if (newest.isPresent()) {
+                var checkpoint = newest.get();
+                if (checkpoint.completedAt() >= after
+                        && !checkpoint.directory().getParent().equals(previousJob)) return checkpoint;
+            }
+            Thread.sleep(1000);
+        }
+        throw new AssertionError("No fresh completed checkpoint; inspect " + root);
+    }
+
+    private static boolean logContains(Path file, String value) throws Exception {
+        try (var lines = Files.lines(file)) {
+            return lines.anyMatch(line -> line.contains(value));
+        }
+    }
+
+    static final class Endpoint implements AutoCloseable {
+        final DataSourceConfig config;
+        final JdbcDialect dialect;
+        final String namespace, leaf, table, id, body, amount;
+        boolean owned;
+
+        Endpoint(DataSourceConfig config, String namespace, String leaf, String id, String body, String amount) {
+            this.config = config;
+            this.namespace = namespace;
+            this.leaf = leaf;
+            dialect = JdbcDialect.of(config.type.equals("starrocks") ? "mysql" : config.type);
+            table = q(namespace) + "." + q(leaf);
+            this.id = q(id); this.body = q(body); this.amount = q(amount);
+        }
+
+        String q(String name) { return dialect.quoteIdentifier(name); }
+
+        Connection open() throws SQLException {
+            return DriverManager.getConnection(DiagnosticService.buildJdbcUrl(config), config.username, config.password);
+        }
+
+        void create() throws SQLException {
+            String text = switch (config.type) {
+                case "dameng" -> "CLOB";
+                case "mysql" -> "LONGTEXT";
+                case "starrocks" -> "VARCHAR(1048576)";
+                default -> "TEXT";
+            };
+            String columns = id + " BIGINT NOT NULL, " + body + " " + text + ", " + amount + " DECIMAL(18,4)";
+            String sql = "CREATE TABLE " + table + " (" + columns;
+            if ("starrocks".equals(config.type)) {
+                sql += ") PRIMARY KEY (" + id + ") DISTRIBUTED BY HASH(" + id + ") BUCKETS 1 PROPERTIES (\"replication_num\"=\"1\")";
+            } else {
+                sql += ", PRIMARY KEY (" + id + "))";
+                if ("mysql".equals(config.type)) sql += " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+            }
+            try (var conn = open(); var st = conn.createStatement()) {
+                st.execute(sql);
+                owned = true;
+            }
+        }
+
+        void insert(long key, String value, String number) throws SQLException {
+            try (var conn = open()) {
+                insert(conn, key, value, number);
+            }
+        }
+
+        private void insert(Connection conn, long key, String value, String number) throws SQLException {
+            try (var ps = conn.prepareStatement("INSERT INTO " + table + " (" + id + "," + body + "," + amount + ") VALUES (?,?,?)")) {
+                ps.setLong(1, key); ps.setString(2, value); ps.setBigDecimal(3, number == null ? null : new BigDecimal(number));
+                assertEquals(1, ps.executeUpdate());
+            }
+        }
+
+        void update(long key, String value, String number) throws SQLException {
+            try (var conn = open(); var ps = conn.prepareStatement("UPDATE " + table + " SET " + body + "=?," + amount + "=? WHERE " + id + "=?")) {
+                ps.setString(1, value); ps.setBigDecimal(2, number == null ? null : new BigDecimal(number)); ps.setLong(3, key);
+                assertEquals(1, ps.executeUpdate());
+            }
+        }
+
+        void rollbackInsert(long key) throws SQLException {
+            try (var conn = open()) {
+                conn.setAutoCommit(false);
+                try { insert(conn, key, "never committed", "1"); }
+                finally { conn.rollback(); }
+            }
+        }
+
+        void delete(long key) throws SQLException {
+            try (var conn = open(); var ps = conn.prepareStatement("DELETE FROM " + table + " WHERE " + id + "=?")) {
+                ps.setLong(1, key); assertEquals(1, ps.executeUpdate());
+            }
+        }
+
+        Map<Long, Row> read() throws SQLException {
+            var rows = new TreeMap<Long, Row>();
+            try (var conn = open(); var st = conn.createStatement()) {
+                st.setQueryTimeout(30);
+                try (var rs = st.executeQuery("SELECT " + id + "," + body + "," + amount + " FROM " + table)) {
+                    while (rs.next()) {
+                        var value = rs.getBigDecimal(3);
+                        assertNull(rows.put(rs.getLong(1), new Row(rs.getString(2),
+                                value == null ? null : value.stripTrailingZeros().toPlainString())), "Duplicate key in " + table);
+                    }
+                }
+            }
+            return rows;
+        }
+
+        @Override public void close() throws SQLException {
+            if (!owned) return;
+            try (var conn = open(); var st = conn.createStatement()) {
+                st.execute("DROP TABLE " + table);
+            }
+        }
+    }
+}
