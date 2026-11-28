@@ -11,7 +11,7 @@ V0.2 stabilization — initial work: bootstrap credentials, loopback listener, c
 - Security: bounded in-flight login attempts, request size/time limits, log/DLQ redaction, trusted proxy deployment, key rotation and dependency/SBOM review.
 - Integration: real JDBC MySQL/Postgres CI services and opt-in DM8/Kingbase/SQL Server acceptance suite added; opt-in real domestic CDC process-kill/checkpoint/parity harness added. Execute it on licensed source/StarRocks environments; DDL matrix, network fault injection and 72-hour soak remain. See docs/INTEGRATION_TESTS.md.
 - V0.3: streaming composite-key/LOB reconciliation, bounded report, stale-preview validation and post-repair verification implemented; real-database tests added. V0.3.1 adds bounded durable report summaries, rolling-window read-only schedules, two-person approval and single-use repair plans. True CDC-offset incremental reconciliation, cross-database consistent cut, multi-controller lease, notification delivery and safe deletion remain.
-- V0.4: durable job registry, remote Flink job reconciliation, worker resource/lease management and metrics.
+- V0.4: single JVM / independent Worker / multi-host Worker pool / external Flink placement, bounded worker probing, durable pin/attempt ledger and unknown-job guards implemented. Next: real multi-host CDC acceptance, secure dynamic registration, heartbeat cache, external durable checkpoints and fenced failover, multi-controller HA.
 - V1.0: offline Linux/Windows/ARM64 packaging, dependency license validation, upgrade/rollback runbook.
 
 Never report a connector as verified based only on a factory-loading test.

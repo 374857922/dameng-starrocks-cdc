@@ -4,7 +4,10 @@ import com.dm8.cdc.platform.model.PlatformModels.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import java.io.IOException;
-import java.io.InputStream;
+import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
+import java.util.concurrent.*;
+import java.util.concurrent.Flow;
 import java.net.URI;
 import java.net.http.*;
 import java.nio.file.*;
@@ -20,6 +23,7 @@ public final class WorkerDispatch implements AutoCloseable {
     private record Node(NodeConfig config,URI uri,String token){}
     private final Map<String,Node> nodes=new LinkedHashMap<>();
     private final NodeLedger ledger;
+    private final ExecutorService probes=Executors.newFixedThreadPool(8,r->{var t=new Thread(r,"worker-health-probe");t.setDaemon(true);return t;});
     private final ObjectMapper json=new ObjectMapper();
     private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
 
@@ -64,17 +68,17 @@ public final class WorkerDispatch implements AutoCloseable {
     public String pinnedNode(String task){var entry=ledger.get(task);return entry==null?null:entry.node();}
     public boolean enabled(){return !nodes.isEmpty();}
     public List<NodeView> list(){
-        List<NodeView> result=new ArrayList<>();
-        for(var n:nodes.values()){
-            try{
-                var health=call(n,"health",Map.of());
-                int active=((Number)health.get("active")).intValue();
-                int capacity=Math.min(n.config.capacity,((Number)health.get("capacity")).intValue());
-                if(!n.config.id.equals(health.get("nodeId"))||active<0||capacity<1)throw new IOException("Worker identity mismatch");
-                result.add(new NodeView(n.config.id,"ONLINE",active,capacity));
-            }catch(Exception e){result.add(new NodeView(n.config.id,"OFFLINE",0,n.config.capacity));}
-        }
-        return result;
+        return nodes.values().stream().map(n->CompletableFuture.supplyAsync(()->probe(n),probes))
+                .toList().stream().map(CompletableFuture::join).toList();
+    }
+    private NodeView probe(Node n){
+        try{
+            var health=call(n,"health",Map.of());
+            int active=((Number)health.get("active")).intValue();
+            int capacity=Math.min(n.config.capacity,((Number)health.get("capacity")).intValue());
+            if(active<0||capacity<1)throw new IOException("Worker identity mismatch");
+            return new NodeView(n.config.id,"ONLINE",active,capacity);
+        }catch(Exception e){return new NodeView(n.config.id,"OFFLINE",0,n.config.capacity);}
     }
     private Node required(String id){
         var n=nodes.get(id);
@@ -137,15 +141,33 @@ public final class WorkerDispatch implements AutoCloseable {
         var req=HttpRequest.newBuilder(n.uri.resolve("worker/"+action)).timeout(Duration.ofSeconds(action.equals("start")||action.equals("stop")?40:5))
                 .header("Authorization","Bearer "+n.token).header("Content-Type","application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body))).build();
-        var resp=http.send(req,HttpResponse.BodyHandlers.ofInputStream());
-        try(InputStream in=resp.body()){
+        var pending=http.sendAsync(req,info->new BoundedBody());
+        try{
+            var resp=pending.get(action.equals("start")||action.equals("stop")?40:5,TimeUnit.SECONDS);
             if(resp.statusCode()!=200)throw new IOException("Worker rejected request");
-            byte[] bytes=in.readNBytes(1024*1024+1);
-            if(bytes.length>1024*1024)throw new IOException("Worker response too large");
-            Map<String,Object> result=json.readValue(bytes,new TypeReference<Map<String,Object>>(){});
+            Map<String,Object> result=json.readValue(resp.body(),new TypeReference<Map<String,Object>>(){});
             if(!n.config.id.equals(result.get("nodeId")))throw new IOException("Worker identity mismatch");
             return result;
-        }
+        }catch(TimeoutException|ExecutionException e){throw new IOException("Worker request not confirmed",e);}
+        finally{if(!pending.isDone())pending.cancel(true);}
     }
-    @Override public void close() throws IOException{ledger.close();}
+    private static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
+        private final CompletableFuture<byte[]> body=new CompletableFuture<>();
+        private final ByteArrayOutputStream bytes=new ByteArrayOutputStream();
+        private Flow.Subscription subscription;
+        public CompletionStage<byte[]> getBody(){return body;}
+        public void onSubscribe(Flow.Subscription s){subscription=s;s.request(1);}
+        public void onNext(List<ByteBuffer> buffers){
+            for(var buffer:buffers){
+                if(buffer.remaining()>1024*1024-bytes.size()){
+                    subscription.cancel();body.completeExceptionally(new IOException("Worker response too large"));return;
+                }
+                byte[] chunk=new byte[buffer.remaining()];buffer.get(chunk);bytes.writeBytes(chunk);
+            }
+            subscription.request(1);
+        }
+        public void onError(Throwable e){body.completeExceptionally(e);}
+        public void onComplete(){body.complete(bytes.toByteArray());}
+    }
+    @Override public void close() throws IOException{probes.shutdownNow();ledger.close();}
 }

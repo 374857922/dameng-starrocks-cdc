@@ -209,6 +209,11 @@
                     <div class="toolbar-info">动态勾选不同数据源与表，自动建表、全量+增量同步、Schema 演进与标准 YAML 导出。</div>
                     <button class="btn btn-primary" data-action="open-task-modal">+ 新建同步任务</button>
                 </div>
+                <details class="card">
+                    <summary>独立 Worker 节点状态（按需探测）</summary>
+                    <button class="btn btn-outline btn-sm" data-action="refresh-workers">刷新节点</button>
+                    <pre class="code-box" id="workers-status">未刷新</pre>
+                </details>
                 <div id="tasks-list" class="tasks-list"></div>
             </section>
 

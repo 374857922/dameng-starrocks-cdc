@@ -1,0 +1,45 @@
+package com.dm8.cdc.platform.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import java.net.URI;
+import java.net.http.*;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.UUID;
+import static org.junit.jupiter.api.Assertions.*;
+
+class WorkerServerTest {
+    @TempDir Path dir;
+    private static final String TOKEN="a".repeat(48);
+    private static final ObjectMapper JSON=new ObjectMapper();
+    HttpResponse<String> post(WorkerServer server,String path,String token,Object body)throws Exception{
+        var req=HttpRequest.newBuilder(URI.create("http://127.0.0.1:"+server.port()+"/worker/"+path))
+            .timeout(Duration.ofSeconds(10)).header("Authorization","Bearer "+token)
+            .header("Content-Type","application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body))).build();
+        return HttpClient.newHttpClient().send(req,HttpResponse.BodyHandlers.ofString());
+    }
+    @Test void actualWorkerEndpointRequiresTokenAndPersistsAttempt()throws Exception{
+        String attempt=UUID.randomUUID().toString();
+        var req=new WorkerDispatch.StartRequest("task-1",attempt,null,null,null);
+        try(var server=new WorkerServer(dir,0,"test",TOKEN,2)){
+            server.start();
+            assertEquals(401,post(server,"health","wrong",java.util.Map.of()).statusCode());
+            var health=post(server,"health",TOKEN,java.util.Map.of());
+            assertEquals(200,health.statusCode());
+            assertEquals("test",JSON.readTree(health.body()).get("nodeId").asText());
+            var started=post(server,"start",TOKEN,req);
+            assertEquals(200,started.statusCode());
+            assertEquals("FAILED",JSON.readTree(started.body()).get("status").asText());
+            assertEquals(409,post(server,"status",TOKEN,new WorkerDispatch.TaskRequest("task-1",UUID.randomUUID().toString())).statusCode());
+        }
+        try(var server=new WorkerServer(dir,0,"test",TOKEN,2)){
+            server.start();
+            var status=post(server,"status",TOKEN,new WorkerDispatch.TaskRequest("task-1",attempt));
+            assertEquals(200,status.statusCode());
+            assertEquals("STOPPED",JSON.readTree(status.body()).get("status").asText());
+        }
+    }
+}

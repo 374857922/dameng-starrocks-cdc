@@ -1,0 +1,22 @@
+[Unit]
+Description=DataSyncPilot independent worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=datasync
+Group=datasync
+WorkingDirectory=/opt/datasyncpilot
+EnvironmentFile=/etc/datasyncpilot/worker.env
+ExecStart=/opt/datasyncpilot/deploy/start.sh worker 18081 /var/lib/datasyncpilot/worker
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+KillMode=control-group
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

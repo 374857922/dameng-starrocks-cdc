@@ -1332,6 +1332,13 @@ document.addEventListener('click', e => {
             break;
         case 'quality-save': saveQuality().catch(error => showToast(error.message)); break;
         case 'quality-refresh': loadQuality(false).catch(error => showToast(error.message)); break;
+        case 'refresh-workers':
+            api('/api/workers').then(nodes=>{
+                document.getElementById('workers-status').textContent=nodes.length?
+                    nodes.map(n=>n.id+' | '+n.status+' | '+(n.status==='ONLINE'?n.active+'/'+n.capacity:'容量未知')).join('\n'):
+                    '未配置独立 Worker；可使用控制台内置 Flink。';
+            }).catch(e=>showToast(e.message));
+            break;
         case 'confirm-remote-stopped':
             if(confirm('必须已在外部 Flink 集群核实旧作业实际终止（含提交结果未知的作业），确认后才允许重新启动。继续？'))
                 api('/api/tasks/'+encodeURIComponent(id)+'/confirm-remote-stopped',{method:'POST',body:JSON.stringify({confirmed:true})}).then(()=>loadTasks()).catch(e=>showToast(e.message));

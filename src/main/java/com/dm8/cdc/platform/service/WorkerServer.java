@@ -24,8 +24,11 @@ public final class WorkerServer implements AutoCloseable {
     private final ObjectMapper json=new ObjectMapper();
 
     public WorkerServer(Path dir,int port) throws IOException {
-        id=System.getenv("CDC_WORKER_ID");token=System.getenv("CDC_WORKER_TOKEN");
-        capacity=Integer.parseInt(System.getenv().getOrDefault("CDC_WORKER_CAPACITY","2"));
+        this(dir,port,System.getenv("CDC_WORKER_ID"),System.getenv("CDC_WORKER_TOKEN"),
+                Integer.parseInt(System.getenv().getOrDefault("CDC_WORKER_CAPACITY","2")));
+    }
+    WorkerServer(Path dir,int port,String id,String token,int capacity) throws IOException {
+        this.id=id;this.token=token;this.capacity=capacity;
         if(id==null||!id.matches("[A-Za-z0-9_-]{1,64}")||"AUTO".equalsIgnoreCase(id)
                 ||token==null||!token.matches("[A-Za-z0-9_-]{32,256}")||capacity<1||capacity>32)
             throw new IllegalArgumentException("Configure CDC_WORKER_ID, strong CDC_WORKER_TOKEN and CDC_WORKER_CAPACITY");
@@ -39,6 +42,7 @@ public final class WorkerServer implements AutoCloseable {
         }catch(IOException|RuntimeException e){ledger.close();executor.shutdownNow();throw e;}
     }
     public void start(){Runtime.getRuntime().addShutdownHook(new Thread(()->{try{close();}catch(Exception ignored){}}));server.start();}
+    int port(){return server.getAddress().getPort();}
     private void handle(HttpExchange ex) throws IOException {
         int code=200;Object response;
         try{
