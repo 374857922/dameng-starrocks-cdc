@@ -627,6 +627,7 @@
                         <configuration>
                             <includes>
                                 <include>**/JdbcDatabaseIT.java</include>
+                                <include>**/PostgresLeaseIT.java</include>
                             </includes>
                             <failIfNoTests>true</failIfNoTests>
                             <additionalClasspathElements>

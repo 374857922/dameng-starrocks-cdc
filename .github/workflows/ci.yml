@@ -175,6 +175,12 @@ jobs:
           assert int(root.attrib['tests']) >= 6, root.attrib
           assert all(int(root.attrib.get(k, '0')) == 0 for k in ('failures', 'errors', 'skipped')), root.attrib
           print('Executed real database tests:', root.attrib['tests'])
+          import os
+          if os.environ['CDC_IT_DIALECT']=='postgres':
+              leases=list(Path('target/failsafe-reports').glob('TEST-*PostgresLeaseIT.xml'))
+              assert len(leases)==1, leases
+              r=ET.parse(leases[0]).getroot()
+              assert int(r.attrib['tests'])>=1 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
           PY
       - name: Publish integration reports
         if: always()

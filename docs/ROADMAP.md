@@ -15,3 +15,5 @@ V0.2 stabilization — initial work: bootstrap credentials, loopback listener, c
 - V1.0: offline Linux/Windows/ARM64 packaging, dependency license validation, upgrade/rollback runbook.
 
 Never report a connector as verified based only on a factory-loading test.
+
+V0.4.3 foundation: real stateful shared-checkpoint restore test and PostgreSQL transaction-bound lease/epoch primitive (not wired to dispatch/sink). No automatic migration or multi-controller HA until target-specific fencing and checkpoint recovery are validated.
