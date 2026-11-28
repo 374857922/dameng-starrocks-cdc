@@ -11,8 +11,6 @@ import org.apache.flink.cdc.common.source.DataSource;
 import org.apache.flink.cdc.common.source.FlinkSourceProvider;
 import org.apache.flink.cdc.common.source.MetadataAccessor;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -28,13 +26,12 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
     @Override public Set<ConfigOption<?>> requiredOptions() { return standard.requiredOptions(); }
     @Override public Set<ConfigOption<?>> optionalOptions() { return standard.optionalOptions(); }
 
-    static Path launcher() {
+    /** The enabled DM8 capture worker with its verified RestCloud connector. */
+    static CaptureWorker worker() {
         if (!"true".equalsIgnoreCase(System.getenv("CDC_ENABLE_DM_DEBEZIUM"))) {
             throw new IllegalStateException("DM8 Debezium 仍处于联调阶段，请设置 CDC_ENABLE_DM_DEBEZIUM=true");
         }
-        var path = Path.of("scripts/run-direct-dm-capture-worker.sh").toAbsolutePath().normalize();
-        if (!Files.isRegularFile(path)) throw new IllegalStateException("找不到本地 DM8 Debezium 启动脚本");
-        return path;
+        return CaptureWorker.locate(CaptureWorker.Connector.DAMENG);
     }
 
     static String capturePattern(TableId table) {
@@ -51,7 +48,7 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
 
     @Override
     public DataSource createDataSource(Context context) {
-        Path worker = launcher();
+        CaptureWorker worker = worker();
         var config = context.getFactoryConfiguration();
         String mode = switch (config.get(SCAN_STARTUP_MODE)) {
             case "initial" -> "initial";
@@ -97,7 +94,7 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
         settings.put("snapshot.mode", mode);
         settings.put("table.include.list", schemas.keySet().stream().map(LocalDamengDebeziumAdapter::capturePattern).collect(Collectors.joining(",")));
         settings.put("database.history.store.only.captured.tables.ddl", "true");
-        var source = new DirectDamengSource(settings, schemas, worker.toString(), stringMaxBytes);
+        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes);
         return new DataSource() {
             @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
             @Override public MetadataAccessor getMetadataAccessor() { return metadata; }

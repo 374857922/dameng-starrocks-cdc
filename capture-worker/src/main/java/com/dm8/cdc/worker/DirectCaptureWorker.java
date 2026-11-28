@@ -1,3 +1,5 @@
+package com.dm8.cdc.worker;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.debezium.engine.RecordChangeEvent;
 import io.debezium.embedded.Connect;
@@ -75,6 +77,8 @@ public class DirectCaptureWorker {
         Files.delete(config);
         require(properties, "name");
         require(properties, "database.history.file.filename");
+        require(properties, "capture.connector.jar");
+        Path connectorJar = Path.of((String) properties.remove("capture.connector.jar"));
         String connector = properties.getProperty("capture.connector", "dameng");
         boolean dameng = switch (connector) {
             case "dameng" -> true;
@@ -106,6 +110,9 @@ public class DirectCaptureWorker {
         // schema change record for streaming DDL, so the Flink-side projection derives schema evolution from these.
         properties.setProperty("column.propagate.source.type", ".*");
 
+        // The RestCloud connector loads child-first from its own JAR with the task patched in memory.
+        var connectorLoader = RestCloudConnectorLoader.open(connectorJar, connector, DirectCaptureWorker.class.getClassLoader());
+        Thread.currentThread().setContextClassLoader(connectorLoader);
         PrintStream protocol = new PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), false, StandardCharsets.UTF_8);
         System.setOut(System.err);
         // Only Kingbase is acknowledged; at most one checkpoint reply is outstanding per blocked batch.
@@ -147,8 +154,8 @@ public class DirectCaptureWorker {
             return thread;
         });
         var lastPhase = new AtomicReference<>("CONNECTING");
-        try (lob; var engine = DebeziumEngine.create(ChangeEventFormat.of(Connect.class)).using(properties)
-                .using(DirectCaptureWorker.class.getClassLoader())
+        try (lob; connectorLoader; var engine = DebeziumEngine.create(ChangeEventFormat.of(Connect.class)).using(properties)
+                .using(connectorLoader)
                 .notifying(capture)
                 .using((success, message, error) -> {
                     if (!success) failure.compareAndSet(null,

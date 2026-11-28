@@ -116,8 +116,8 @@ final class DirectCaptureSession implements AutoCloseable {
             availability.complete(null);
         }
         pump.interrupt();
-        // The launcher is bash, which runs javac and the java worker as children (Git Bash keeps a parent
-        // process even for exec). Collect the tree first: once the launcher dies its children are orphaned.
+        // The worker JVM may have started helper processes. Collect the tree first: once the worker dies
+        // its children are orphaned and no longer reachable as descendants.
         var tree = new ArrayList<ProcessHandle>();
         tree.add(worker.toHandle());
         worker.descendants().forEach(tree::add);

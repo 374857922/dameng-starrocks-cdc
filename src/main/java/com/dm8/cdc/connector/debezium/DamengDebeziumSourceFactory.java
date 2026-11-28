@@ -36,7 +36,7 @@ public final class DamengDebeziumSourceFactory implements DataSourceFactory {
 
     public static void requireInstalled(ClassLoader loader) {
         if (adapter(loader) instanceof LocalDamengDebeziumAdapter) {
-            LocalDamengDebeziumAdapter.launcher();
+            LocalDamengDebeziumAdapter.worker();
         }
     }
 

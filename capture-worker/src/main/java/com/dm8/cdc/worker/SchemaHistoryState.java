@@ -1,3 +1,5 @@
+package com.dm8.cdc.worker;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 

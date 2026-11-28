@@ -35,7 +35,7 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
     private static final ObjectMapper JSON = new ObjectMapper();
     private final Map<String, String> settings;
     private final Map<TableId, Schema> schemas;
-    private final String launcher;
+    private final CaptureWorker worker;
     private final String identity;
     private final long stringMaxBytes;
 
@@ -44,16 +44,16 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             "database.server.name", "database.hostname", "database.port", "database.dbname", "database.url",
             "slot.name", "plugin.name");
 
-    DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, String launcher) {
-        this(settings, schemas, launcher, 0);
+    DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, CaptureWorker worker) {
+        this(settings, schemas, worker, 0);
     }
 
-    DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, String launcher,
+    DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, CaptureWorker worker,
                        long stringMaxBytes) {
         if (stringMaxBytes < 0) throw new IllegalArgumentException("debezium.string-max-bytes must not be negative");
         this.settings = Map.copyOf(settings);
         this.schemas = Map.copyOf(schemas);
-        this.launcher = launcher;
+        this.worker = worker;
         this.stringMaxBytes = stringMaxBytes;
         // Identity = connector + connection target + captured tables. Column structure is not part of
         // it: the checkpointed projection state and Debezium history carry it, so comments or DDL do
@@ -222,6 +222,7 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             var properties = new Properties();
             settings.forEach(properties::setProperty);
             properties.setProperty("database.history.file.filename", history.toString());
+            properties.setProperty("capture.connector.jar", worker.connectorJar());
             if (split.position() != null) {
                 var position = split.position();
                 byte[] historyBytes = position.schemaHistory().getBytes(StandardCharsets.UTF_8);
@@ -238,9 +239,9 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             try (var writer = Files.newBufferedWriter(config, StandardCharsets.UTF_8)) {
                 properties.store(writer, null);
             }
-            Process worker = new ProcessBuilder("bash", launcher, config.toString())
+            Process process = new ProcessBuilder(worker.command(config))
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
-            session = new DirectCaptureSession(worker, kingbase, 512, 16 * 1024 * 1024);
+            session = new DirectCaptureSession(process, kingbase, 512, 16 * 1024 * 1024);
         }
 
         @Override public List<Split> snapshotState(long id) {

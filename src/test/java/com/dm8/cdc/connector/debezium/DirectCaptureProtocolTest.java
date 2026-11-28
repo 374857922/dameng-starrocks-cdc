@@ -34,7 +34,7 @@ class DirectCaptureProtocolTest {
 
     @Test
     void splitRoundTripsOffsetHistoryAndProjectionTogether() throws IOException {
-        var source = new DirectDamengSource(java.util.Map.of("name", "test"), java.util.Map.of(), "worker.sh");
+        var source = new DirectDamengSource(java.util.Map.of("name", "test"), java.util.Map.of(), null);
         var split = new DirectDamengSource.Split("identity",
                 new DirectCaptureProtocol.Position("{\"server\":\"test\"}", "{\"scn\":123}", "schema history\n"),
                 "{\"version\":1}");

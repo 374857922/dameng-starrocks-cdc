@@ -418,9 +418,9 @@
     <build>
         <plugins>
             <!--
-                target/vendor holds the separately fetched RestCloud Debezium connectors and their isolated
-                dependencies (scripts/fetch-restcloud-*.sh, probe-restcloud-dm-connector.sh). `mvn clean`
-                must keep them; everything else under target/ is removed as usual.
+                target/vendor holds the RestCloud Debezium connector JARs supplied at deployment time
+                (debezium-connector-dm/kingbase-1.9.7.Final.jar). `mvn clean` must keep them; everything else
+                under target/ is removed as usual.
             -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -440,6 +440,42 @@
                         </fileset>
                     </filesets>
                 </configuration>
+            </plugin>
+            <!--
+                Builds the isolated Debezium 1.9.7 capture worker (capture-worker/) into target/capture-worker:
+                capture-worker.jar plus lib/. The platform starts it with its own JVM, so deployment needs
+                no shell, JDK compiler or Maven. It is a separate build because Debezium 1.9 and Kafka Connect
+                3.2 conflict with the copies relocated inside the Flink CDC connectors on this class path.
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-invoker-plugin</artifactId>
+                <version>3.9.0</version>
+                <executions>
+                    <execution>
+                        <id>build-capture-worker</id>
+                        <phase>generate-resources</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <projectsDirectory>${project.basedir}</projectsDirectory>
+                            <pomIncludes>
+                                <pomInclude>capture-worker/pom.xml</pomInclude>
+                            </pomIncludes>
+                            <goals>
+                                <goal>package</goal>
+                            </goals>
+                            <properties>
+                                <capture.output>${project.build.directory}/capture-worker</capture.output>
+                            </properties>
+                            <settingsFile>${session.request.userSettingsFile}</settingsFile>
+                            <streamLogs>true</streamLogs>
+                            <noLog>true</noLog>
+                            <reportsDirectory>${project.build.directory}/invoker-reports</reportsDirectory>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

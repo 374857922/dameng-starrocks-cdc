@@ -10,8 +10,6 @@ import org.apache.flink.cdc.common.source.DataSource;
 import org.apache.flink.cdc.common.source.FlinkSourceProvider;
 import org.apache.flink.cdc.common.source.MetadataAccessor;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Set;
@@ -32,19 +30,14 @@ public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
         return options;
     }
 
-    public static Path requireInstalled() {
-        var launcher = Path.of("scripts/run-direct-kingbase-capture-worker.sh").toAbsolutePath().normalize();
-        var connector = Path.of("target/vendor/restcloud-debezium/debezium-connector-kingbase-1.9.7.Final-restcloud-compat.jar");
-        if (!Files.isRegularFile(launcher) || !Files.isRegularFile(connector)) {
-            throw new IllegalStateException("请先运行 bash scripts/prepare-restcloud-kingbase-connector.sh");
-        }
-        return launcher;
+    public static void requireInstalled() {
+        CaptureWorker.locate(CaptureWorker.Connector.KINGBASE);
     }
 
     @Override
     public DataSource createDataSource(Context context) {
         FactoryHelper.createFactoryHelper(this, context).validate();
-        var launcher = requireInstalled();
+        var worker = CaptureWorker.locate(CaptureWorker.Connector.KINGBASE);
         var config = context.getFactoryConfiguration();
         if (!"initial".equals(config.get(SCAN_STARTUP_MODE))) {
             throw new IllegalArgumentException("Kingbase Debezium 首次接入仅支持 initial，后续通过 checkpoint 恢复");
@@ -89,7 +82,7 @@ public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
         settings.put("table.include.list", schemas.keySet().stream()
                 .map(table -> Pattern.quote(table.getSchemaName() + "." + table.getTableName()))
                 .collect(Collectors.joining(",")));
-        var source = new DirectDamengSource(settings, schemas, launcher.toString(), stringMaxBytes);
+        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes);
         return new DataSource() {
             @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
             @Override public MetadataAccessor getMetadataAccessor() { return metadata; }

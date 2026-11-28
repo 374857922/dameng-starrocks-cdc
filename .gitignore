@@ -1,5 +1,6 @@
 # Build output and downloaded runtime libraries
 /target/
+/capture-worker/target/
 /dependency-reduced-pom.xml
 
 # Local runtime state, audit logs, and dead-letter files

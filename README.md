@@ -128,16 +128,28 @@ source:
 ## 达梦采集方式
 
 - **自研 LogMiner 采集已作废。** 它在实例参数 `LOGMNR_PARSE_LOB=0` 时会把行外 CLOB 的实时增量写成 `OUT_CLOB`，同步状态仍显示成功。`source.type: dameng`、采集方式为 LogMiner 或未填写采集方式的达梦源，在生成 YAML 和启动任务时都会报错。请在控制台编辑数据源并保存为 Debezium，或把自带 YAML 改为 `dameng-debezium`。代码暂时保留，Debezium 链路验收通过后再删除。
-- Debezium 模式生成 `source.type: dameng-debezium`。本项目内置本地进程适配器。先运行下方的下载及探测脚本，再从项目目录设置 `CDC_ENABLE_DM_DEBEZIUM=true` 启动控制台。任务使用内置 Flink、并行度 1，选带主键的源表，目标可选 StarRocks 或 JDBC。当前启动脚本需要 Bash、JDK 和 Maven，真实达梦与目标库联调尚未验收。
-- RestCloud 的 `restcloud-cdc/lib/debezium-connector-dm-1.9.7.Final.jar` 包含 `DMConnector`、LogMiner 流式采集和快照实现。已获仓库访问权限时，可运行 `bash scripts/fetch-restcloud-dm-connector.sh`，按 Git blob 哈希校验后下载到 `target/vendor/dm-debezium/`。这个 JAR 提供 Kafka Connect 源连接器类。接入现有 Flink Source 仍需要独立适配层；请避免把它及其传递依赖直接放到当前 Flink 的共享类路径。
-- 运行 `bash scripts/probe-restcloud-dm-connector.sh` 可用隔离类路径检查连接器加载。已验证 `DMConnector 1.9.7.Final` 能实例化，返回 `DMConnectorTask` 并识别 `database.connection.adapter` 与 `snapshot.mode` 等配置。探测不连接达梦，也不验证任务运行时才使用的依赖或数据库权限。
+- Debezium 模式生成 `source.type: dameng-debezium`。采集在平台启动的独立 JVM 进程中运行，部署时不需要 Bash、JDK 编译器或 Maven。按下方「部署 RestCloud 连接器」放好 JAR 后，设置 `CDC_ENABLE_DM_DEBEZIUM=true` 启动控制台。任务使用内置 Flink、并行度 1，选带主键的源表，目标可选 StarRocks 或 JDBC。
+- RestCloud 的 `restcloud-cdc/lib/debezium-connector-dm-1.9.7.Final.jar` 包含 `DMConnector`、LogMiner 流式采集和快照实现。它和 Debezium 1.9.7、Kafka Connect 3.2 依赖只加载在采集进程里，不进入 Flink 的类路径。
 - 从 LogMiner 切到 Debezium 前应停止旧任务，并单独验证 Debezium 的起始位置、全量交接和对账。旧 LogMiner checkpoint 不会被 Debezium 沿用。
+
+### 部署 RestCloud 连接器
+
+`mvn package` 同时构建采集进程 `capture-worker/`（独立 Maven 工程，Debezium 1.9.7），输出到平台 JAR 旁的 `target/capture-worker/`（`capture-worker.jar` 和 `lib/`）。RestCloud 连接器 JAR 不随源码分发，部署时从 RestCloud 发行包 `restcloud-cdc/lib/` 复制到平台 JAR 旁的 `vendor/` 目录（源码目录下为 `target/vendor/`）；`mvn clean` 保留该目录：
+
+| 连接器 | 文件 | Git blob 哈希 |
+|---|---|---|
+| 达梦 | `debezium-connector-dm-1.9.7.Final.jar` | `8badea63fbe9cfd184e03f6b6ec7f83e16501422` |
+| 金仓 | `debezium-connector-kingbase-1.9.7.Final.jar` | `9d2c1dd7f6b6b86ce25dca926212bca3fa97d801` |
+
+任务启动时校验哈希（与 `git hash-object` 相同），不一致或缺失时报错，并给出期望路径。采集进程把 RestCloud 的 `DMConnectorTask`/`KBConnectorTask` 在内存中修补后，从连接器 JAR 优先加载，磁盘上不生成修补后的文件。目录可用环境变量（或同名 Java 系统属性）覆盖：`CDC_CAPTURE_WORKER_DIR`（`-Dcdc.capture.worker.dir`）、`CDC_CONNECTOR_DIR`（`-Dcdc.connector.dir`）。采集进程使用与平台相同的 `java` 可执行文件；`CDC_DM_DEBEZIUM_LOG_LEVEL` 设置达梦连接器日志级别（默认 `info`）。
 
 ### Debezium 行外 CLOB / TEXT
 
 达梦 LogMiner 可能在行变更中返回 `OUT_CLOB` 或 `OUT_BLOB`。只改普通列的 UPDATE 不带未变化的 LOB 正文，RestCloud 连接器会在后镜像中填入 Debezium 占位符 `__debezium_unavailable_value`。采集进程按列类型识别这三种占位符。占位符只出现在前镜像中时（如 DELETE），采集进程去掉这些列，保留主键，不需要回查。后镜像中出现 CLOB/TEXT/BLOB 占位符时，采集默认报错，失败批次不会推进位点。普通字符串列中的同名文本保持原值。
 
-`scan.startup.mode: initial` 的全量快照由连接器执行 `SELECT ... AS OF SCN` 闪回查询，需要实例开启 `ENABLE_FLASHBACK=1`。未开启时快照失败并反复重启；`latest-offset` 只采集表结构，不受影响。
+`scan.startup.mode: initial` 的全量快照由连接器执行 `SELECT ... AS OF SCN` 闪回查询，需要实例开启 `ENABLE_FLASHBACK=1`。该参数是动态系统参数，DBA 可在线执行 `SP_SET_PARA_VALUE(1, 'ENABLE_FLASHBACK', 1)`（同时写入内存和 `dm.ini`），无需重启；闪回只覆盖开启之后的版本，回溯窗口由 `UNDO_RETENTION` 决定。未开启时快照失败并反复重启；`latest-offset` 只采集表结构，不受影响。
+
+全量快照通过 JDBC 读取 CLOB。RestCloud 连接器在 `lob.enabled=false` 时只返回达梦驱动对象内部已加载的部分，行外 CLOB 会被写成空串且不报错。采集进程在内存中修补连接器的 `DMValueConverters`，让快照中的 CLOB 总是完整读取；增量仍保持 `lob.enabled=false`，行外 CLOB 走上文的占位符与回查逻辑。
 
 如目标只需要同步最新状态，可在启动控制台或同步应用时设置 `CDC_DM_DEBEZIUM_LOB_LOOKUP=true`。采集进程使用源连接和主键回查 CLOB/TEXT 正文，每条事件最多回查 4,194,304 个 Java 字符单元。前镜像中缺失的 LOB 正文不会回查，主键保留。回查时源行已不存在，说明流中后面还有它的 DELETE：插入事件直接丢弃，更新事件改为按前镜像删除目标行，采集日志以 WARN 记录表名和主键。超过回查上限或遇到二进制 LOB 后镜像占位符时，任务报错并保留失败批次的位点。
 
@@ -148,8 +160,8 @@ StarRocks 自动建表使用的 `VARCHAR(1048576)` 按 UTF-8 字节计量。控�
 ### Debezium 采集进程
 
 - 达梦采集进程连续输出批次，不等待检查点。每个检查点保存屏障之前最后一个完整批次的位点，恢复后从该位点重放，语义为至少一次。管道和读取队列（512 帧、16 MiB）满时采集进程阻塞，内存占用有上限。金仓要在检查点完成后确认复制槽，因此仍逐批等待检查点。每批最多 4096 条（`max.batch.size`）。
-- 采集进程读入 `connector.properties`（含数据库密码）和 `restore.json` 后立即删除这两个文件。控制台 JVM 退出时控制管道随之关闭，采集进程立即结束并断开源库连接。采集失败时进程以退出码 1 结束。停止任务时，平台结束 bash 启动脚本及其全部子进程。读取器启动时，删除临时目录中存在超过 1 小时、且所属 JVM 已退出的 `dm8-capture-*` 目录。
-- 启动脚本按采集源文件、连接器 JAR 和 JDK 版本计算哈希，把类编译到 `target/vendor/dm-debezium/worker-classes-dm-<哈希>`（金仓为 `worker-classes-kingbase-<哈希>`），内容不变时不再编译。目录先在私有临时目录中生成，再原子改名，并发启动不会加载不完整的类。旧的 `worker-classes` 目录已不再使用，可以删除。
+- 采集进程读入 `connector.properties`（含数据库密码）和 `restore.json` 后立即删除这两个文件。控制台 JVM 退出时控制管道随之关闭，采集进程立即结束并断开源库连接。采集失败时进程以退出码 1 结束。停止任务时，平台结束采集进程及其子进程。读取器启动时，删除临时目录中存在超过 1 小时、且所属 JVM 已退出的 `dm8-capture-*` 目录。
+- 旧版启动脚本生成的 `target/vendor/dm-debezium/`、`target/vendor/restcloud-debezium/` 目录已不再使用，可以删除。
 - 表结构历史随每个检查点保存。每张表只保留最新的结构记录，重新快照产生的重复记录会被去掉。历史按检查点中实际占用的 UTF-8 字节计量，默认上限 2 MiB（2097152 字节），可用环境变量 `CDC_DM_DEBEZIUM_SCHEMA_HISTORY_MAX_BYTES` 调整，取值应低于 Flink 检查点存储的状态上限（JobManager 存储默认 5 MiB）。超过上限时任务报错，错误信息给出实际字节数和上限。
 - `CDC_DM_DEBEZIUM_ENABLE_LOB`（`lob.enabled`）开关已删除。
 - 检查点分片格式升级为第 2 版。旧版本的达梦、金仓 Debezium 检查点无法恢复，需要不带旧检查点重新启动任务。
@@ -181,18 +193,11 @@ StarRocks 自动建表使用的 `VARCHAR(1048576)` 按 UTF-8 字节计量。控�
 
 ## KingbaseES Debezium 与 TiDB 版本选择
 
-金仓控制台任务生成 `source.type: kingbase-debezium`。运行以下命令下载校验过的 RestCloud 插件、准备隔离依赖并探测连接器：
+金仓控制台任务生成 `source.type: kingbase-debezium`。按「部署 RestCloud 连接器」放好 `debezium-connector-kingbase-1.9.7.Final.jar` 即可，不需要单独制备或探测。
 
-```bash
-mvn -DskipTests package
-mvn -q -f tools/dm-debezium/pom.xml org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DincludeScope=runtime "-DoutputDirectory=$PWD/target/vendor/dm-debezium/dependencies"
-bash scripts/prepare-restcloud-kingbase-connector.sh
-bash scripts/run-direct-kingbase-capture-worker.sh --probe
-```
+金仓使用逻辑复制槽和独立的 Debezium 1.9.7 采集进程，目标可选 StarRocks 或 JDBC。平台生成新的 `dbz_kb_` 槽名。请为每个正在运行的任务使用独立槽，开启逻辑复制并给连接账号授权。平台默认使用 `syslogical_output`。非超级用户部署时可以由管理员预先创建包含源表的 `dbz_publication`，并为大文本表启用 `REPLICA IDENTITY FULL` 以保留更新时未修改列的正文。首次用 `initial`，之后从 Debezium 任务 checkpoint 恢复。当前限制为内置 Flink、并行度 1、有主键的表和固定表结构，前镜像只投影主键。遇到缺失的 TOAST 正文时任务会报错。已在 Linux ARM64 容器上的 KingbaseES V008R006C009B0014 联调 StarRocks，验证全量、增量、1 MiB 正文、主键更新、删除和中断后的 checkpoint 恢复。其他金仓版本需分别验收。
 
-制备脚本会校验原始 JAR，生成仅替换 `KBConnectorTask.class` 的 `-restcloud-compat.jar`。金仓 worker 启动时直接加载该 JAR。金仓使用逻辑复制槽和独立的 Debezium 1.9.7 worker，目标可选 StarRocks 或 JDBC。平台生成新的 `dbz_kb_` 槽名。请为每个正在运行的任务使用独立槽，开启逻辑复制并给连接账号授权。平台默认使用 `syslogical_output`。非超级用户部署时可以由管理员预先创建包含源表的 `dbz_publication`，并为大文本表启用 `REPLICA IDENTITY FULL` 以保留更新时未修改列的正文。首次用 `initial`，之后从 Debezium 任务 checkpoint 恢复。当前限制为内置 Flink、并行度 1、有主键的表和固定表结构，前镜像只投影主键。遇到缺失的 TOAST 正文时任务会报错。已在 Linux ARM64 容器上的 KingbaseES V008R006C009B0014 联调 StarRocks，验证全量、增量、1 MiB 正文、主键更新、删除和中断后的 checkpoint 恢复。其他金仓版本需分别验收。
-
-TiDB 旧包可用 `bash scripts/fetch-restcloud-cdc-connectors.sh tidb` 下载核验。它提供 TiCDC changefeed 的创建、查询、暂停、恢复和删除接口，增量读取继续使用已配置的 TiCDC → Kafka 交接。官方 TiDB Debezium 从 3.7 引入，同样从 Kafka 消费，官方兼容矩阵是 TiDB 8.0+。迁移时需单独核对 changefeed 协议、起始 TSO、Topic offset 和目标存量交接。
+TiDB 旧包为 RestCloud 发行包中的 `debezium-connector-tidb-1.9.7.Final.jar`，本平台未接入。它提供 TiCDC changefeed 的创建、查询、暂停、恢复和删除接口，增量读取继续使用已配置的 TiCDC → Kafka 交接。官方 TiDB Debezium 从 3.7 引入，同样从 Kafka 消费，官方兼容矩阵是 TiDB 8.0+。迁移时需单独核对 changefeed 协议、起始 TSO、Topic offset 和目标存量交接。
 
 Kingbase/DM 的厂商 1.9.7 插件与同版本运行库一起隔离。官方 3.7.x 的连接器按单独运行时评估，不混用旧版插件的依赖或 checkpoint。[Debezium 3.7 兼容矩阵](https://debezium.io/releases/) · [TiDB 连接器发布说明](https://debezium.io/blog/2026/09/29/debezium-3-7-final-released/)
 

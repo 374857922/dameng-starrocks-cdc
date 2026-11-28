@@ -1,3 +1,5 @@
+package com.dm8.cdc.worker;
+
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.kafka.connect.data.Struct;

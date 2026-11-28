@@ -366,17 +366,17 @@ class DamengDebeziumProjectionTest {
                 .physicalColumn("ID", DataTypes.BIGINT().notNull(), "new comment")
                 .physicalColumn("AMOUNT", DataTypes.DECIMAL(22, 2), "added comment")
                 .primaryKey("ID").comment("orders table").build();
-        String identity = new DirectDamengSource(settings, Map.of(ORDERS, commented), "worker.sh").identity();
-        assertEquals(identity, new DirectDamengSource(settings, Map.of(ORDERS, recommented), "worker.sh").identity());
+        String identity = new DirectDamengSource(settings, Map.of(ORDERS, commented), null).identity();
+        assertEquals(identity, new DirectDamengSource(settings, Map.of(ORDERS, recommented), null).identity());
         var otherPassword = new LinkedHashMap<>(settings);
         otherPassword.put("database.password", "rotated");
         otherPassword.put("snapshot.mode", "schema_only");
-        assertEquals(identity, new DirectDamengSource(otherPassword, Map.of(ORDERS, commented), "worker.sh").identity());
+        assertEquals(identity, new DirectDamengSource(otherPassword, Map.of(ORDERS, commented), null).identity());
         assertNotEquals(identity, new DirectDamengSource(settings, Map.of(ORDERS, commented,
-                TableId.tableId("APP", "ITEMS"), commented), "worker.sh").identity());
+                TableId.tableId("APP", "ITEMS"), commented), null).identity());
         var otherHost = new LinkedHashMap<>(settings);
         otherHost.put("database.hostname", "db2");
-        assertNotEquals(identity, new DirectDamengSource(otherHost, Map.of(ORDERS, commented), "worker.sh").identity());
+        assertNotEquals(identity, new DirectDamengSource(otherHost, Map.of(ORDERS, commented), null).identity());
     }
 
     private static DamengDebeziumProjection temporalProjection() {
