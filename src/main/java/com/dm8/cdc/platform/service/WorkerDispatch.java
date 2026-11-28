@@ -1,0 +1,137 @@
+package com.dm8.cdc.platform.service;
+
+import com.dm8.cdc.platform.model.PlatformModels.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.core.type.TypeReference;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.*;
+import java.nio.file.*;
+import java.time.Duration;
+import java.util.*;
+
+/** Trusted worker pool. A durable pin is never moved on heartbeat loss. */
+public final class WorkerDispatch implements AutoCloseable {
+    public record NodeConfig(String id,String url,String tokenEnv,int capacity){}
+    public record NodeView(String id,String status,int active,int capacity){}
+    public record StartRequest(String taskId,String attempt,SyncTaskConfig task,DataSourceConfig source,DataSourceConfig sink){}
+    public record TaskRequest(String taskId,String attempt){}
+    private record Node(NodeConfig config,URI uri,String token){}
+    private final Map<String,Node> nodes=new LinkedHashMap<>();
+    private final NodeLedger ledger;
+    private final ObjectMapper json=new ObjectMapper();
+    private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
+
+    public WorkerDispatch(Path state,Path config) throws IOException{
+        if(config!=null){
+            if(Files.size(config)>128*1024)throw new IOException("Worker configuration too large");
+            List<NodeConfig> configs=json.readValue(config.toFile(),new TypeReference<List<NodeConfig>>(){});
+            if(configs==null||configs.size()>32)throw new IllegalArgumentException("Maximum 32 worker nodes");
+            for(var c:configs){
+                if(c==null||c.id==null||!c.id.matches("[A-Za-z0-9_-]{1,64}")||"AUTO".equalsIgnoreCase(c.id)
+                        ||c.capacity<1||c.capacity>32||c.tokenEnv==null||!c.tokenEnv.matches("[A-Z_][A-Z0-9_]*"))
+                    throw new IllegalArgumentException("Invalid worker configuration");
+                String token=System.getenv(c.tokenEnv);
+                if(token==null||!token.matches("[A-Za-z0-9_-]{32,256}"))throw new IllegalArgumentException("Missing strong worker token: "+c.tokenEnv);
+                URI uri=validateUri(c.url);
+                if(nodes.putIfAbsent(c.id,new Node(c,uri,token))!=null)throw new IllegalArgumentException("Duplicate worker id");
+                if(nodes.values().stream().filter(n->n.uri.equals(uri)).count()>1)throw new IllegalArgumentException("Duplicate worker endpoint");
+            }
+        }
+        ledger=new NodeLedger(state);
+    }
+    static URI validateUri(String url){
+        URI u=URI.create(url);
+        if(u.getHost()==null||u.getUserInfo()!=null||u.getQuery()!=null||u.getFragment()!=null
+                ||!(u.getPath().isEmpty()||u.getPath().equals("/"))
+                ||!("https".equals(u.getScheme())||"http".equals(u.getScheme())&&
+                   Set.of("127.0.0.1","localhost","[::1]").contains(u.getHost())))
+            throw new IllegalArgumentException("Worker endpoint must be HTTPS or loopback HTTP, with no path or credentials");
+        return u.resolve("/");
+    }
+    public boolean pinned(String task){return ledger.get(task)!=null;}
+    public String pinnedNode(String task){var entry=ledger.get(task);return entry==null?null:entry.node();}
+    public boolean enabled(){return !nodes.isEmpty();}
+    public List<NodeView> list(){
+        List<NodeView> result=new ArrayList<>();
+        for(var n:nodes.values()){
+            try{
+                var health=call(n,"health",Map.of());
+                int active=((Number)health.get("active")).intValue();
+                int capacity=Math.min(n.config.capacity,((Number)health.get("capacity")).intValue());
+                if(!n.config.id.equals(health.get("nodeId"))||active<0||capacity<1)throw new IOException("Worker identity mismatch");
+                result.add(new NodeView(n.config.id,"ONLINE",active,capacity));
+            }catch(Exception e){result.add(new NodeView(n.config.id,"OFFLINE",0,n.config.capacity));}
+        }
+        return result;
+    }
+    private Node required(String id){
+        var n=nodes.get(id);
+        if(n==null)throw new IllegalStateException("Pinned worker missing from configuration: "+id);
+        return n;
+    }
+    public synchronized Map<String,Object> start(SyncTaskConfig task,DataSourceConfig src,DataSourceConfig sink) throws IOException{
+        var previous=ledger.get(task.id);
+        String desired=task.workerNode==null||task.workerNode.isBlank()?"AUTO":task.workerNode;
+        Node n;
+        if(previous!=null){
+            if(!"AUTO".equals(desired)&&!previous.node().equals(desired))throw new IllegalStateException("Task checkpoint is pinned to "+previous.node());
+            var status=status(task.id);
+            if(!terminal(status))throw new IllegalStateException("Previous worker execution has not been confirmed terminal");
+            n=required(previous.node());
+        }else{
+            var views=list().stream().filter(v->"ONLINE".equals(v.status)&&v.active<v.capacity
+                    &&("AUTO".equals(desired)||v.id.equals(desired))).sorted(Comparator
+                    .comparingDouble((NodeView v)->(double)v.active/v.capacity).thenComparing(NodeView::id)).toList();
+            if(views.isEmpty())throw new IllegalStateException("No available worker capacity");
+            n=required(views.get(0).id);
+        }
+        String attempt=UUID.randomUUID().toString();
+        ledger.put(task.id,new NodeLedger.Entry(n.config.id,attempt));
+        // An ambiguous network result is UNKNOWN, never a retry on a different node.
+        try{return annotate(call(n,"start",new StartRequest(task.id,attempt,task,src,sink)),n.config.id);}
+        catch(Exception e){return unknown(n.config.id);}
+    }
+    public Map<String,Object> status(String task){
+        var e=ledger.get(task);
+        if(e==null)return null;
+        try{return annotate(call(required(e.node()),"status",new TaskRequest(task,e.attempt())),e.node());}
+        catch(Exception ex){return unknown(e.node());}
+    }
+    public synchronized Map<String,Object> stop(String task){
+        var e=ledger.get(task);
+        if(e==null)return null;
+        try{return annotate(call(required(e.node()),"stop",new TaskRequest(task,e.attempt())),e.node());}
+        catch(Exception ex){return unknown(e.node());}
+    }
+    public synchronized Map<String,Object> reset(String task){
+        var e=ledger.get(task);
+        if(e==null)throw new IllegalStateException("Task has no worker assignment");
+        try{return annotate(call(required(e.node()),"reset",new TaskRequest(task,e.attempt())),e.node());}
+        catch(Exception ex){throw new IllegalStateException("Worker reset not confirmed; inspect worker before retrying",ex);}
+    }
+    static boolean terminal(Map<String,Object> status){return status!=null&&Set.of("STOPPED","FAILED","FINISHED").contains(status.get("status"));}
+    private static Map<String,Object> annotate(Map<String,Object> raw,String node){
+        if(!Set.of("STARTING","RUNNING","RESTARTING","STOPPING","FAILING","STOPPED","FAILED","FINISHED","UNKNOWN").contains(raw.get("status")))
+            return unknown(node);
+        var out=new LinkedHashMap<>(raw);out.put("workerNode",node);out.put("executionMode","WORKER");return out;
+    }
+    private static Map<String,Object> unknown(String node){
+        return Map.of("status","UNKNOWN","workerNode",node,"executionMode","WORKER","positionManaged",true,
+                "errorMessage","Worker execution not confirmed; no automatic migration or duplicate start","logs",List.of());
+    }
+    private Map<String,Object> call(Node n,String action,Object body) throws IOException,InterruptedException{
+        var req=HttpRequest.newBuilder(n.uri.resolve("worker/"+action)).timeout(Duration.ofSeconds(action.equals("start")||action.equals("stop")?40:5))
+                .header("Authorization","Bearer "+n.token).header("Content-Type","application/json")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body))).build();
+        var resp=http.send(req,HttpResponse.BodyHandlers.ofInputStream());
+        try(InputStream in=resp.body()){
+            if(resp.statusCode()!=200)throw new IOException("Worker rejected request");
+            byte[] bytes=in.readNBytes(1024*1024+1);
+            if(bytes.length>1024*1024)throw new IOException("Worker response too large");
+            return json.readValue(bytes,new TypeReference<Map<String,Object>>(){});
+        }
+    }
+    @Override public void close() throws IOException{ledger.close();}
+}
