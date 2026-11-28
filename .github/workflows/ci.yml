@@ -186,7 +186,7 @@ jobs:
           retention-days: 14
 
   shared-checkpoint:
-    name: Shared checkpoint / MinIO
+    name: Shared checkpoint / S3-compatible
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -201,14 +201,14 @@ jobs:
           cache-dependency-path: |
             pom.xml
             capture-worker/pom.xml
-      - name: Test Flink filesystem adapter against real MinIO
+      - name: Test Flink checkpoint and state restore against S3-compatible storage
         shell: bash
         run: bash deploy/minio-checkpoint-test.sh
       - name: Publish storage test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: minio-checkpoint-reports
+          name: shared-checkpoint-reports
           path: target/surefire-reports/TEST-*SharedCheckpointRemoteTest.xml
           if-no-files-found: warn
           retention-days: 14
