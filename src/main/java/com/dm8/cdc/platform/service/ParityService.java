@@ -133,6 +133,8 @@ public final class ParityService {
                 for (Key key : keys) {
                     Row src = pair.requirePreview(key, request.expected.get(key.token()), true);
                     Row dst = pair.find(false, key, false);
+                    if (!pair.proof(key,src,dst).equals(request.expected.get(key.token())))
+                        throw new IllegalStateException("补数前目标数据已变化，请重新对账");
                     if (dst == null) {
                         pair.insert(List.of(src)); inserted++;
                     } else if (!Arrays.equals(src.hash, dst.hash)) {
@@ -202,7 +204,7 @@ public final class ParityService {
                 for (int i=0;i<kinds.size();i++) {
                     String value = values.get(i);
                     if (kinds.get(i) == KeyKind.NUMBER) {
-                        if (!value.matches("-?[0-9]{1,80}(\\\\.[0-9]{1,80})?")) throw new IllegalArgumentException("非法数值主键");
+                        if (!value.matches("-?[0-9]{1,80}(\\.[0-9]{1,80})?")) throw new IllegalArgumentException("非法数值主键");
                         parts.add(new BigDecimal(value).stripTrailingZeros());
                     } else {
                         if (value.length() > 4096) throw new IllegalArgumentException("字符串主键过长");
@@ -331,6 +333,7 @@ public final class ParityService {
                 parts.add(key instanceof BigDecimal n ? n.stripTrailingZeros() : key);
             }
             Key key = new Key(parts);
+            if (key.token().length()>32768) throw new IllegalArgumentException("主键编码超出预算");
             if (previous != null && previous.compareTo(key) >= 0) {
                 throw new IllegalArgumentException("数据库主键排序与统一数值/UTF-8 二进制排序不一致或主键重复；拒绝生成不可靠对账结果");
             }
@@ -451,8 +454,8 @@ public final class ParityService {
             }
             var keys = task.tablePrimaryKeys == null ? List.<String>of()
                     : task.tablePrimaryKeys.getOrDefault(table, List.of());
-            if (keys.isEmpty() || keys.size() > 16) {
-                throw new IllegalArgumentException("对账要求任务保存 1 至 16 列物理主键，请通过源表选择器更新任务");
+            if (keys.isEmpty() || keys.size() > 4) {
+                throw new IllegalArgumentException("对账要求任务保存 1 至 4 列物理主键，请通过源表选择器更新任务");
             }
             timeColumn = hasText(request.timeColumn) ? request.timeColumn : null;
             from = timestamp(request.from);
@@ -514,7 +517,7 @@ public final class ParityService {
                 if ("starrocks".equals(table.type)) {
                     try (Statement st = table.connection.createStatement(); ResultSet ddlRows = st.executeQuery("SHOW CREATE TABLE " + table.name)) {
                         String ddl = ddlRows.next() ? ddlRows.getString(2) : "";
-                        var pattern = java.util.regex.Pattern.compile("(?i)\\\\bPRIMARY\\\\s+KEY\\\\s*\\\\(([^)]*)\\\\)");
+                        var pattern = java.util.regex.Pattern.compile("(?i)\\bPRIMARY\\s+KEY\\s*\\(([^)]*)\\)");
                         var match = pattern.matcher(ddl);
                         if (!match.find()) throw new IllegalArgumentException("StarRocks 必须使用主键模型");
                         var actual = Arrays.stream(match.group(1).split(",")).map(v->v.trim().replace("`","")).toList();

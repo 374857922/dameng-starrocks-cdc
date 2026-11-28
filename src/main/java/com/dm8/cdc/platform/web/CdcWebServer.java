@@ -556,7 +556,13 @@ public class CdcWebServer {
                                 var task = requireTask(taskId);
                                 var sink = requireDataSource(task.sinkId);
                                 for (var candidate : store.listTasks()) {
-                                    if (!task.sinkId.equals(candidate.sinkId)) continue;
+                                    var candidateSink = store.findDataSource(candidate.sinkId);
+                                    var candidateSource = store.findDataSource(candidate.sourceId);
+                                    var source = requireDataSource(task.sourceId);
+                                    if (!task.sinkId.equals(candidate.sinkId) && !task.sourceId.equals(candidate.sourceId)
+                                            && !sameDatabaseEndpoint(sink, candidateSink)
+                                            && !sameDatabaseEndpoint(source, candidateSink)
+                                            && !sameDatabaseEndpoint(sink, candidateSource)) continue;
                                     String status = String.valueOf(
                                             taskRunnerService.getRuntimeStatus(candidate.id).get("status"));
                                     if (TaskRunnerService.isActive(status)) {
@@ -622,6 +628,11 @@ public class CdcWebServer {
     /**
      * 基于已有任务模板一键克隆出新地市的同步任务（复用全套表清单、主键映射、Transform 规则与调优参数，仅替换源库与地市标识）。
      */
+    private static boolean sameDatabaseEndpoint(PlatformModels.DataSourceConfig a, PlatformModels.DataSourceConfig b) {
+        return a != null && b != null && a.port == b.port && a.host != null && b.host != null
+                && a.host.trim().equalsIgnoreCase(b.host.trim()); // conservatively block all DBs on same host/port
+    }
+
     private PlatformModels.SyncTaskConfig cloneTaskForCity(
             PlatformModels.SyncTaskConfig tpl, Map<String, String> overrides) {
         PlatformModels.SyncTaskConfig copy = new PlatformModels.SyncTaskConfig();

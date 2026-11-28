@@ -1121,7 +1121,10 @@ async function runParity(heal) {
             throw new Error('对账条件已变更，请重新对账');
         }
         payload.keys = state.parityRun.keys;
-        if (!confirm('修复当前结果中的 ' + payload.keys.length + ' 条记录？')) return;
+        payload.expected = state.parityRun.expected;
+        if (!confirm('确认源库及目标库相关写入（含其他平台和远程作业）均已停止？将重新核对预览并补齐 '
+                + payload.keys.length + ' 条记录，不删除目标独有行。StarRocks 失败时可能部分写入。')) return;
+        payload.confirmQuiesced = true;
     }
     const checkButton = document.getElementById('check-parity');
     const healButton = document.getElementById('heal-parity');
@@ -1135,11 +1138,13 @@ async function runParity(heal) {
             { method: 'POST', body: JSON.stringify(payload) });
         if (task !== state.parityTask) return;
         if (heal) {
-            result.textContent = `已补齐 ${data.inserted} 条，更新 ${data.updated} 条，跳过 ${data.unchangedOrMissing} 条。可重新对账验证。`;
+            result.textContent = `已补齐 ${data.inserted} 条，更新 ${data.updated} 条，跳过 ${data.unchangedOrMissing} 条，逐行校验 ${data.verified} 条。请重新全范围对账。`;
             return;
         }
-        const keys = data.keys.filter(row => row.state !== 'TARGET_ONLY').map(row => row.key);
-        state.parityRun = { task, scope: JSON.stringify(payload), keys };
+        const repairable = data.keys.filter(row => row.state !== 'TARGET_ONLY' && row.expected);
+        const keys = repairable.map(row => row.key);
+        const expected = Object.fromEntries(repairable.map(row => [row.key, row.expected]));
+        state.parityRun = { task, scope: JSON.stringify(payload), keys, expected };
         healButton.disabled = keys.length === 0;
         const labels = { TARGET_ONLY: '仅目标存在', MISSING_TARGET: '目标缺失', DIFFERENT: '内容差异' };
         const details = data.keys.map(row => `${row.key}  ${labels[row.state]}`);
@@ -1147,7 +1152,10 @@ async function runParity(heal) {
   源 ${segment.sourceRows} 行  ${segment.sourceChecksum}
   目标 ${segment.targetRows} 行  ${segment.targetChecksum}`);
         result.textContent = [`源 ${data.sourceRows} 行 · 目标 ${data.targetRows} 行 · 差异 ${data.differences} 条`,
-            data.differences > data.keys.length ? '仅展示前 500 个差异主键。' : '', ...details, ...checksums].filter(Boolean).join('\n');
+            `目标缺失 ${data.missingTarget} · 仅目标存在 ${data.targetOnly} · 内容差异 ${data.changed}`,
+            data.differences > data.keys.length ? '仅展示前 500 个差异主键。' : '',
+            data.segmentsTruncated ? '分段详情达到上限；总计仍包含所有扫描行。' : '',
+            '运行期间的结果仅供诊断，补数必须停写。', ...details, ...checksums].filter(Boolean).join('\n');
     } catch (error) {
         result.textContent = error.message;
     } finally {

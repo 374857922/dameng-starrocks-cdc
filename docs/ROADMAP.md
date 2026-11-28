@@ -10,7 +10,7 @@ V0.2 stabilization — initial work: bootstrap credentials, loopback listener, c
 - Kingbase: investigate multi-batch durable acknowledgements without advancing replication slot ahead of completed checkpoints.
 - Security: bounded in-flight login attempts, request size/time limits, log/DLQ redaction, trusted proxy deployment, key rotation and dependency/SBOM review.
 - Integration: real JDBC MySQL/Postgres CI services and opt-in DM8/Kingbase/SQL Server acceptance suite added; opt-in real domestic CDC process-kill/checkpoint/parity harness added. Execute it on licensed source/StarRocks environments; DDL matrix, network fault injection and 72-hour soak remain. See docs/INTEGRATION_TESTS.md.
-- V0.3: incremental reconciliation/repair engine, consistent source/target comparison cuts, dry-run, audit and verification.
+- V0.3: streaming composite-key/LOB reconciliation, bounded report, stale-preview validation and post-repair verification implemented; real-database tests added. Durable reports, scheduled incremental reconciliation, approval workflow, cross-database consistent cut and safe deletion remain.
 - V0.4: durable job registry, remote Flink job reconciliation, worker resource/lease management and metrics.
 - V1.0: offline Linux/Windows/ARM64 packaging, dependency license validation, upgrade/rollback runbook.
 
