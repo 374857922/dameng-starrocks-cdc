@@ -93,3 +93,80 @@ jobs:
             target/capture-worker/capture-worker.jar
           if-no-files-found: error
           retention-days: 14
+
+  jdbc-integration:
+    name: Real JDBC / ${{ matrix.dialect }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dialect: mysql
+            image: mysql:8.4
+            port: 3306:3306
+            url: jdbc:mysql://127.0.0.1:3306/dsp_it?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=UTF-8
+            namespace: dsp_it
+            health: --health-cmd="mysqladmin ping -h 127.0.0.1 --silent" --health-interval=10s --health-timeout=5s --health-retries=20
+          - dialect: postgres
+            image: postgres:16
+            port: 5432:5432
+            url: jdbc:postgresql://127.0.0.1:5432/dsp_it
+            namespace: public
+            health: --health-cmd="pg_isready -U dsp_it -d dsp_it" --health-interval=10s --health-timeout=5s --health-retries=20
+    services:
+      database:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: ephemeral-root-password
+          MYSQL_DATABASE: dsp_it
+          MYSQL_USER: dsp_it
+          MYSQL_PASSWORD: ephemeral-test-password
+          POSTGRES_DB: dsp_it
+          POSTGRES_USER: dsp_it
+          POSTGRES_PASSWORD: ephemeral-test-password
+        ports:
+          - ${{ matrix.port }}
+        options: ${{ matrix.health }}
+    env:
+      CDC_IT_ALLOW_DDL: "YES"
+      CDC_IT_DIALECT: ${{ matrix.dialect }}
+      CDC_IT_URL: ${{ matrix.url }}
+      CDC_IT_NAMESPACE: ${{ matrix.namespace }}
+      CDC_IT_USER: dsp_it
+      CDC_IT_PASSWORD: ephemeral-test-password
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            capture-worker/pom.xml
+      - name: Run real database acceptance suite
+        run: mvn -B -ntp -Pjdbc-integration verify
+      - name: Require real tests with no skips
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          reports = list(Path('target/failsafe-reports').glob('TEST-*JdbcDatabaseIT.xml'))
+          assert len(reports) == 1, 'Expected one database acceptance report'
+          root = ET.parse(reports[0]).getroot()
+          assert int(root.attrib['tests']) >= 4, root.attrib
+          assert all(int(root.attrib.get(k, '0')) == 0 for k in ('failures', 'errors', 'skipped')), root.attrib
+          print('Executed real database tests:', root.attrib['tests'])
+          PY
+      - name: Publish integration reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdbc-integration-${{ matrix.dialect }}
+          path: target/failsafe-reports/
+          if-no-files-found: warn
+          retention-days: 14
