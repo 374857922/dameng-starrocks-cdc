@@ -74,6 +74,7 @@ public class TaskRunnerService {
     private final PlatformStore store;
     private final DiagnosticService diagnosticService;
     private final Path checkpointRoot;
+    private final SharedCheckpointStorage sharedCheckpoints;
     private WorkerDispatch workers;
     private volatile boolean closing;
     public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
@@ -123,6 +124,7 @@ public class TaskRunnerService {
         this.store = store;
         this.diagnosticService = diagnosticService;
         this.checkpointRoot = checkpointRoot.toAbsolutePath().normalize();
+        this.sharedCheckpoints=SharedCheckpointStorage.fromEnvironment();
         installLog4jRingBuffer();
     }
 
@@ -202,7 +204,7 @@ public class TaskRunnerService {
         if (workerPinned(taskId) || task.workerNode != null && !task.workerNode.isBlank()) {
             if (workers==null || task.workerNode==null || task.workerNode.isBlank() || remoteCluster(task)!=null)
                 throw new IllegalStateException("Worker assignment cannot be changed to local/remote mode; retain checkpoint ownership");
-            if (!workerPinned(taskId) && Files.exists(checkpointDirectory(taskId).resolve(FINGERPRINT_FILE)))
+            if (!workerPinned(taskId) && (Files.exists(checkpointDirectory(taskId).resolve(FINGERPRINT_FILE))||Files.exists(checkpointDirectory(taskId).resolve(SharedCheckpointStorage.BINDING))))
                 throw new IllegalStateException("Local checkpoint history exists; migration requires explicit reset and reconciliation");
             if ("tidb".equalsIgnoreCase(src.type) && !ConnectorTypes.isTiDbCdc(src))
                 throw new IllegalArgumentException("TiDB handoff is not yet supported on independent workers");
@@ -242,7 +244,7 @@ public class TaskRunnerService {
         }
 
         DiagnosticService.ReplicationEndpoint remote = remoteCluster(task);
-        if(remote!=null&&Files.exists(checkpointDirectory(taskId).resolve(FINGERPRINT_FILE)))
+        if(remote!=null&&(Files.exists(checkpointDirectory(taskId).resolve(FINGERPRINT_FILE))||Files.exists(checkpointDirectory(taskId).resolve(SharedCheckpointStorage.BINDING))))
             throw new IllegalStateException("Local checkpoint history exists; remote migration requires explicit reset and reconciliation");
         if ("debezium".equals(src.captureEngine) || "kingbase".equalsIgnoreCase(src.type)) {
             if (task.parallelism != 1 || remote != null) {
@@ -269,16 +271,22 @@ public class TaskRunnerService {
 
         org.apache.flink.configuration.Configuration flinkCfg = FlinkRecovery.jobConfiguration();
         flinkCfg.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, task.parallelism * 2)));
-        Optional<FlinkRecovery.RetainedCheckpoint> resume = Optional.empty();
+        Optional<SharedCheckpointStorage.Checkpoint> resume = Optional.empty();
         if (remote != null) {
             flinkCfg.setString("rest.address", remote.host());
             flinkCfg.setString("rest.port", String.valueOf(remote.port()));
         } else {
             Path checkpointDir = checkpointDirectory(taskId);
             String fingerprint = positionFingerprint(task, src, sink);
-            requireCompatiblePosition(checkpointDir, fingerprint);
-            resume = FlinkRecovery.enableRetainedCheckpoints(flinkCfg, checkpointDir);
-            Files.writeString(checkpointDir.resolve(FINGERPRINT_FILE), fingerprint, StandardCharsets.UTF_8);
+            if(sharedCheckpoints!=null){
+                resume=sharedCheckpoints.prepare(flinkCfg,taskId,checkpointDir,fingerprint);
+            }else{
+                SharedCheckpointStorage.requireLocal(checkpointDir);
+                requireCompatiblePosition(checkpointDir, fingerprint);
+                resume = FlinkRecovery.enableRetainedCheckpoints(flinkCfg, checkpointDir)
+                    .map(c->new SharedCheckpointStorage.Checkpoint(c.id(),c.directory().toUri().toString(),c.completedAt()));
+                Files.writeString(checkpointDir.resolve(FINGERPRINT_FILE), fingerprint, StandardCharsets.UTF_8);
+            }
         }
 
         if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,"PENDING");
@@ -520,6 +528,7 @@ public class TaskRunnerService {
         if (rt != null && isActive(rt.status)) {
             throw new IllegalStateException("请先停止任务再重置同步位点");
         }
+        SharedCheckpointStorage.requireLocal(checkpointDirectory(taskId)); // no automatic deletion of shared state
         FlinkRecovery.deleteRecursively(checkpointDirectory(taskId));
     }
 
@@ -619,6 +628,14 @@ public class TaskRunnerService {
         }
         try {
             Path dir = checkpointDirectory(taskId);
+            if(sharedCheckpoints!=null){
+                m.put("checkpointBackend","SHARED");
+                var cp=sharedCheckpoints.inspect(taskId,dir,positionFingerprint(task,src,sink));
+                cp.ifPresent(c->{m.put("resumeCheckpointId",c.id());m.put("resumeCheckpointTime",c.completedAt());});
+                return m;
+            }
+            SharedCheckpointStorage.requireLocal(dir);
+            m.put("checkpointBackend","LOCAL");
             Optional<FlinkRecovery.RetainedCheckpoint> newest = FlinkRecovery.newestComplete(dir);
             if (newest.isEmpty()) {
                 return m;
