@@ -44,15 +44,14 @@ public class DamengToStarRocksApp {
         }
 
         if (hasFlag(args, "--replay-dlq")) {
-            String file = getArgValue(args, "--replay-dlq", null);
-            String yaml = getArgValue(args, "--yaml", null);
-            if (file == null || yaml == null) {
-                throw new IllegalArgumentException("Usage: --replay-dlq corrected.json --yaml pipeline.yaml");
-            }
-            var pipeline = new YamlPipelineDefinitionParser().parse(
-                    new Path(new File(yaml).toURI()), new Configuration());
-            com.dm8.cdc.sink.jdbc.JdbcDeadLetterReplay.replay(java.nio.file.Path.of(file), pipeline.getSink());
-            System.out.println("Dead letter replayed successfully.");
+            throw new IllegalStateException("Unsafe historical replay disabled; use --inspect-dlq and fix/resume or reconcile from source");
+        }
+        if (hasFlag(args, "--inspect-dlq")) {
+            String file = getArgValue(args, "--inspect-dlq", null);
+            if (file == null) throw new IllegalArgumentException("Usage: --inspect-dlq incident.json");
+            var report = com.dm8.cdc.sink.jdbc.JdbcDeadLetterReplay.inspect(java.nio.file.Path.of(file));
+            System.out.println(new com.fasterxml.jackson.databind.ObjectMapper()
+                    .writerWithDefaultPrettyPrinter().writeValueAsString(report));
             return;
         }
 

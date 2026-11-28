@@ -74,10 +74,13 @@ public class JdbcMetadataApplier implements MetadataApplier {
     @Override
     public void applySchemaChange(SchemaChangeEvent event) throws SchemaEvolveException {
         try {
+            if (event instanceof CreateTableEvent create) config.requireWritableSchema(create.getSchema());
             Class.forName(dialect.driverClassName());
         } catch (ClassNotFoundException e) {
             throw new SchemaEvolveException(
                     event, "JDBC driver not found: " + dialect.driverClassName(), e);
+        } catch (IllegalArgumentException e) {
+            throw new SchemaEvolveException(event, e.getMessage(), e);
         }
 
         try (Connection conn = DriverManager.getConnection(

@@ -62,6 +62,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
     private final List<DataChangeEvent> buffer = new ArrayList<>();
 
     private Connection connection;
+    private boolean failed;
     private long lastFlushTimeMs = System.currentTimeMillis();
 
     private static final class TableWriterState {
@@ -133,6 +134,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
 
     @Override
     public void write(Event event, Context context) throws IOException {
+        if (failed) throw new IOException("JDBC sink writer has failed; recover from checkpoint");
         if (event instanceof SchemaChangeEvent) {
             // Flush pending DML before switching schema state
             flushBuffer();
@@ -140,11 +142,13 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
             TableId tableId = sce.tableId();
             if (sce instanceof CreateTableEvent) {
                 Schema s = ((CreateTableEvent) sce).getSchema();
+                config.requireWritableSchema(s);
                 tableStates.put(tableId, new TableWriterState(tableId, s, dialect));
             } else {
                 TableWriterState existing = tableStates.get(tableId);
                 if (existing != null) {
                     Schema evolved = SchemaUtils.applySchemaChangeEvent(existing.schema, sce);
+                    config.requireWritableSchema(evolved);
                     tableStates.put(tableId, new TableWriterState(tableId, evolved, dialect));
                 }
             }
@@ -167,6 +171,16 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
     }
 
     private void flushBuffer() throws IOException {
+        if (failed) throw new IOException("JDBC sink writer has failed; recover from checkpoint");
+        try {
+            flushBufferInternal();
+        } catch (IOException | RuntimeException e) {
+            failed = true;
+            throw e;
+        }
+    }
+
+    private void flushBufferInternal() throws IOException {
         if (buffer.isEmpty()) {
             lastFlushTimeMs = System.currentTimeMillis();
             return;
@@ -248,8 +262,8 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                     throw new IOException("JDBC row write failed", e);
                 }
                 writeDeadLetter(event, e);
-                iterator.remove();
-                continue;
+                // Never acknowledge a skipped event or write later events after a rejected row.
+                throw new IOException("JDBC row quarantined; fix source/target and recover from checkpoint", e);
             }
             try {
                 connection.commit();
@@ -275,20 +289,17 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 System.getenv().getOrDefault("CDC_DLQ_DIR", "data/dlq"));
         java.nio.file.Files.createDirectories(directory);
         var entry = new java.util.LinkedHashMap<String, Object>();
-        entry.put("version", 1);
+        entry.put("version", 2);
+        String incidentId = java.util.UUID.randomUUID().toString();
+        entry.put("incidentId", incidentId);
+        entry.put("recoveryPolicy", "FIX_AND_RESUME_CHECKPOINT");
         entry.put("timestamp", System.currentTimeMillis());
         entry.put("table", event.tableId().identifier());
         entry.put("targetFingerprint", targetFingerprint(config.getUrl()));
         entry.put("operation", event.op().name());
         entry.put("sqlState", error.getSQLState());
-        entry.put("reason", error.getMessage());
-        List<String> driverErrors = new ArrayList<>();
-        for (Throwable cause : error) {
-            if (cause instanceof SQLException sql) {
-                driverErrors.add(sql.getSQLState() + " " + sql.getMessage());
-            }
-        }
-        entry.put("driverErrors", driverErrors);
+        // Driver messages can contain credentials or row values; retain only diagnostics codes.
+        entry.put("vendorCode", error.getErrorCode());
         TableWriterState state = tableStates.get(event.tableId());
         entry.put("primaryKeys", state.schema.primaryKeys());
         entry.put("columns", state.columns.stream().map(column -> Map.of(
@@ -299,6 +310,8 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         )).toList());
         entry.put("before", deadLetterRow(state, event.before()));
         entry.put("after", deadLetterRow(state, event.after()));
+        entry.put("schemaFingerprint", targetFingerprint(DEAD_LETTER_JSON.writeValueAsString(
+                List.of(entry.get("primaryKeys"), entry.get("columns")))));
         byte[] json = DEAD_LETTER_JSON.writeValueAsBytes(entry);
         var temporary = java.nio.file.Files.createTempFile(directory, ".dead-letter-", ".tmp");
         try {
@@ -306,7 +319,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 file.write(json);
                 file.getFD().sync();
             }
-            java.nio.file.Files.move(temporary, directory.resolve(java.util.UUID.randomUUID() + ".json"),
+            java.nio.file.Files.move(temporary, directory.resolve(incidentId + ".json"),
                     java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         } finally {
             java.nio.file.Files.deleteIfExists(temporary);
@@ -601,7 +614,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
     @Override
     public void close() throws Exception {
         try {
-            flushBuffer();
+            if (!failed) flushBuffer();
         } finally {
             closeConnectionQuietly();
         }

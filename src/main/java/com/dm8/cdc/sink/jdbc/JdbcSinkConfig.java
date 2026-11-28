@@ -15,6 +15,7 @@ public class JdbcSinkConfig implements Serializable {
     private final boolean autoCreateTable;
     private final boolean ignoreDropColumn;
     private final boolean dlqEnabled;
+    private final boolean allowKeyless;
 
     public JdbcSinkConfig(
             String dialect,
@@ -42,6 +43,15 @@ public class JdbcSinkConfig implements Serializable {
     public JdbcSinkConfig(
             String dialect, String url, String username, String password, int batchSize,
             long flushIntervalMs, boolean autoCreateTable, boolean ignoreDropColumn, boolean dlqEnabled) {
+        this(dialect, url, username, password, batchSize, flushIntervalMs,
+                autoCreateTable, ignoreDropColumn, dlqEnabled, false);
+    }
+
+    public JdbcSinkConfig(
+            String dialect, String url, String username, String password, int batchSize,
+            long flushIntervalMs, boolean autoCreateTable, boolean ignoreDropColumn, boolean dlqEnabled,
+            boolean allowKeyless) {
+        this.allowKeyless = allowKeyless;
         this.dlqEnabled = dlqEnabled;
         this.dialect = dialect;
         this.url = url;
@@ -83,6 +93,16 @@ public class JdbcSinkConfig implements Serializable {
 
     public boolean isDlqEnabled() {
         return dlqEnabled;
+    }
+
+    public boolean isAllowKeyless() {
+        return allowKeyless;
+    }
+
+    void requireWritableSchema(org.apache.flink.cdc.common.schema.Schema schema) {
+        if (!allowKeyless && schema.primaryKeys().isEmpty()) {
+            throw new IllegalArgumentException("JDBC sink requires a primary key; sink.allow-keyless=true explicitly accepts duplicate/delete risks");
+        }
     }
 
     public boolean isIgnoreDropColumn() {

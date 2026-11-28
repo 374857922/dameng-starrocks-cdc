@@ -53,7 +53,8 @@ class JdbcEventSinkWriterTest {
                 .physicalColumn("id", DataTypes.INT())
                 .physicalColumn("name", DataTypes.STRING())
                 .build();
-        try (var writer = writer()) {
+        try (var writer = new JdbcEventSinkWriter(new JdbcSinkConfig(
+                "mysql", URL, "u", "p", 100, 60_000L, false, false, false, true))) {
             writer.write(new CreateTableEvent(TABLE, schema), null);
             writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "a")), null);
             writer.write(DataChangeEvent.updateEvent(TABLE, row(schema, 1, "a"), row(schema, 1, "b")), null);
@@ -67,6 +68,15 @@ class JdbcEventSinkWriterTest {
                 "DELETE FROM `ods`.`t` WHERE `id` = ? AND `name` IS NULL [2]",
                 "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [2, c]",
                 "COMMIT"), executed);
+    }
+
+    @Test
+    void keylessSchemaRejectedByDefaultBeforeAnyWrite() throws Exception {
+        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT()).build();
+        try (var writer = writer()) {
+            assertThrows(IllegalArgumentException.class, () -> writer.write(new CreateTableEvent(TABLE, schema), null));
+        }
+        assertTrue(executed.isEmpty());
     }
 
     @Test

@@ -55,7 +55,13 @@ public final class JdbcDataSinkOptions {
             ConfigOptions.key("sink.dlq-enabled")
                     .booleanType()
                     .defaultValue(false)
-                    .withDescription("Isolate row data errors in local JSON dead letters.");
+                    .withDescription("Quarantine row errors in local JSON and fail the job without skipping the event.");
+
+    public static final ConfigOption<Boolean> ALLOW_KEYLESS =
+            ConfigOptions.key("sink.allow-keyless")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription("Explicitly allow unsafe keyless writes (duplicates or broad deletes on recovery).");
 
     public static final ConfigOption<Boolean> IGNORE_DROP_COLUMN =
             ConfigOptions.key("ignore-drop-column")
