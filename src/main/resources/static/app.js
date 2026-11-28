@@ -454,11 +454,11 @@ async function loadTasks(silent = false) {
     }
     container.innerHTML = state.tasks.map(t => {
         const rt = t.runtime || { status: 'STOPPED' };
-        const running = ['RUNNING', 'STARTING', 'RESTARTING', 'FAILING', 'STOPPING'].includes(rt.status);
+        const running = ['RUNNING', 'STARTING', 'RESTARTING', 'FAILING', 'STOPPING', 'UNKNOWN'].includes(rt.status);
         const statusLabel = {
             STARTING: '启动中', RUNNING: '运行中', RESTARTING: '恢复中',
             FAILING: '故障处理中', STOPPING: '停止中', STOPPED: '已停止',
-            FAILED: '失败', FINISHED: '已完成'
+            FAILED: '失败', FINISHED: '已完成', UNKNOWN: '状态未知（禁止重复启动）'
         }[rt.status] || rt.status;
         const capturePhase = {
             CONNECTING: '正在连接源库',
@@ -518,6 +518,7 @@ async function loadTasks(silent = false) {
                 ${rt.captureCheckpointId != null ? `<span>已确认位点的检查点 <code>#${esc(rt.captureCheckpointId)}</code></span>` : ''}
                 ${nextStart}
                 <span>模式: <code>${esc(t.startupMode)}</code></span>
+                <span>执行: <code>${esc(rt.workerNode || (t.workerNode ? 'Worker '+t.workerNode : t.remoteFlinkCluster ? '远程 Flink' : '内置'))}</code></span>
                 <span>DDL 演进: <code>${t.schemaChangeEnabled ? '开启' : '关闭'}</code></span>
                 ${t.snapshotChunkSize > 0 ? `<span>快照分片: <code>${t.snapshotChunkSize} 行</code></span>` : ''}
                 ${rt.flinkJobId ? `<span>作业 ID: <code>${esc(rt.flinkJobId)}</code></span>` : ''}
@@ -571,6 +572,17 @@ async function openTaskModal(taskId) {
     const remoteFlink = document.getElementById('task-remote-flink');
     remoteFlink.value = existing ? (existing.remoteFlinkCluster || '') : '';
     remoteFlink.disabled = state.user?.role !== 'ADMIN';
+    const workerSelect=document.getElementById('task-worker-node');
+    workerSelect.replaceChildren(new Option('控制台内置 / 远程 Flink',''),new Option('自动选择 Worker','AUTO'));
+    const nodes=await api('/api/workers').catch(()=>[]);
+    for(const n of nodes)workerSelect.add(new Option(n.id+' / '+n.status+' / '+n.active+'/'+n.capacity,n.id));
+    const selected=existing?.workerNode||'';
+    if(selected&&!Array.from(workerSelect.options).some(o=>o.value===selected))workerSelect.add(new Option(selected+'（未配置）',selected));
+    workerSelect.value=selected;
+    workerSelect.disabled=state.user?.role!=='ADMIN'||!!existing?.runtime?.workerNode;
+    if(existing?.runtime?.workerNode)remoteFlink.disabled=true;
+    document.getElementById('task-worker-hint').textContent=existing?.runtime?.workerNode?
+        '检查点已绑定 '+existing.runtime.workerNode:'首次分配后固定节点，离线不会自动迁移。';
     document.getElementById('task-city-col').value = existing ? (existing.cityTagColumn || '') : '';
     document.getElementById('task-city-val').value = existing ? (existing.cityTagValue || '') : '';
     document.getElementById('task-city-name-col').value = existing ? (existing.cityNameColumn || '') : '';
@@ -753,7 +765,8 @@ function collectTaskForm() {
         customProjection: document.getElementById('task-custom-proj').value.trim(),
         rowFilter: document.getElementById('task-row-filter').value.trim(),
         parallelism: 1,
-        remoteFlinkCluster: document.getElementById('task-remote-flink').value.trim()
+        remoteFlinkCluster: document.getElementById('task-remote-flink').value.trim(),
+        workerNode: document.getElementById('task-worker-node').value
     };
 }
 
@@ -826,7 +839,7 @@ async function startTask(id) {
 async function stopTask(id) {
     try {
         const result = await api(`/api/tasks/${id}/stop`, { method: 'POST' });
-        showToast(result.status === 'STOPPING' ? '已提交停止请求' : '同步作业已结束');
+        showToast(result.status === 'UNKNOWN' ? '节点状态未知，尚未确认停止' : result.status === 'STOPPING' ? '已提交停止请求' : '同步作业已结束');
         await loadTasks();
     } catch (e) {
         showToast('停止失败: ' + e.message);

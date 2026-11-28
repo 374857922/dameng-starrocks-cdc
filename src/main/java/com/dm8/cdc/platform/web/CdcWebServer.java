@@ -6,6 +6,7 @@ import com.dm8.cdc.platform.service.AuthService;
 import com.dm8.cdc.platform.service.DiagnosticService;
 import com.dm8.cdc.platform.service.ParityService;
 import com.dm8.cdc.platform.service.QualityCenter;
+import com.dm8.cdc.platform.service.WorkerDispatch;
 import com.dm8.cdc.platform.service.PipelineYamlBuilder;
 import com.dm8.cdc.platform.service.TaskRunnerService;
 import com.dm8.cdc.platform.store.PlatformStore;
@@ -57,6 +58,8 @@ public class CdcWebServer {
     private final Semaphore paritySlots = new Semaphore(2);
     private final QualityCenter quality;
     private final int port;
+    private final java.nio.file.Path dataPath;
+    private WorkerDispatch workers;
     private final PlatformStore store;
     private final AuthService authService;
     private final DiagnosticService diagnosticService;
@@ -66,6 +69,7 @@ public class CdcWebServer {
 
     public CdcWebServer(int port, File dataDir) {
         this.port = port;
+        this.dataPath=dataDir.toPath();
         this.store = new PlatformStore(dataDir);
         this.auditLog = new AuditLog(dataDir.toPath().resolve("audit.jsonl"));
         this.quality = new QualityCenter(dataDir.toPath().resolve("quality.json"), store, parity, paritySlots);
@@ -85,7 +89,13 @@ public class CdcWebServer {
                 admin.passwordHash.getBytes(StandardCharsets.UTF_8))) {
             throw new IllegalStateException("请先在本机修改旧默认管理员密码，再开放非回环地址");
         }
-        this.server = HttpServer.create(new InetSocketAddress(address, port), 0);
+        String nodesFile=System.getenv("CDC_WORKER_NODES_FILE");
+        this.workers=new WorkerDispatch(dataPath.resolve("worker-assignments.json"),
+                nodesFile==null||nodesFile.isBlank()?null:java.nio.file.Path.of(nodesFile));
+        try{
+            taskRunnerService.attachWorkers(workers);
+            this.server = HttpServer.create(new InetSocketAddress(address, port), 0);
+        }catch(IOException|RuntimeException e){workers.close();throw e;}
         this.server.setExecutor(Executors.newFixedThreadPool(16));
         this.server.createContext("/api/", this::handleApi);
         this.server.createContext("/", this::handleStatic);
@@ -97,8 +107,8 @@ public class CdcWebServer {
                                     LOG.info("Shutting down CDC Web Platform...");
                                     quality.close();
                                     taskRunnerService.shutdownAll();
-                                    if (server != null)
-                                        server.stop(1);
+                                    if (server != null) server.stop(1);
+                                    closeWorkerDispatch();
                                 }));
 
         this.server.start();
@@ -110,12 +120,15 @@ public class CdcWebServer {
         LOG.info("======================================================================");
     }
 
+    private void closeWorkerDispatch(){if(workers!=null)try{workers.close();}catch(IOException e){LOG.warn("Cannot close worker ledger",e);}}
+
     public void stop() {
         quality.close();
         taskRunnerService.shutdownAll();
         if (server != null) {
             server.stop(1);
         }
+        closeWorkerDispatch();
     }
 
     private void handleStatic(HttpExchange ex) throws IOException {
@@ -436,6 +449,10 @@ public class CdcWebServer {
                 }
             }
 
+            if ("GET".equals(method) && "/api/workers".equals(path)) {
+                sendJson(ex,200,workers==null?List.of():workers.list());return;
+            }
+
             // Tasks CRUD, YAML preview, Start/Stop/Logs
             if ("GET".equals(method) && "/api/tasks".equals(path)) {
                 List<Map<String, Object>> result = new ArrayList<>();
@@ -449,8 +466,12 @@ public class CdcWebServer {
                 PlatformModels.SyncTaskConfig t = readJson(ex, PlatformModels.SyncTaskConfig.class);
                 TaskRunnerService.authorizeRemoteCluster(session.role, t,
                         t.id == null || t.id.isBlank() ? null : store.findTask(t.id));
-                var saved = store.saveTask(t);
-                taskRunnerService.reconcilePosition(saved.id);
+                PlatformModels.SyncTaskConfig saved;
+                synchronized(taskRunnerService){
+                    taskRunnerService.requirePlacementChangeAllowed(t);
+                    saved=store.saveTask(t);
+                    taskRunnerService.reconcilePosition(saved.id);
+                }
                 auditResource = "/api/tasks/" + saved.id;
                 sendJson(ex, 200, enrichTask(saved));
                 return;
@@ -472,17 +493,23 @@ public class CdcWebServer {
                     PlatformModels.SyncTaskConfig t = readJson(ex, PlatformModels.SyncTaskConfig.class);
                     t.id = taskId;
                     TaskRunnerService.authorizeRemoteCluster(session.role, t, store.findTask(taskId));
-                    var saved = store.saveTask(t);
-                    taskRunnerService.reconcilePosition(saved.id);
+                    PlatformModels.SyncTaskConfig saved;
+                    synchronized(taskRunnerService){
+                        taskRunnerService.requirePlacementChangeAllowed(t);
+                        saved=store.saveTask(t);
+                        taskRunnerService.reconcilePosition(saved.id);
+                    }
                     sendJson(ex, 200, enrichTask(saved));
                     return;
                 }
                 if (parts.length == 1 && "DELETE".equals(method)) {
                     requireAdmin(session);
-                    taskRunnerService.removeTask(taskId);
-                    boolean deleted = store.deleteTask(taskId);
-                    if (deleted) {
-                        taskRunnerService.discardPosition(taskId);
+                    boolean deleted;
+                    synchronized(taskRunnerService){
+                        taskRunnerService.removeTask(taskId);
+                        deleted=store.deleteTask(taskId);
+                        // Worker checkpoint and pin are intentionally retained as a tombstone.
+                        if(deleted&&!taskRunnerService.workerPinned(taskId))taskRunnerService.discardPosition(taskId);
                     }
                     sendJson(ex, 200, Map.of("deleted", deleted));
                     return;
@@ -528,7 +555,7 @@ public class CdcWebServer {
                 }
                 if (parts.length == 2 && "start".equals(parts[1]) && "POST".equals(method)) {
                     var task = requireTask(taskId);
-                    if (TaskRunnerService.remoteCluster(task) != null) {
+                    if (TaskRunnerService.remoteCluster(task) != null || task.workerNode!=null&&!task.workerNode.isBlank()) {
                         requireAdmin(session);
                     }
                     sendJson(ex, 200, taskRunnerService.startTask(taskId));

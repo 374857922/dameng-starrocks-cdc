@@ -524,6 +524,11 @@
                         <label>远程计算集群地址 host:port (留空使用内置引擎；仅管理员可设置)</label>
                         <input type="text" id="task-remote-flink" placeholder="如 127.0.0.1:8081" title="远程集群的检查点与恢复不由控制台托管">
                     </div>
+                    <div class="form-group">
+                        <label>独立 Worker 执行节点（与远程 Flink 二选一）</label>
+                        <select id="task-worker-node"><option value="">控制台内置</option><option value="AUTO">自动选择 Worker</option></select>
+                        <small id="task-worker-hint">节点首次分配后固定检查点归属，不自动跨节点迁移。</small>
+                    </div>
                 </div>
 
                 <div class="section-box">

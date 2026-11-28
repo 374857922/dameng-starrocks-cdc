@@ -77,6 +77,12 @@ public class TaskRunnerService {
     private WorkerDispatch workers;
     public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
     public boolean workerPinned(String taskId){return workers!=null&&workers.pinned(taskId);}
+    public synchronized void requirePlacementChangeAllowed(PlatformModels.SyncTaskConfig task){
+        if(task.id==null||task.id.isBlank())return;
+        if(isActive(String.valueOf(getRuntimeStatus(task.id).get("status"))))throw new IllegalStateException("请先确认任务停止再编辑");
+        if(workerPinned(task.id)&&(!"AUTO".equals(task.workerNode)&&!workers.pinnedNode(task.id).equals(task.workerNode)
+                ||remoteCluster(task)!=null))throw new IllegalStateException("任务检查点已绑定原 Worker，禁止直接迁移");
+    }
     private final Map<String, RunningTask> runningTasks = new ConcurrentHashMap<>();
     private final Deque<String> globalLogs = new ArrayDeque<>(MAX_GLOBAL_LOGS);
 
@@ -571,7 +577,8 @@ public class TaskRunnerService {
         m.put("positionResetPending", false);
         m.put("positionError", null);
         PlatformModels.SyncTaskConfig task = store.findTask(taskId);
-        if (task == null || (task.remoteFlinkCluster != null && !task.remoteFlinkCluster.isBlank())) {
+        if (task == null || (task.remoteFlinkCluster != null && !task.remoteFlinkCluster.isBlank())
+                || task.workerNode!=null&&!task.workerNode.isBlank()) {
             return m;
         }
         m.put("positionManaged", true);
