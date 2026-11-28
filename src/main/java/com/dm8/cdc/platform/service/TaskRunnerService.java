@@ -176,6 +176,7 @@ public class TaskRunnerService {
     }
 
     public synchronized Map<String, Object> startTask(String taskId) throws Exception {
+        checkpointDirectory(taskId);
         PlatformModels.SyncTaskConfig task = store.findTask(taskId);
         if (task == null) {
             throw new IllegalArgumentException("任务不存在: " + taskId);
@@ -238,6 +239,8 @@ public class TaskRunnerService {
         }
 
         DiagnosticService.ReplicationEndpoint remote = remoteCluster(task);
+        if(remote!=null&&Files.exists(checkpointDirectory(taskId).resolve(FINGERPRINT_FILE)))
+            throw new IllegalStateException("Local checkpoint history exists; remote migration requires explicit reset and reconciliation");
         if ("debezium".equals(src.captureEngine) || "kingbase".equalsIgnoreCase(src.type)) {
             if (task.parallelism != 1 || remote != null) {
                 throw new IllegalArgumentException("Debezium 直连任务仅支持内置 Flink，且并行度须为 1");
@@ -368,7 +371,7 @@ public class TaskRunnerService {
             if(!positionManaged&&workers!=null&&workers.remoteGuarded(rt.taskId)){
                 // A failed remote client future is not proof the remote job stopped.
                 if(error==null){
-                    try{workers.clearRemote(rt.taskId);rt.flinkStatus=JobStatus.FINISHED;rt.status="FINISHED";}
+                    try{if(workers.clearRemoteIfJob(rt.taskId,rt.flinkJobId)){rt.flinkStatus=JobStatus.FINISHED;rt.status="FINISHED";}}
                     catch(IOException e){rt.status="UNKNOWN";}
                 }else{rt.status="UNKNOWN";rt.errorMessage="远程作业结果未确认，请检查 Flink 集群";}
                 return;
@@ -522,7 +525,7 @@ public class TaskRunnerService {
     }
 
     Path checkpointDirectory(String taskId) {
-        if (taskId == null || !taskId.matches("[A-Za-z0-9_-][A-Za-z0-9._-]*")) {
+        if (taskId == null || !taskId.matches("[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")) {
             throw new IllegalArgumentException("非法任务 ID: " + taskId);
         }
         return checkpointRoot.resolve(taskId);
@@ -685,7 +688,7 @@ public class TaskRunnerService {
                         String next = platformStatus(status);
                         if(guarded){
                             if(status==JobStatus.CANCELED||status==JobStatus.FAILED||status==JobStatus.FINISHED){
-                                workers.clearRemote(taskId);rt.status=next;
+                                if(workers.clearRemoteIfJob(taskId,rt.flinkJobId))rt.status=next;
                             }else if(status==JobStatus.SUSPENDED)rt.status="UNKNOWN";
                             else if(!rt.cancelRequested.get())rt.status=next;
                         }else if (!rt.cancelRequested.get() || !isActive(next)) rt.status = next;
@@ -710,6 +713,8 @@ public class TaskRunnerService {
         return m;
     }
 
+    public int countActiveLocalExecutions(){return (int)runningTasks.values().stream().filter(rt->isActive(rt.status)).count();}
+
     public int countRunningTasks() {
         int cnt = 0;
         for (RunningTask rt : runningTasks.values()) {
@@ -717,7 +722,10 @@ public class TaskRunnerService {
                 cnt++;
             }
         }
-        if(workers!=null)for(var task:store.listTasks())if(workerPinned(task.id)&&isActive(String.valueOf(workers.status(task.id).get("status"))))cnt++;
+        if(workers!=null)for(var task:store.listTasks()){
+            if(workerPinned(task.id)&&isActive(String.valueOf(workers.status(task.id).get("status"))))cnt++;
+            else if(workers.remoteGuarded(task.id)&&!runningTasks.containsKey(task.id))cnt++;
+        }
         return cnt;
     }
 

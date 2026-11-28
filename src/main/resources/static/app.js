@@ -508,6 +508,7 @@ async function loadTasks(silent = false) {
                     <button class="btn btn-outline btn-sm" data-action="logs-task" data-id="${esc(t.id)}">📜 日志</button>
                     <button class="btn btn-outline btn-sm" data-action="edit-task" data-id="${esc(t.id)}" ${running ? 'disabled' : ''}>编辑</button>
                     ${canResetPosition ? `<button class="btn btn-ghost btn-sm" data-action="reset-position" data-id="${esc(t.id)}">重置同步位点</button>` : ''}
+                    ${state.user?.role==='ADMIN'&&rt.remoteGuarded&&rt.status==='UNKNOWN'?`<button class="btn btn-danger btn-sm" data-action="confirm-remote-stopped" data-id="${esc(t.id)}">确认远程已终止</button>`:''}
                     <button class="btn btn-ghost btn-sm" data-action="delete-task" data-id="${esc(t.id)}">删除</button>
                 </div>
             </div>
@@ -828,8 +829,8 @@ async function manageTiDbHandoff(id) {
 
 async function startTask(id) {
     try {
-        await api(`/api/tasks/${id}/start`, { method: 'POST' });
-        showToast('同步作业已提交启动');
+        const result=await api(`/api/tasks/${id}/start`, { method: 'POST' });
+        showToast(result.status==='UNKNOWN'?'提交状态未知，禁止重复启动':result.status==='FAILED'?'节点启动失败，请检查节点日志':'同步作业已提交启动');
         await loadTasks();
     } catch (e) {
         showToast('启动失败: ' + e.message);
@@ -860,7 +861,7 @@ async function resetTaskPosition(id) {
 }
 
 async function deleteTask(id) {
-    if (!confirm('确定删除该同步任务吗？（运行中的作业将先被停止，保存的同步位点一并删除）')) return;
+    if (!confirm('确定删除该同步任务吗？必须确认作业已停止；独立 Worker 检查点和归属记录将保留。')) return;
     await api('/api/tasks/' + id, { method: 'DELETE' });
     showToast('任务已删除');
     await refreshAll();
@@ -1331,6 +1332,10 @@ document.addEventListener('click', e => {
             break;
         case 'quality-save': saveQuality().catch(error => showToast(error.message)); break;
         case 'quality-refresh': loadQuality(false).catch(error => showToast(error.message)); break;
+        case 'confirm-remote-stopped':
+            if(confirm('必须已在外部 Flink 集群核实旧作业实际终止（含提交结果未知的作业），确认后才允许重新启动。继续？'))
+                api('/api/tasks/'+encodeURIComponent(id)+'/confirm-remote-stopped',{method:'POST',body:JSON.stringify({confirmed:true})}).then(()=>loadTasks()).catch(e=>showToast(e.message));
+            break;
         case 'check-parity': runParity(false).catch(error => showToast(error.message)); break;
         case 'heal-parity': runParity(true).catch(error => showToast(error.message)); break;
         case 'query-audit': queryAudit(false).catch(error => showToast(error.message)); break;

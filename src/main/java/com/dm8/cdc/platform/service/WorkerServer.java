@@ -52,7 +52,7 @@ public final class WorkerServer implements AutoCloseable {
                 try(var in=ex.getRequestBody()){body=in.readNBytes(1024*1024+1);}
                 if(body.length>1024*1024)throw new IllegalArgumentException("Request too large");
                 String path=ex.getRequestURI().getPath();
-                if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countRunningTasks());
+                if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions());
                 else if("/worker/start".equals(path))response=startTask(json.readValue(body,WorkerDispatch.StartRequest.class));
                 else {
                     var request=json.readValue(body,WorkerDispatch.TaskRequest.class);
@@ -61,6 +61,10 @@ public final class WorkerServer implements AutoCloseable {
             }
         }catch(IllegalArgumentException|IllegalStateException e){code=409;response=Map.of("error","Worker request rejected");}
         catch(Exception e){code=500;response=Map.of("error","Worker operation failed");}
+        if(code==200&&response instanceof Map<?,?> map){
+            var envelope=new LinkedHashMap<String,Object>();
+            map.forEach((k,v)->envelope.put(String.valueOf(k),v));envelope.put("nodeId",id);response=envelope;
+        }
         byte[] bytes=json.writeValueAsBytes(response);
         ex.getResponseHeaders().set("Content-Type","application/json");
         ex.getResponseHeaders().set("Cache-Control","no-store");
@@ -80,7 +84,7 @@ public final class WorkerServer implements AutoCloseable {
         if(prior!=null&&!WorkerDispatch.terminal(status(req.taskId())))throw new IllegalStateException("Prior execution active");
         ledger.put(req.taskId(),new NodeLedger.Entry(id,req.attempt()));
         try {
-            if(runner.countRunningTasks()>=capacity)throw new IllegalStateException("Worker capacity reached");
+            if(runner.countActiveLocalExecutions()>=capacity)throw new IllegalStateException("Worker capacity reached");
             var task=req.task();var src=req.source();var sink=req.sink();
             if(task==null||src==null||sink==null||!req.taskId().equals(task.id)
                     ||src.id==null||sink.id==null||!src.id.equals(task.sourceId)||!sink.id.equals(task.sinkId)

@@ -23,7 +23,8 @@ public final class WorkerDispatch implements AutoCloseable {
     private final ObjectMapper json=new ObjectMapper();
     private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
 
-    public WorkerDispatch(Path state,Path config) throws IOException{
+    public WorkerDispatch(Path state,Path config) throws IOException{this(state,config,System::getenv);}
+    WorkerDispatch(Path state,Path config,java.util.function.Function<String,String> tokenLookup) throws IOException{
         if(config!=null){
             if(Files.size(config)>128*1024)throw new IOException("Worker configuration too large");
             List<NodeConfig> configs=json.readValue(config.toFile(),new TypeReference<List<NodeConfig>>(){});
@@ -32,7 +33,7 @@ public final class WorkerDispatch implements AutoCloseable {
                 if(c==null||c.id==null||!c.id.matches("[A-Za-z0-9_-]{1,64}")||"AUTO".equalsIgnoreCase(c.id)
                         ||c.capacity<1||c.capacity>32||c.tokenEnv==null||!c.tokenEnv.matches("[A-Z_][A-Z0-9_]*"))
                     throw new IllegalArgumentException("Invalid worker configuration");
-                String token=System.getenv(c.tokenEnv);
+                String token=tokenLookup.apply(c.tokenEnv);
                 if(token==null||!token.matches("[A-Za-z0-9_-]{32,256}"))throw new IllegalArgumentException("Missing strong worker token: "+c.tokenEnv);
                 URI uri=validateUri(c.url);
                 if(nodes.putIfAbsent(c.id,new Node(c,uri,token))!=null)throw new IllegalArgumentException("Duplicate worker id");
@@ -53,8 +54,13 @@ public final class WorkerDispatch implements AutoCloseable {
     public boolean pinned(String task){return ledger.get(task)!=null;}
     boolean remoteGuarded(String task){return ledger.get("remote:"+task)!=null;}
     NodeLedger.Entry remoteEntry(String task){return ledger.get("remote:"+task);}
-    void guardRemote(String task,String endpoint,String jobId) throws IOException{ledger.put("remote:"+task,new NodeLedger.Entry(endpoint,jobId));}
-    void clearRemote(String task) throws IOException{ledger.remove("remote:"+task);}
+    synchronized void guardRemote(String task,String endpoint,String jobId) throws IOException{ledger.put("remote:"+task,new NodeLedger.Entry(endpoint,jobId));}
+    synchronized void clearRemote(String task) throws IOException{ledger.remove("remote:"+task);}
+    synchronized boolean clearRemoteIfJob(String task,String jobId) throws IOException{
+        var e=remoteEntry(task);
+        if(e==null||jobId==null||!jobId.equals(e.attempt()))return false;
+        clearRemote(task);return true;
+    }
     public String pinnedNode(String task){var entry=ledger.get(task);return entry==null?null:entry.node();}
     public boolean enabled(){return !nodes.isEmpty();}
     public List<NodeView> list(){
@@ -92,9 +98,11 @@ public final class WorkerDispatch implements AutoCloseable {
             n=required(views.get(0).id);
         }
         String attempt=UUID.randomUUID().toString();
+        var request=new StartRequest(task.id,attempt,task,src,sink);
+        if(json.writeValueAsBytes(request).length>1024*1024)throw new IllegalArgumentException("Worker request exceeds 1 MiB");
         ledger.put(task.id,new NodeLedger.Entry(n.config.id,attempt));
         // An ambiguous network result is UNKNOWN, never a retry on a different node.
-        try{return annotate(call(n,"start",new StartRequest(task.id,attempt,task,src,sink)),n.config.id);}
+        try{return annotate(call(n,"start",request),n.config.id);}
         catch(Exception e){return unknown(n.config.id);}
     }
     public Map<String,Object> status(String task){
@@ -134,7 +142,9 @@ public final class WorkerDispatch implements AutoCloseable {
             if(resp.statusCode()!=200)throw new IOException("Worker rejected request");
             byte[] bytes=in.readNBytes(1024*1024+1);
             if(bytes.length>1024*1024)throw new IOException("Worker response too large");
-            return json.readValue(bytes,new TypeReference<Map<String,Object>>(){});
+            Map<String,Object> result=json.readValue(bytes,new TypeReference<Map<String,Object>>(){});
+            if(!n.config.id.equals(result.get("nodeId")))throw new IOException("Worker identity mismatch");
+            return result;
         }
     }
     @Override public void close() throws IOException{ledger.close();}

@@ -67,9 +67,13 @@ public class CdcWebServer {
     private final ObjectMapper mapper;
     private HttpServer server;
 
-    public CdcWebServer(int port, File dataDir) {
+    public CdcWebServer(int port, File dataDir) throws IOException {
         this.port = port;
         this.dataPath=dataDir.toPath();
+        String nodesFile=System.getenv("CDC_WORKER_NODES_FILE");
+        this.workers=new WorkerDispatch(dataPath.resolve("worker-assignments.json"),
+                nodesFile==null||nodesFile.isBlank()?null:java.nio.file.Path.of(nodesFile));
+        try {
         this.store = new PlatformStore(dataDir);
         this.auditLog = new AuditLog(dataDir.toPath().resolve("audit.jsonl"));
         this.quality = new QualityCenter(dataDir.toPath().resolve("quality.json"), store, parity, paritySlots);
@@ -78,6 +82,8 @@ public class CdcWebServer {
         this.taskRunnerService = new TaskRunnerService(store, diagnosticService, dataDir.toPath().resolve("checkpoints"));
         this.mapper = new ObjectMapper()
                 .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        taskRunnerService.attachWorkers(workers);
+        }catch(RuntimeException e){workers.close();throw e;}
     }
 
     public void start() throws IOException {
@@ -89,11 +95,7 @@ public class CdcWebServer {
                 admin.passwordHash.getBytes(StandardCharsets.UTF_8))) {
             throw new IllegalStateException("请先在本机修改旧默认管理员密码，再开放非回环地址");
         }
-        String nodesFile=System.getenv("CDC_WORKER_NODES_FILE");
-        this.workers=new WorkerDispatch(dataPath.resolve("worker-assignments.json"),
-                nodesFile==null||nodesFile.isBlank()?null:java.nio.file.Path.of(nodesFile));
         try{
-            taskRunnerService.attachWorkers(workers);
             this.server = HttpServer.create(new InetSocketAddress(address, port), 0);
         }catch(IOException|RuntimeException e){workers.close();throw e;}
         this.server.setExecutor(Executors.newFixedThreadPool(16));
