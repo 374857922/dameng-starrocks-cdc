@@ -40,7 +40,7 @@ final class SharedCheckpointStorage {
                 for(String k:p.stringPropertyNames()){
                     // Avoid arbitrary Flink options or credentials persisted in a job configuration.
                     if(!Set.of("s3.endpoint","s3.path.style.access","s3.connection.ssl.enabled",
-                            "s3.region","fs.hdfs.hadoopconf","fs.allowed-fallback-filesystems").contains(k))
+                            "s3.region","fs.hdfs.hadoopconf").contains(k))
                         throw new IllegalArgumentException("Unsupported checkpoint filesystem option: "+k);
                     cfg.setString(k,p.getProperty(k));
                 }
