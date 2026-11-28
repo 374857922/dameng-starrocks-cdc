@@ -451,6 +451,10 @@ public class CdcWebServer {
                 sendJson(ex,200,workers==null?List.of():workers.cachedNodes());return;
             }
 
+            if("POST".equals(method)&&"/api/workers/reload".equals(path)){
+                requireAdmin(session);
+                sendJson(ex,200,Map.of("configured",workers.reload()));return;
+            }
             if("PUT".equals(method)&&path.startsWith("/api/workers/")&&path.endsWith("/maintenance")){
                 requireAdmin(session);
                 String id=path.substring("/api/workers/".length(),path.length()-"/maintenance".length());
@@ -516,7 +520,7 @@ public class CdcWebServer {
                         taskRunnerService.removeTask(taskId);
                         deleted=store.deleteTask(taskId);
                         // Worker checkpoint and pin are intentionally retained as a tombstone.
-                        if(deleted&&!taskRunnerService.workerPinned(taskId))taskRunnerService.discardPosition(taskId);
+                        if(deleted&&!taskRunnerService.workerPinned(taskId)&&!taskRunnerService.sharedPositionBound(taskId))taskRunnerService.discardPosition(taskId);
                     }
                     sendJson(ex, 200, Map.of("deleted", deleted));
                     return;

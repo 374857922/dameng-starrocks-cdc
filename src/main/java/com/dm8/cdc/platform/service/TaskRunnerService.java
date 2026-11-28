@@ -79,6 +79,7 @@ public class TaskRunnerService {
     private volatile boolean closing;
     public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
     public boolean workerPinned(String taskId){return workers!=null&&workers.pinned(taskId);}
+    public boolean sharedPositionBound(String taskId){return Files.exists(checkpointDirectory(taskId).resolve(SharedCheckpointStorage.BINDING));}
     public synchronized void requirePlacementChangeAllowed(PlatformModels.SyncTaskConfig task){
         if(task.id==null||task.id.isBlank())return;
         if(isActive(String.valueOf(getRuntimeStatus(task.id).get("status"))))throw new IllegalStateException("请先确认任务停止再编辑");

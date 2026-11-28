@@ -39,6 +39,9 @@ final class NodeLedger implements AutoCloseable {
     synchronized void put(String task,Entry entry) throws IOException{
         var next=new LinkedHashMap<>(entries);next.put(task,entry);persist(next);
     }
+    synchronized void putAll(Map<String,Entry> additions) throws IOException{
+        var next=new LinkedHashMap<>(entries);next.putAll(additions);if(!next.equals(entries))persist(next);
+    }
     synchronized void remove(String task) throws IOException{
         var next=new LinkedHashMap<>(entries);next.remove(task);persist(next);
     }

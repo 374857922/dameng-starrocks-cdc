@@ -246,3 +246,5 @@ java -cp "target/classes;target/runtime-libs/flink-core-api-2.2.0.jar;target/run
 默认仍为单机内置 Flink；也可在同一服务器启动多个独立 Worker JVM，或由中心管理多台服务器上的 Worker，按容量首次分配并固定检查点归属。保留直接远程 Flink 模式。Linux/Windows 启动脚本、systemd 示例、HTTPS 反向代理、离线部署及故障处理见 [部署说明](docs/DEPLOYMENT.md)。未知状态不自动迁移。
 
 V0.4.1 支持 Docker Compose 单机、多 Worker、跨服务器 Worker 部署模板；周期节点探测及 JVM/CPU/内存/磁盘指标，管理员可切换维护模式阻止新任务和重启，现有任务须手工停机排空。详见 [容器部署](docs/DOCKER_DEPLOYMENT.md)。
+
+V0.4.2 新增可选共享检查点 URI 和可信节点文件热重载。默认本地存储不变；MinIO/HDFS 需要匹配 Flink 文件系统插件及真实环境验收，不允许自动跨节点迁移。详见 [共享检查点配置](docs/SHARED_CHECKPOINTS.md)。

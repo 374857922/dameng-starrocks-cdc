@@ -21,7 +21,9 @@ public final class WorkerDispatch implements AutoCloseable {
     public record StartRequest(String taskId,String attempt,SyncTaskConfig task,DataSourceConfig source,DataSourceConfig sink){}
     public record TaskRequest(String taskId,String attempt){}
     private record Node(NodeConfig config,URI uri,String token){}
-    private final Map<String,Node> nodes=new LinkedHashMap<>();
+    private volatile Map<String,Node> nodes=Map.of();
+    private final Path registryFile;
+    private final java.util.function.Function<String,String> tokenLookup;
     private final NodeLedger ledger;
     private final ExecutorService probes=Executors.newFixedThreadPool(8,r->{var t=new Thread(r,"worker-health-probe");t.setDaemon(true);return t;});
     private final ScheduledExecutorService heartbeat=Executors.newSingleThreadScheduledExecutor(r->{var t=new Thread(r,"worker-heartbeat");t.setDaemon(true);return t;});
@@ -33,7 +35,16 @@ public final class WorkerDispatch implements AutoCloseable {
 
     public WorkerDispatch(Path state,Path config) throws IOException{this(state,config,System::getenv);}
     WorkerDispatch(Path state,Path config,java.util.function.Function<String,String> tokenLookup) throws IOException{
-        if(config!=null){
+        this.registryFile=config;this.tokenLookup=tokenLookup;
+        ledger=new NodeLedger(state);
+        try{if(config!=null)reload();}catch(IOException|RuntimeException e){ledger.close();throw e;}
+    }
+    /** Only an administrator-maintained OS file is accepted, not URLs or tokens from the web API. */
+    public synchronized int reload() throws IOException{
+        if(registryFile==null)throw new IllegalStateException("No trusted node registry file configured");
+        var config=registryFile;
+        Map<String,Node> next=new LinkedHashMap<>();
+        {
             if(Files.size(config)>128*1024)throw new IOException("Worker configuration too large");
             List<NodeConfig> configs=json.readValue(config.toFile(),new TypeReference<List<NodeConfig>>(){});
             if(configs==null||configs.size()>32)throw new IllegalArgumentException("Maximum 32 worker nodes");
@@ -44,11 +55,28 @@ public final class WorkerDispatch implements AutoCloseable {
                 String token=tokenLookup.apply(c.tokenEnv);
                 if(token==null||!token.matches("[A-Za-z0-9_-]{32,256}"))throw new IllegalArgumentException("Missing strong worker token: "+c.tokenEnv);
                 URI uri=validateUri(c.url);
-                if(nodes.putIfAbsent(c.id,new Node(c,uri,token))!=null)throw new IllegalArgumentException("Duplicate worker id");
-                if(nodes.values().stream().filter(n->n.uri.equals(uri)).count()>1)throw new IllegalArgumentException("Duplicate worker endpoint");
+                if(next.putIfAbsent(c.id,new Node(c,uri,token))!=null)throw new IllegalArgumentException("Duplicate worker id");
+                if(next.values().stream().filter(n->n.uri.equals(uri)).count()>1)throw new IllegalArgumentException("Duplicate worker endpoint");
             }
         }
-        ledger=new NodeLedger(state);
+        var oldEntries=ledger.all();
+        var additions=new LinkedHashMap<String,NodeLedger.Entry>();
+        for(var n:next.values()){
+            var identity=new NodeLedger.Entry(n.uri.toString(),n.config.tokenEnv);
+            var previous=oldEntries.get("node:"+n.config.id);
+            if(previous!=null&&!previous.equals(identity))
+                throw new IllegalStateException("Node identity cannot change: "+n.config.id);
+            additions.put("node:"+n.config.id,identity);
+        }
+        for(var entry:oldEntries.entrySet()){
+            if(entry.getKey().contains(":"))continue;
+            if(!next.containsKey(entry.getValue().node()))
+                throw new IllegalStateException("Cannot remove a worker with retained task assignment: "+entry.getValue().node());
+        }
+        ledger.putAll(additions);
+        nodes=Collections.unmodifiableMap(next);
+        observed.clear();
+        return nodes.size();
     }
     static URI validateUri(String url){
         URI u=URI.create(url);
@@ -105,11 +133,11 @@ public final class WorkerDispatch implements AutoCloseable {
             if(active<0||capacity<1)throw new IOException("Worker identity mismatch");
             long now=System.currentTimeMillis();
             var view=new NodeView(n.config.id,"ONLINE",active,capacity,maintenance(n.config.id),now,now,safeMetrics(health.get("metrics")));
-            observed.put(n.config.id,view);return view;
+            if(nodes.get(n.config.id)==n)observed.put(n.config.id,view);return view;
         }catch(Exception e){
             long now=System.currentTimeMillis();var old=observed.get(n.config.id);
             var view=new NodeView(n.config.id,"OFFLINE",0,n.config.capacity,maintenance(n.config.id),now,old==null?0:old.lastSeenAt,Map.of());
-            observed.put(n.config.id,view);return view;
+            if(nodes.get(n.config.id)==n)observed.put(n.config.id,view);return view;
         }
     }
     private static Map<String,Object> safeMetrics(Object input){

@@ -108,6 +108,24 @@ class WorkerDispatchTest {
             }
         }
     }
+    @Test void trustedRegistryReloadDoesNotMoveExistingIdentity()throws Exception{
+        try(var a=new FakeWorker("a",0);var b=new FakeWorker("b",0)){
+            Path config=dir.resolve("nodes.json");JSON.writeValue(config.toFile(),List.of(a.config()));
+            try(var d=dispatch(config)){
+                JSON.writeValue(config.toFile(),List.of(a.config(),b.config()));
+                assertEquals(2,d.reload());
+                var t=task();t.workerNode="a";
+                assertEquals("RUNNING",d.start(t,new DataSourceConfig(),new DataSourceConfig()).get("status"));
+                JSON.writeValue(config.toFile(),List.of(b.config()));
+                assertThrows(IllegalStateException.class,d::reload);
+                assertEquals(2,d.cachedNodes().size());
+                JSON.writeValue(config.toFile(),List.of(new WorkerDispatch.NodeConfig("a",b.config().url(),"TEST_TOKEN",2)));
+                assertThrows(IllegalStateException.class,d::reload);
+                JSON.writeValue(config.toFile(),List.of(a.config(),b.config()));
+            }
+            try(var d=dispatch(config)){assertEquals("a",d.pinnedNode("task-123"));}
+        }
+    }
     @Test void remoteGuardAndExclusiveDirectoryPersist() throws Exception{
         try(var d=dispatch(null)){
             d.guardRemote("task-x","flink:8081","PENDING");
