@@ -49,6 +49,7 @@ public final class QualityCenter implements AutoCloseable {
     QualityCenter(Path file,PlatformStore store,ParityService parity,Semaphore slots,Clock clock){
         this.file=file;this.store=store;this.parity=parity;this.slots=slots;this.clock=clock;
         try {
+            if(Files.exists(file)&&Files.size(file)>32L*1024*1024)throw new IOException("Quality state exceeds size budget");
             state=Files.exists(file)?json.readValue(file.toFile(),State.class):new State(List.of(),List.of(),List.of());
             // A crash after a repair was claimed never permits automatic retry.
             var plans=state.plans.stream().map(p->"EXECUTING".equals(p.state)?transition(p,"UNKNOWN",p.approver,null):p).toList();
@@ -122,8 +123,14 @@ public final class QualityCenter implements AutoCloseable {
         save(new State(state.schedules,next,state.plans));
     }
     public ParityService.Result check(String taskId,ParityService.Request request,String origin) throws java.sql.SQLException{
+        if(request==null)throw new IllegalArgumentException("缺少对账参数");
+        validateScope(request);
         var c=context(taskId);validateTable(c,request.table());
         return runCheck(c,taskId,request,origin,null);
+    }
+    private static void validateScope(ParityService.Request request){
+        if(request.timeColumn()!=null&&request.timeColumn().length()>128||request.from()!=null&&request.from().length()>64
+                ||request.to()!=null&&request.to().length()>64)throw new IllegalArgumentException("对账范围过长");
     }
     private ParityService.Result runCheck(Context c,String taskId,ParityService.Request request,String origin,String expectedFingerprint) throws java.sql.SQLException{
         long start=clock.millis();String id=UUID.randomUUID().toString();
@@ -158,22 +165,31 @@ public final class QualityCenter implements AutoCloseable {
         try{
             var due=claimDue();if(due==null)return;
             var req=window(due.settings,clock.instant());
-            try {
-                var c=context(due.taskId);
-                runCheck(c,due.taskId,req,"SCHEDULED",due.fingerprint);
-            }catch(IllegalArgumentException e){
-                // Missing task/source is visible even if context construction fails.
-                if(store.findTask(due.taskId)==null){
-                    synchronized(this){
-                        var next=new ArrayList<>(state.schedules);
-                        next.removeIf(s->s.taskId.equals(due.taskId));
-                        save(new State(next,state.reports,state.plans));
-                    }
-                }
-                LOG.warn("Scheduled quality check rejected for task {}",due.taskId);
-            }catch(Exception e){LOG.warn("Scheduled quality check failed for task {}",due.taskId);}
+            Context c;
+            try{c=context(due.taskId);}
+            catch(IllegalArgumentException e){
+                putReport(new Report(UUID.randomUUID().toString(),due.taskId,"SCHEDULED",req.table(),req.from(),req.to(),
+                        clock.millis(),clock.millis(),"FAILED",0,0,0,0,0,"Task or datasource missing"));
+                disableIfUnchanged(due);return;
+            }
+            if(!due.fingerprint.equals(c.fingerprint)){
+                putReport(new Report(UUID.randomUUID().toString(),due.taskId,"SCHEDULED",req.table(),req.from(),req.to(),
+                        clock.millis(),clock.millis(),"FAILED",0,0,0,0,0,"Configuration changed; save schedule again"));
+                disableIfUnchanged(due);return;
+            }
+            try{runCheck(c,due.taskId,req,"SCHEDULED",due.fingerprint);}
+            catch(Exception e){LOG.warn("Scheduled quality check failed for task {}",due.taskId);}
         }catch(RuntimeException e){LOG.error("Quality scheduler state operation failed",e);}
         finally{slots.release();}
+    }
+    private synchronized void disableIfUnchanged(Schedule due){
+        var current=schedule(due.taskId);
+        if(current==null||!current.fingerprint.equals(due.fingerprint)||!current.settings.equals(due.settings))return;
+        var input=current.settings;
+        var disabled=new Schedule(current.taskId,new ScheduleInput(input.table,input.timeColumn,input.intervalMinutes,
+                input.lookbackMinutes,input.lagMinutes,false),current.fingerprint,current.nextAt);
+        var next=new ArrayList<>(state.schedules);next.remove(current);next.add(disabled);
+        save(new State(next,state.reports,state.plans));
     }
     public synchronized void start(){
         if(started)return;started=true;scheduler.scheduleWithFixedDelay(this::tick,5,15,TimeUnit.SECONDS);
@@ -186,8 +202,7 @@ public final class QualityCenter implements AutoCloseable {
                 ||request.keys().size()>500||request.expected().size()!=request.keys().size())
             throw new IllegalArgumentException("请先对账并选择可修复记录");
         validateTable(c,request.table());
-        if(request.timeColumn()!=null&&request.timeColumn().length()>128||request.from()!=null&&request.from().length()>64
-                ||request.to()!=null&&request.to().length()>64)throw new IllegalArgumentException("对账范围过长");
+        validateScope(request);
         int chars=0;var keys=new LinkedHashSet<String>();
         for(String key:request.keys()){
             if(key==null||key.length()>32768||!keys.add(key)||!Objects.toString(request.expected().get(key),"").matches("[a-f0-9]{64}"))
@@ -197,8 +212,17 @@ public final class QualityCenter implements AutoCloseable {
         if(chars>32768)throw new IllegalArgumentException("主键总长度超过预算");
         long now=clock.millis();
         var plans=new ArrayList<>(state.plans);
-        plans.removeIf(p->p.expiresAt<=now&&!"EXECUTING".equals(p.state));
-        if(plans.size()>=MAX_PLANS)throw new IllegalStateException("审批计划容量已满，请稍后再试");
+        // Retain recent terminal/expired plans for audit; evict oldest non-executable entries only when full.
+        while(plans.size()>=MAX_PLANS){
+            int index=plans.size()-1;
+            while(index>=0){
+                var old=plans.get(index);
+                if(!Set.of("PENDING","APPROVED","EXECUTING").contains(view(old).state))break;
+                index--;
+            }
+            if(index<0)throw new IllegalStateException("审批计划容量已满，请稍后再试");
+            plans.remove(index);
+        }
         var frozen=new ParityService.Request(request.table(),request.timeColumn(),request.from(),request.to(),
             List.copyOf(keys),Map.copyOf(request.expected()),false);
         var p=new Plan(UUID.randomUUID().toString(),taskId,requester,null,now,now+PLAN_TTL,"PENDING",c.fingerprint,frozen,null);

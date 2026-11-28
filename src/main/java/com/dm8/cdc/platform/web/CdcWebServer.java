@@ -591,11 +591,17 @@ public class CdcWebServer {
                                     if(TaskRunnerService.isActive(status))throw new IllegalStateException("请先停止相关同步作业");
                                 }
                                 var request=quality.claimRepair(taskId,planId,body!=null&&Boolean.TRUE.equals(body.get("confirmQuiesced")));
-                                try { result=quality.finishRepair(taskId,planId,parity.repair(source,sink,task,request)); }
-                                catch(Exception e) {
+                                ParityService.RepairResult repaired;
+                                try {
+                                    if(store.findTask(taskId)!=task||store.findDataSource(task.sourceId)!=source
+                                            ||store.findDataSource(task.sinkId)!=sink)
+                                        throw new IllegalStateException("任务或数据源配置已变化");
+                                    repaired=parity.repair(source,sink,task,request);
+                                }catch(Exception e) {
                                     quality.finishRepair(taskId,planId,null);
                                     throw new IllegalStateException("补数未确认完成，禁止重复执行该计划；请重新对账检查目标数据",e);
                                 }
+                                result=quality.finishRepair(taskId,planId,repaired);
                             }
                             sendJson(ex,200,result);return;
                         }finally{paritySlots.release();}
