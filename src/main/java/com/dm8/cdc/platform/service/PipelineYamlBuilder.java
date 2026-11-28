@@ -58,6 +58,8 @@ public final class PipelineYamlBuilder {
             PlatformModels.DataSourceConfig handoffKafka) {
         String srcType = normalizedType(src.type, "dameng");
         String sinkType = normalizedType(sink.type, "starrocks");
+        if(task.postgresFencing&&(!"postgres".equals(sinkType)||task.autoCreateTable||task.schemaChangeEnabled||task.allowKeyless||task.parallelism!=1||TaskRunnerService.remoteCluster(task)!=null))
+            throw new IllegalArgumentException("PostgreSQL fencing requires embedded execution, parallelism 1, precreated keyed tables and disabled schema evolution");
         String sourceConnector = SourceConnectorManager.pipelineType(src, srcType);
         if (!Set.of("dameng", "mysql", "postgres", "sqlserver", "kingbase", "oracle", "mariadb", "mongodb", "oceanbase", "tidb",
                         "db2", "vitess").contains(srcType)
@@ -262,6 +264,7 @@ public final class PipelineYamlBuilder {
                 sb.append("  sink.dlq-enabled: true\n");
             }
             if (task.allowKeyless) sb.append("  sink.allow-keyless: true\n");
+            if(task.postgresFencing)sb.append("  sink.postgres-fence: MANAGED_LEASE_REQUIRED\n");
             sb.append("  ignore-drop-column: ").append(task.ignoreDropColumn).append("\n");
         }
 

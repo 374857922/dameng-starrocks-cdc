@@ -99,6 +99,7 @@ public class TaskRunnerService {
         public volatile JobClient jobClient;
         public volatile boolean launcherFinished;
         public boolean embedded=true;
+        public volatile PostgresLeaseSession lease;
         /** 防止任务处于 STARTING 阶段被用户停止时发生启停竞态导致孤儿作业 */
         public final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -256,10 +257,10 @@ public class TaskRunnerService {
             }
         }
         SourceConnectorManager.validateInstalled(src);
-        String executionYaml = PipelineYamlBuilder.buildYaml(src, sink, task, false, handoffKafka);
+        String rawYaml = PipelineYamlBuilder.buildYaml(src, sink, task, false, handoffKafka);
 
         // TiDB handoff requires preloaded target tables. Kafka has no JDBC namespace.
-        if (!tiDbSource && !ConnectorTypes.NON_JDBC_SINKS.contains(sink.type)
+        if (!task.postgresFencing && !tiDbSource && !ConnectorTypes.NON_JDBC_SINKS.contains(sink.type)
                 && task.targetDatabase != null && !task.targetDatabase.isBlank()) {
             diagnosticService.createTargetNamespace(sink, task.targetDatabase);
         }
@@ -293,6 +294,13 @@ public class TaskRunnerService {
         if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,"PENDING");
         RunningTask rt = new RunningTask(taskId);
         rt.embedded=remote==null;
+        if(task.postgresFencing){
+            rt.lease=PostgresLeaseSession.open(sink,taskId,()->{
+                synchronized(rt){if(!isActive(rt.status))return;rt.cancelRequested.set(true);rt.status="STOPPING";rt.errorMessage="PostgreSQL lease lost; execution cancellation requested";}
+                JobClient client=rt.jobClient;if(client!=null)client.cancel();
+            });
+        }
+        final String executionYaml=rt.lease==null?rawYaml:rawYaml.replace("  sink.postgres-fence: MANAGED_LEASE_REQUIRED\n","  sink.postgres-fence: "+rt.lease.fence().encode()+"\n");
         runningTasks.put(taskId, rt);
         if (remote != null) {
             rt.appendLog("[WARN] 远程 Flink 集群的检查点保留与恢复不由控制台托管，停止后再次启动按启动模式 "
@@ -366,11 +374,11 @@ public class TaskRunnerService {
                             }
                         }
                         LOG.error("Failed to start task {}", task.name, e);
-                    } finally {rt.launcherFinished=true;}
+                    } finally {rt.launcherFinished=true;if(rt.lease!=null&&(rt.jobClient==null||!isActive(rt.status)))rt.lease.close();}
                 },
                 "task-launcher-" + taskId);
         launcher.setDaemon(true);
-        launcher.start();
+        try{launcher.start();}catch(RuntimeException|Error e){if(rt.lease!=null)rt.lease.close();rt.launcherFinished=true;rt.status="FAILED";throw e;}
 
         return getRuntimeStatus(taskId);
     }
@@ -380,6 +388,7 @@ public class TaskRunnerService {
     }
 
     private void recordCompletion(RunningTask rt, String taskName, boolean positionManaged, Throwable error) {
+        if(rt.lease!=null)rt.lease.close();
         synchronized (rt) {
             if(!positionManaged&&workers!=null&&workers.remoteGuarded(rt.taskId)){
                 // A failed remote client future is not proof the remote job stopped.
@@ -515,6 +524,9 @@ public class TaskRunnerService {
         if(!node.isEmpty()&&(!node.matches("[A-Za-z0-9_-]{1,64}")||!requested.isEmpty()))
             throw new IllegalArgumentException("Worker ID 非法，或同时设置了远程 Flink");
         incoming.workerNode=node;
+        boolean wasFenced=existing!=null&&existing.postgresFencing;
+        if(incoming.postgresFencing!=wasFenced&&!"ADMIN".equalsIgnoreCase(role))throw new SecurityException("仅管理员可启用 PostgreSQL fencing");
+        if(wasFenced&&!incoming.postgresFencing)throw new IllegalArgumentException("已启用 fencing 的任务不能降级为无隔离执行");
     }
 
     /** 管理员重置同步位点：删除任务的全部保留检查点，下次启动按启动模式重新开始。 */
@@ -566,6 +578,7 @@ public class TaskRunnerService {
                                       PlatformModels.DataSourceConfig src,
                                       PlatformModels.DataSourceConfig sink) {
         Map<String, Object> identity = new LinkedHashMap<>();
+        if(task.postgresFencing)identity.put("postgresFencing",true);
         identity.put("source", endpointIdentity(src));
         identity.put("sink", endpointIdentity(sink));
         identity.put("tables", task.tables == null ? List.of() : task.tables.stream().sorted().toList());
@@ -722,6 +735,7 @@ public class TaskRunnerService {
         }
         if(guarded&&workers.remoteGuarded(taskId)&&!isActive(rt.status))rt.status="UNKNOWN";
         m.put("remoteGuarded",workers!=null&&workers.remoteGuarded(taskId));
+        if(rt.lease!=null){m.put("leaseEpoch",rt.lease.fence().epoch());m.put("leaseState",rt.lease.state());}
         var capture = "RUNNING".equals(rt.status) ? CaptureProgress.forJob(rt.flinkJobId) : null;
         m.put("flinkStatus", rt.flinkStatus == null ? null : rt.flinkStatus.name());
         m.put("capturePhase", capture == null ? null : capture.phase().name());

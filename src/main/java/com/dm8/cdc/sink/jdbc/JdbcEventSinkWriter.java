@@ -149,6 +149,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
             flushBuffer();
             SchemaChangeEvent sce = (SchemaChangeEvent) event;
             TableId tableId = sce.tableId();
+            if(config.getFence()!=null&&config.getFence().table().equalsIgnoreCase(tableId.getTableName()))throw new IOException("Lease table is reserved");
             if (sce instanceof CreateTableEvent) {
                 Schema s = ((CreateTableEvent) sce).getSchema();
                 config.requireWritableSchema(s);

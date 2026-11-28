@@ -520,6 +520,7 @@ async function loadTasks(silent = false) {
                 ${nextStart}
                 <span>模式: <code>${esc(t.startupMode)}</code></span>
                 <span>执行: <code>${esc(rt.workerNode || (t.workerNode ? 'Worker '+t.workerNode : t.remoteFlinkCluster ? '远程 Flink' : '内置'))}</code></span>
+                ${t.postgresFencing ? `<span>Fencing: <code>${esc(rt.leaseState||'未运行')}${rt.leaseEpoch?' / '+esc(rt.leaseEpoch):''}</code></span>` : ''}
                 <span>DDL 演进: <code>${t.schemaChangeEnabled ? '开启' : '关闭'}</code></span>
                 ${t.snapshotChunkSize > 0 ? `<span>快照分片: <code>${t.snapshotChunkSize} 行</code></span>` : ''}
                 ${rt.flinkJobId ? `<span>作业 ID: <code>${esc(rt.flinkJobId)}</code></span>` : ''}
@@ -590,6 +591,9 @@ async function openTaskModal(taskId) {
     state.mappingList = [];
     document.getElementById('task-dlq').checked = !!existing?.dlqEnabled;
     document.getElementById('task-allow-keyless').checked = !!existing?.allowKeyless;
+    const fence=document.getElementById('task-postgres-fence');
+    fence.checked=!!existing?.postgresFencing;
+    fence.disabled=state.user?.role!=='ADMIN'||!!existing?.postgresFencing;
     state.selectedTables = new Set(existing ? (existing.tables || []) : []);
     state.editingTablePrimaryKeys = existing && existing.tablePrimaryKeys ? { ...existing.tablePrimaryKeys } : {};
     document.getElementById('task-prefix').value = existing ? (existing.tablePrefix || '') : 'dm8_';
@@ -775,6 +779,7 @@ function collectTaskForm() {
         customMappings: Object.fromEntries([...state.customMappings].filter(([table]) => state.selectedTables.has(table))),
         dlqEnabled: document.getElementById('task-dlq').checked,
         allowKeyless: document.getElementById('task-allow-keyless').checked,
+        postgresFencing: document.getElementById('task-postgres-fence').checked,
         targetDatabase: document.getElementById('task-target-db').value,
         tablePrefix: document.getElementById('task-prefix').value.trim(),
         lowerCaseTableName: document.getElementById('task-lower-case').checked,

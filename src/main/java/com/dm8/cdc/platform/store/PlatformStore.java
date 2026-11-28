@@ -458,6 +458,8 @@ public class PlatformStore {
             task.createdAt = now;
         } else {
             PlatformModels.SyncTaskConfig existing = findTask(task.id);
+            if(existing!=null&&existing.postgresFencing&&!task.postgresFencing)
+                throw new IllegalArgumentException("Cannot downgrade an existing fenced task to unfenced execution");
             task.createdAt = existing != null ? existing.createdAt : now;
         }
         task.updatedAt = now;

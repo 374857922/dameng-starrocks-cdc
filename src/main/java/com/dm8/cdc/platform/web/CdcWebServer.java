@@ -623,6 +623,7 @@ public class CdcWebServer {
                             Object result;
                             synchronized(taskRunnerService) {
                                 var task=requireTask(taskId);
+                                if(task.postgresFencing)throw new IllegalStateException("Fenced task repair requires dedicated fenced repair transaction; currently disabled");
                                 var source=requireDataSource(task.sourceId);
                                 var sink=requireDataSource(task.sinkId);
                                 for(var candidate:store.listTasks()) {

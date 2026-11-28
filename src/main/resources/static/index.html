@@ -586,6 +586,7 @@
                 </div>
                 <div class="checkbox-row">
                     <label class="inline-check"><input type="checkbox" id="task-dlq"> JDBC 行异常保存死信并停止任务</label>
+                    <label class="inline-check"><input type="checkbox" id="task-postgres-fence"> PostgreSQL 事务写入隔离（管理员；预建表、关闭 DDL、并行度 1）</label>
                     <label class="inline-check"><input type="checkbox" id="task-allow-keyless"> 允许 JDBC 无主键表（可能重复写入或扩大删除范围）</label>
                     <label class="inline-check"><input type="checkbox" id="task-schema-evolve" checked> 开启 DDL Schema
                         自动演进</label>
