@@ -1127,7 +1127,7 @@ async function runParity(heal) {
             throw new Error('对账条件已变更，请重新对账');
         }
         payload.keys = state.parityRun.keys;
-        payload.expected = state.parityRun.expected;
+        payload.previewId = state.parityRun.previewId;
         if (!confirm('提交 ' + payload.keys.length + ' 条记录的补数申请？需由另一管理员审批，执行时仍须停写。')) return;
     }
     const checkButton = document.getElementById('check-parity');
@@ -1150,11 +1150,11 @@ async function runParity(heal) {
         }
         const repairable = data.keys.filter(row => row.state !== 'TARGET_ONLY' && row.expected);
         const keys = repairable.map(row => row.key);
-        const expected = Object.fromEntries(repairable.map(row => [row.key, row.expected]));
-        state.parityRun = { task, scope: JSON.stringify(payload), keys, expected };
-        healButton.disabled = keys.length === 0;
+        state.parityRun = { task, scope: JSON.stringify(payload), keys, previewId: data.previewId };
+        healButton.disabled = keys.length === 0 || !data.previewId;
+        const {previewId, previewExpiresAt, ...report}=data;
         state.parityReport = { task, scope: payload, generatedAt: new Date().toISOString(),
-            ...data, keys: data.keys.map(({key, state}) => ({key, state})) };
+            ...report, keys: data.keys.map(({key, state}) => ({key, state})) };
         document.getElementById('export-parity').disabled = false;
         loadQuality(false).catch(e=>showToast(e.message));
         const labels = { TARGET_ONLY: '仅目标存在', MISSING_TARGET: '目标缺失', DIFFERENT: '内容差异' };
@@ -1204,7 +1204,7 @@ async function loadQuality(loadSettings) {
         const label=document.createElement('p');
         label.textContent=p.state+' | '+p.table+' | '+p.keys.length+' 条 | 申请 '+p.requester+
             (p.approver?' / 审批 '+p.approver:'')+' | 到期 '+new Date(p.expiresAt).toLocaleString()+
-            (p.from?' | 范围 '+p.from+' ~ '+p.to:'')+(p.result?' | 已验证 '+p.result.verified+' 条':'');
+            (p.timeColumn?' | 时间字段 '+p.timeColumn:'')+(p.from?' | 范围 '+p.from+' ~ '+p.to:'')+(p.result?' | 已验证 '+p.result.verified+' 条':'');
         const detail=document.createElement('details');
         const summary=document.createElement('summary');summary.textContent='查看主键';
         const pre=document.createElement('pre');pre.textContent=p.keys.join('\n');

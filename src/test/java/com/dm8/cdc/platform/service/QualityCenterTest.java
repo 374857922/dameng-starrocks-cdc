@@ -79,6 +79,25 @@ class QualityCenterTest {
             assertThrows(IllegalStateException.class,()->q.approve(task.id,p.id(),"admin2",true));
         }
     }
+    @Test void serverPreviewIsOwnedBoundedAndSingleUse(){
+        var store=new PlatformStore(dir.toFile(),"TestPassword@2026");var task=task(store);
+        var clock=new MutableClock();
+        try(var q=center(store,clock)){
+            var result=new ParityService.Result(1,0,1,List.of(new ParityService.Difference("1","MISSING_TARGET","a".repeat(64))),
+                    List.of(),1,0,0,false);
+            var preview=q.rememberPreview(q.context(task.id),"operator",request(),result);
+            var input=new QualityCenter.PlanInput(preview.previewId(),List.of("1"));
+            assertThrows(IllegalStateException.class,()->q.createFromPreview(task.id,"other",input));
+            assertThrows(IllegalArgumentException.class,()->q.createFromPreview(task.id,"operator",
+                    new QualityCenter.PlanInput(preview.previewId(),List.of("2"))));
+            assertEquals(List.of("1"),q.createFromPreview(task.id,"operator",input).keys());
+            assertThrows(IllegalStateException.class,()->q.createFromPreview(task.id,"operator",input));
+            var another=q.rememberPreview(q.context(task.id),"operator",request(),result);
+            clock.now=NOW.plusSeconds(900);
+            assertThrows(IllegalStateException.class,()->q.createFromPreview(task.id,"operator",
+                    new QualityCenter.PlanInput(another.previewId(),List.of("1"))));
+        }
+    }
     @Test void configurationChangeInvalidatesApprovedPlan(){
         var store=new PlatformStore(dir.toFile(),"TestPassword@2026");var task=task(store);
         try(var q=center(store,new MutableClock())){

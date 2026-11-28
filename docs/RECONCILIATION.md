@@ -18,3 +18,5 @@ Repair materializes one row at a time (4 MiB binary or 4M UTF-16 code units per 
 ## Remaining gates
 
 Test DM8/Kingbase/StarRocks collation, LOB drivers, physical PK metadata and write conversion in licensed environments. Add durable report history, expiring signed/owned preview plans, approval roles, scheduled incremental comparison, metrics/alerts, external writer coordination and timestamp/SCN-aligned consistency boundaries. No automatic target-only deletion.
+
+V0.3.1 API update: direct `/heal` is disabled. Use the server-issued manual preview ID and approved repair plan described in [QUALITY_CENTER.md](QUALITY_CENTER.md); internal ParityService still performs the content checks and read-back verification.

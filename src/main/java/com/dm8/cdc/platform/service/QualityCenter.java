@@ -31,6 +31,9 @@ public final class QualityCenter implements AutoCloseable {
     });
     private State state;
     private boolean started;
+    private final Map<String,Preview> previews=new LinkedHashMap<>();
+    private static final long PREVIEW_TTL=15*60_000L;
+    private static final int MAX_PREVIEWS=32;
 
     public record ScheduleInput(String table,String timeColumn,int intervalMinutes,int lookbackMinutes,int lagMinutes,boolean enabled){}
     public record Schedule(String taskId,ScheduleInput settings,String fingerprint,long nextAt){}
@@ -39,7 +42,10 @@ public final class QualityCenter implements AutoCloseable {
     public record Plan(String id,String taskId,String requester,String approver,long createdAt,long expiresAt,
                        String state,String fingerprint,ParityService.Request request,ParityService.RepairResult result){}
     public record PlanView(String id,String taskId,String requester,String approver,long createdAt,long expiresAt,
-                           String state,String table,String from,String to,List<String> keys,ParityService.RepairResult result){}
+                           String state,String table,String timeColumn,String from,String to,List<String> keys,ParityService.RepairResult result){}
+    public record PlanInput(String previewId,List<String> keys){}
+    public record ManualPreview(String previewId,long previewExpiresAt,ParityService.Result result){}
+    record Preview(String taskId,String actor,String fingerprint,long expiresAt,ParityService.Request request){}
     public record State(List<Schedule> schedules,List<Report> reports,List<Plan> plans){}
     record Context(SyncTaskConfig task,DataSourceConfig source,DataSourceConfig target,String fingerprint){}
 
@@ -76,7 +82,7 @@ public final class QualityCenter implements AutoCloseable {
         }catch(IOException e){throw new IllegalStateException("Cannot persist quality state",e);}
         finally{if(tmp!=null)try{Files.deleteIfExists(tmp);}catch(IOException e){LOG.warn("Cannot remove quality temporary file");}}
     }
-    private Context context(String taskId){
+    Context context(String taskId){
         synchronized(store){
             var task=store.findTask(taskId);
             if(task==null)throw new IllegalArgumentException("任务不存在");
@@ -122,11 +128,43 @@ public final class QualityCenter implements AutoCloseable {
         }
         save(new State(state.schedules,next,state.plans));
     }
-    public ParityService.Result check(String taskId,ParityService.Request request,String origin) throws java.sql.SQLException{
+    public ManualPreview checkPreview(String taskId,ParityService.Request request,String actor) throws java.sql.SQLException{
         if(request==null)throw new IllegalArgumentException("缺少对账参数");
         validateScope(request);
         var c=context(taskId);validateTable(c,request.table());
-        return runCheck(c,taskId,request,origin,null);
+        var result=runCheck(c,taskId,request,"MANUAL",null);
+        return rememberPreview(c,actor,request,result);
+    }
+    synchronized ManualPreview rememberPreview(Context c,String actor,ParityService.Request scope,ParityService.Result result){
+        long now=clock.millis();
+        var expected=new LinkedHashMap<String,String>();
+        for(var d:result.keys())if(d.expected()!=null&&!"TARGET_ONLY".equals(d.state()))expected.put(d.key(),d.expected());
+        if(expected.isEmpty())return new ManualPreview(null,0,result);
+        previews.values().removeIf(p->p.expiresAt<=now);
+        while(previews.size()>=MAX_PREVIEWS)previews.remove(previews.keySet().iterator().next());
+        String id=UUID.randomUUID().toString();
+        var request=new ParityService.Request(scope.table(),scope.timeColumn(),scope.from(),scope.to(),
+            List.copyOf(expected.keySet()),Map.copyOf(expected),false);
+        previews.put(id,new Preview(c.task.id,actor,c.fingerprint,now+PREVIEW_TTL,request));
+        return new ManualPreview(id,now+PREVIEW_TTL,result);
+    }
+    public synchronized PlanView createFromPreview(String taskId,String actor,PlanInput input){
+        if(input==null||input.previewId==null||input.keys==null||input.keys.isEmpty()||input.keys.size()>500)
+            throw new IllegalArgumentException("请先完成对账并选择待修复记录");
+        var preview=previews.get(input.previewId);
+        if(preview==null||preview.expiresAt<=clock.millis()||!preview.taskId.equals(taskId)
+                ||!preview.actor.equalsIgnoreCase(actor)||!context(taskId).fingerprint.equals(preview.fingerprint))
+            throw new IllegalStateException("对账预览已失效，请重新对账");
+        var expected=new LinkedHashMap<String,String>();
+        for(String key:input.keys){
+            String proof=preview.request.expected().get(key);
+            if(proof==null||expected.putIfAbsent(key,proof)!=null)throw new IllegalArgumentException("主键不在服务端预览或重复");
+        }
+        var scope=preview.request;
+        var plan=createPlan(taskId,actor,new ParityService.Request(scope.table(),scope.timeColumn(),scope.from(),scope.to(),
+                List.copyOf(expected.keySet()),Map.copyOf(expected),false));
+        previews.remove(input.previewId);
+        return plan;
     }
     private static void validateScope(ParityService.Request request){
         if(request.timeColumn()!=null&&request.timeColumn().length()>128||request.from()!=null&&request.from().length()>64
@@ -196,7 +234,7 @@ public final class QualityCenter implements AutoCloseable {
     }
     @Override public void close(){scheduler.shutdownNow();}
 
-    public synchronized PlanView createPlan(String taskId,String requester,ParityService.Request request){
+    synchronized PlanView createPlan(String taskId,String requester,ParityService.Request request){
         var c=context(taskId);
         if(request==null||request.keys()==null||request.expected()==null||request.keys().isEmpty()
                 ||request.keys().size()>500||request.expected().size()!=request.keys().size())
@@ -242,7 +280,7 @@ public final class QualityCenter implements AutoCloseable {
     private PlanView view(Plan p){
         String status=p.expiresAt<=clock.millis()&&Set.of("PENDING","APPROVED").contains(p.state)?"EXPIRED":p.state;
         return new PlanView(p.id,p.taskId,p.requester,p.approver,p.createdAt,p.expiresAt,status,p.request.table(),
-                p.request.from(),p.request.to(),p.request.keys(),p.result);
+                p.request.timeColumn(),p.request.from(),p.request.to(),p.request.keys(),p.result);
     }
     public synchronized List<PlanView> plans(String taskId){return state.plans.stream().filter(p->p.taskId.equals(taskId)).map(this::view).toList();}
     public synchronized PlanView approve(String taskId,String id,String actor,boolean approved){

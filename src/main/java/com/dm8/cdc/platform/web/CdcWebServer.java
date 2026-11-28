@@ -562,7 +562,7 @@ public class CdcWebServer {
                     requireTask(taskId);
                     if ("GET".equals(method)) { sendJson(ex, 200, quality.plans(taskId)); return; }
                     if ("POST".equals(method)) {
-                        sendJson(ex, 200, quality.createPlan(taskId, session.username, readJson(ex, ParityService.Request.class))); return;
+                        sendJson(ex, 200, quality.createFromPreview(taskId, session.username, readJson(ex, QualityCenter.PlanInput.class))); return;
                     }
                 }
                 if (parts.length == 4 && "repair-plans".equals(parts[1]) && "POST".equals(method)) {
@@ -614,7 +614,13 @@ public class CdcWebServer {
                     var request=readJson(ex,ParityService.Request.class);
                     if(request==null)throw new IllegalArgumentException("缺少对账参数");
                     if(!paritySlots.tryAcquire()){sendJson(ex,429,Map.of("error","已有对账请求正在处理，请稍后重试"));return;}
-                    try{sendJson(ex,200,quality.check(taskId,request,"MANUAL"));}
+                    try{
+                        var preview=quality.checkPreview(taskId,request,session.username);
+                        com.fasterxml.jackson.databind.node.ObjectNode response=mapper.valueToTree(preview.result());
+                        response.put("previewId",preview.previewId());
+                        response.put("previewExpiresAt",preview.previewExpiresAt());
+                        sendJson(ex,200,response);
+                    }
                     finally{paritySlots.release();}
                     return;
                 }
