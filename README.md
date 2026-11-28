@@ -29,7 +29,7 @@
 | **Elasticsearch 6/7/8** | — | ✅ `type: elasticsearch`（Flink CDC 3.7.0 官方） | 每张表写入一个索引 |
 | **阿里云 MaxCompute** | — | ✅ `type: maxcompute`（Flink CDC 3.7.0 官方） | Tunnel 写入 |
 
-Doris 联调环境需设置 `CDC_ENABLE_DORIS=true` 后启动控制台，配置 FE HTTP 地址（如 `127.0.0.1:8030`）与查询端口（默认 9030），并准备 Unique Key 目标表。远程 Flink 集群需安装对应版本的 Doris Pipeline 连接器。
+Doris 联调环境需设置 `CDC_ENABLE_DORIS=true` 后启动控制台，配置 FE HTTP 地址（如 `127.0.0.1:8030`）与查询端口（默认 9030），并准备 Unique Key 目标表。目标库与 StarRocks 一样通过 MySQL 协议在 FE 上列出和创建（`CREATE DATABASE IF NOT EXISTS`）。远程 Flink 集群需安装对应版本的 Doris Pipeline 连接器。
 
 在控制台新增 Oracle 源时填写 Oracle 服务名（JDBC Service Name）、账号和端口（默认 1521），然后按 Schema 选表。连接测试检查 JDBC 可用性，LogMiner 仍需相应权限和补充日志。
 
@@ -62,6 +62,7 @@ Doris 联调环境需设置 `CDC_ENABLE_DORIS=true` 后启动控制台，配置 
    - 打包产物 `target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT-connector.jar` 注册了 `dameng-debezium`、`kingbase-debezium`、`jdbc` 等标准 Flink CDC 3.7.0 SPI 工厂。`dameng` 标识仅为旧配置返回作废报错。
 2. **可视化 Web 管理控制台（`http://localhost:18080`）**：
    - **用户认证与安全**：PBKDF2 加盐密码哈希 + Bearer Token 鉴权、修改密码、多用户角色管理（默认管理员：`admin` / `Admin@2026`）。
+   - **登录防护**：同一账号在同一来源 IP 5 分钟内连续失败 5 次，锁定该账号在该 IP 的登录 5 分钟，其他 IP 仍可登录；同一 IP 5 分钟内累计失败 20 次（不区分账号）锁定该 IP 5 分钟。验证码按 IP 限制为每分钟 30 个、同时有效 5 个，全局有效验证码达到 2000 个时拒绝新请求，不会作废他人的验证码。被限流时接口返回 HTTP 429。来源 IP 取 TCP 直连地址，经反向代理部署时所有请求共用代理 IP 的配额。
    - **全库种 CDC/Binlog 参数体检**：一键体检达梦 `ARCH_MODE`/`RLOG_APPEND_LOGIC`/`DBMS_LOGMNR`、MySQL `log_bin`/`binlog_format=ROW`、PostgreSQL & 人大金仓 `wal_level=logical`/`max_replication_slots`、SQL Server `is_cdc_enabled`/Agent、StarRocks FE/BE 及 `8030 -> 127.0.0.1` 重定向陷阱，并给出精确修复 SQL。
    - **动态选表 & 任意源→目标配置**：在线拉取源库表与主键信息、自由选择目标库与 Schema、实时预览/导出标准 Flink CDC 3.7.0 YAML、一键启停与目标表实时数据核验。
 
@@ -77,7 +78,7 @@ mvn -DskipTests package
 # 2. 启动可视化 Web 管理控制台（默认 http://localhost:18080）
 .\start-web.bat
 
-# 3. 命令行 YAML 模式启动
+# 3. 命令行 YAML 模式启动（第二个参数可选，为检查点目录，默认 data\cli-checkpoints\<YAML 文件名>）
 .\run-yaml.bat config\dameng-to-starrocks.yaml
 ```
 
@@ -96,6 +97,8 @@ mvn -DskipTests package
 1. 启动 TiCDC 前，调用 `POST /api/tasks/{id}/tidb-handoff/prepare`，提交 `{"tso":"<十进制 TSO>","kafkaDataSourceId":"<数据源 ID>"}`。平台检查 Topic 为全新单分区 Topic，并记录集群 ID、Topic ID 和起始 offset。
 2. 用同一 TSO 创建 TiCDC Open Protocol 变更流并启动写入，再使用该 TSO 运行 Dumpling 一致性导出。手工将全量导入已映射的目标表后，调用 `POST /api/tasks/{id}/tidb-handoff/confirm`，提交 `{"tso":"<同一 TSO>"}`。平台再次检查 Topic 身份和起始 offset 的保留情况。确认是运维声明，平台尚不核验导入内容或 TiCDC 配置。
 3. 修改任务或导入备份后需要重新准备交接。确认后可在联调环境设置 `CDC_ENABLE_TIDB=true` 启动任务。当前支持单分区 Topic、并行度 1，目标可选 StarRocks 或 MySQL。真实全量与恢复验收仍待完成。
+
+TiCDC Open Protocol 中 TINYTEXT/TEXT/MEDIUMTEXT/LONGTEXT（类型码 249–252）的值是 Base64 编码的原始字节，读取器解码后按 UTF-8 写入目标；无效 Base64 或 UTF-8 会让任务报错。BLOB、BINARY、VARBINARY 列尚不支持。同一事务的多条变更共用提交 TSO，读取器只跳过比已交付版本更早的事件，因此同一行在一个事务内的删除再插入、主键互换都会完整交付；恢复后重放同一 TSO 的事务会再次写入，对主键 upsert 目标幂等。
 
 TiDB Source 指标可在 Flink 作业的 Source 子任务中查看：
 
@@ -120,7 +123,7 @@ source:
   scan.startup.mode: initial
 ```
 
-需要认证时，在实际运行配置中填写 `username`、`password`，并按需配置 `connection.options`，例如 `replicaSet=rs0&authSource=admin`。目标结构为 `_id` 和 `document_json`，其中主键用不同前缀区分字符串和 ObjectId。更新需要完整文档后镜像。快照与增量恢复状态由官方 MongoDB Source 管理。真实副本集的读写和断点恢复仍需验收。
+需要认证时，在实际运行配置中填写 `username`、`password`，并按需配置 `connection.options`，例如 `replicaSet=rs0&authSource=admin`。目标结构为 `_id` 和 `document_json`，其中主键用不同前缀区分字符串和 ObjectId。更新使用回查得到的完整文档后镜像；回查时文档已被删除的更新会跳过并记录 INFO 日志，随后的删除事件会删除目标行。快照与增量恢复状态由官方 MongoDB Source 管理。真实副本集的读写和断点恢复仍需验收。
 
 ## 达梦采集方式
 
@@ -132,17 +135,49 @@ source:
 
 ### Debezium 行外 CLOB / TEXT
 
-达梦 LogMiner 可能在行变更中返回 `OUT_CLOB` 或 `OUT_BLOB`。遇到实际 LOB 列的占位符时，采集默认报错，失败批次不会推进位点。普通字符串列中的同名文本保持原值。
+达梦 LogMiner 可能在行变更中返回 `OUT_CLOB` 或 `OUT_BLOB`。只改普通列的 UPDATE 不带未变化的 LOB 正文，RestCloud 连接器会在后镜像中填入 Debezium 占位符 `__debezium_unavailable_value`。采集进程按列类型识别这三种占位符。占位符只出现在前镜像中时（如 DELETE），采集进程去掉这些列，保留主键，不需要回查。后镜像中出现 CLOB/TEXT/BLOB 占位符时，采集默认报错，失败批次不会推进位点。普通字符串列中的同名文本保持原值。
 
-如目标只需要同步最新状态，可在启动控制台或同步应用时设置 `CDC_DM_DEBEZIUM_LOB_LOOKUP=true`。采集进程使用源连接和主键回查 CLOB/TEXT 正文，每条事件最多回查 4,194,304 个 Java 字符单元。前镜像中缺失的 LOB 正文不会回查，主键保留。源行已删除、超过回查上限或遇到二进制 LOB 后镜像占位符时，任务报错并保留失败批次的位点。
+`scan.startup.mode: initial` 的全量快照由连接器执行 `SELECT ... AS OF SCN` 闪回查询，需要实例开启 `ENABLE_FLASHBACK=1`。未开启时快照失败并反复重启；`latest-offset` 只采集表结构，不受影响。
+
+如目标只需要同步最新状态，可在启动控制台或同步应用时设置 `CDC_DM_DEBEZIUM_LOB_LOOKUP=true`。采集进程使用源连接和主键回查 CLOB/TEXT 正文，每条事件最多回查 4,194,304 个 Java 字符单元。前镜像中缺失的 LOB 正文不会回查，主键保留。回查时源行已不存在，说明流中后面还有它的 DELETE：插入事件直接丢弃，更新事件改为按前镜像删除目标行，采集日志以 WARN 记录表名和主键。超过回查上限或遇到二进制 LOB 后镜像占位符时，任务报错并保留失败批次的位点。
 
 回查只能读取查询时可见的正文。并发更新和重放时，它可能读到更新版本，与同一事件中的其他字段属于不同提交。逐版本审计应保持回查关闭。达梦的实例级 `LOGMNR_PARSE_LOB` 可让 LogMiner 挖掘行外大字段逻辑日志，仍需采集器按事务组装日志片段。参见[达梦 DBMS_LOGMNR 文档](https://eco.dameng.com/document/dm/zh-cn/pm/dbms_logmnr-package)。
 
-StarRocks 自动建表使用的 `VARCHAR(1048576)` 按 UTF-8 字节计量。控制台为 Debezium → StarRocks 任务生成严格导入配置，超宽值会导致写入失败。自带 YAML 时，在 `sink` 中设置 `sink.properties.strict_mode: true` 和 `sink.properties.max_filter_ratio: 0`。参见 [StarRocks VARCHAR 文档](https://docs.starrocks.io/docs/sql-reference/data-types/string-type/VARCHAR/)和 [Stream Load 文档](https://docs.starrocks.io/docs/sql-reference/sql-statements/loading_unloading/STREAM_LOAD/)。
+StarRocks 自动建表使用的 `VARCHAR(1048576)` 按 UTF-8 字节计量。控制台为 Debezium → StarRocks 任务生成严格导入配置，并在 `source` 中设置 `debezium.string-max-bytes: 1048576`：超过该字节数的字符串值在进入 StarRocks 前报错，错误信息给出表名、列名和主键值，不含正文。该选项默认 `0`，表示不检查；只检查插入和更新后的新值。自带 YAML 时，在 `sink` 中设置 `sink.properties.strict_mode: true` 和 `sink.properties.max_filter_ratio: 0`，并在 `source` 中设置上述选项。参见 [StarRocks VARCHAR 文档](https://docs.starrocks.io/docs/sql-reference/data-types/string-type/VARCHAR/)和 [Stream Load 文档](https://docs.starrocks.io/docs/sql-reference/sql-statements/loading_unloading/STREAM_LOAD/)。
+
+### Debezium 采集进程
+
+- 达梦采集进程连续输出批次，不等待检查点。每个检查点保存屏障之前最后一个完整批次的位点，恢复后从该位点重放，语义为至少一次。管道和读取队列（512 帧、16 MiB）满时采集进程阻塞，内存占用有上限。金仓要在检查点完成后确认复制槽，因此仍逐批等待检查点。每批最多 4096 条（`max.batch.size`）。
+- 采集进程读入 `connector.properties`（含数据库密码）和 `restore.json` 后立即删除这两个文件。控制台 JVM 退出时控制管道随之关闭，采集进程立即结束并断开源库连接。采集失败时进程以退出码 1 结束。停止任务时，平台结束 bash 启动脚本及其全部子进程。读取器启动时，删除临时目录中存在超过 1 小时、且所属 JVM 已退出的 `dm8-capture-*` 目录。
+- 启动脚本按采集源文件、连接器 JAR 和 JDK 版本计算哈希，把类编译到 `target/vendor/dm-debezium/worker-classes-dm-<哈希>`（金仓为 `worker-classes-kingbase-<哈希>`），内容不变时不再编译。目录先在私有临时目录中生成，再原子改名，并发启动不会加载不完整的类。旧的 `worker-classes` 目录已不再使用，可以删除。
+- 表结构历史随每个检查点保存。每张表只保留最新的结构记录，重新快照产生的重复记录会被去掉。历史按检查点中实际占用的 UTF-8 字节计量，默认上限 2 MiB（2097152 字节），可用环境变量 `CDC_DM_DEBEZIUM_SCHEMA_HISTORY_MAX_BYTES` 调整，取值应低于 Flink 检查点存储的状态上限（JobManager 存储默认 5 MiB）。超过上限时任务报错，错误信息给出实际字节数和上限。
+- `CDC_DM_DEBEZIUM_ENABLE_LOB`（`lob.enabled`）开关已删除。
+- 检查点分片格式升级为第 2 版。旧版本的达梦、金仓 Debezium 检查点无法恢复，需要不带旧检查点重新启动任务。
+
+### Debezium 列类型与表结构变更
+
+- 时间类型按 Debezium 逻辑类型转换：`DATE` 支持按天（`io.debezium.time.Date`）和按毫秒、微秒、纳秒计的时间戳，带时分秒的值会报错；`TIME` 支持 `Time`、`MicroTime` 和 `NanoTime`；`TIMESTAMP`/`DATETIME` 保持本地时间。`TIME WITH TIME ZONE` 映射为字符串，保留原始偏移量（尚未在实例上实测）。
+- **不支持 `TIMESTAMP/DATETIME WITH TIME ZONE` 和 `TIMESTAMP WITH LOCAL TIME ZONE`**，含这类列的表在启动任务时直接报错。在 DM8 上实测：`WITH TIME ZONE` 在增量阶段被 RestCloud 连接器当作不带偏移量的 `io.debezium.time.Timestamp` 发送，遇到负偏移量（如 `-05:00`）还会解析失败，Debezium 只记错误日志并把该列置为 `NULL`；`WITH LOCAL TIME ZONE` 被当作 UTC 时刻发送，实际却是数据库时区的本地时间，在 Asia/Shanghai 下整体偏移 8 小时。
+- **已知精度损失**（实测）：`TIME(n)` 的小数秒在增量阶段被 RestCloud 连接器丢弃（LogMiner 日志里有完整值），写入后为 `.000000`。写入 StarRocks 时，官方 Flink CDC StarRocks Sink 按 `yyyy-MM-dd HH:mm:ss` 格式化 `DATETIME`/`TIMESTAMP`，小数秒被截断；这一点对所有源库都一样。需要保留小数秒时，请改用字符串列或 JDBC 目标库（JDBC 目标端未实测）。
+- 启动任务时，若所选表含 `INTERVAL`、`BFILE`、`ROWID` 等 Debezium 链路无法转换的列类型，任务直接报错并列出表名和列名，不会等到第一条数据才失败。
+- RestCloud 达梦连接器在增量阶段遇到 DDL 时只刷新自己的表元数据，**不发送 Debezium 表结构变更事件**（DM8 上 `ALTER TABLE ... ADD COLUMN` 实测）。因此采集进程开启 `column.propagate.source.type`，每条行数据的 schema 都带有各列的源类型、长度和精度；投影层把它和当前表结构比对，生成 Flink CDC 的 `AddColumnEvent`、`DropColumnEvent` 和 `AlterColumnTypeEvent`，并在该行数据之前下发。目标端是否执行由管道的 `schema.change.behavior` 决定。改类型只和已见过的列结构比较，任务启动后的第一条行数据只作为比较基准。`TRUNCATE` 生成 `TruncateTableEvent`。
+- 表结构变化只有在 DDL 之后有行数据写入时才同步：只做 DDL、尚无数据变化时，目标端暂不变化。只改注释不产生事件；未采集表的 DDL 被忽略。列改名表现为删列加列，新列只含改名之后写入的值。删除主键列或新增不支持类型的列会报错，错误中带表名，需要手工处理目标端后从新快照重建任务。行数据不带主键信息，主键变更无法从行数据识别，变更主键前请停止任务并重建。删表不会产生行数据，因此不会报错，后续该表也不再有数据。
+- 行数据缺少当前表结构中的可空列时，该列写为 `NULL`；缺少主键或非空列时任务报错并给出列名。行数据 schema 不带源类型参数时无法推导新列，带有表结构中不存在的列会报错。
+- 当前表结构随检查点保存，恢复后按检查点时的结构继续解析。检查点只校验连接目标和所选表，表注释、列注释或表结构变化不会使检查点失效。金仓 Debezium 同样按行数据 schema 推导表结构变化，尚未在金仓实例上实测。
 
 ### Web 任务运行状态
 
-任务卡片展示 Flink 作业状态。达梦和金仓 Debezium 任务另外显示连接源库、全量快照或增量采集阶段。已确认位点的检查点编号只在 Flink 完成检查点且采集进程收到该批次的确认后更新。任务正在恢复时，卡片以 Flink 的恢复状态为准，恢复后的采集阶段由新的读取器上报。没有变更的增量任务也可以显示正在采集，检查点编号在有位点可确认时才出现。
+任务卡片展示 Flink 作业状态。达梦和金仓 Debezium 任务另外显示连接源库、全量快照或增量采集阶段。已确认位点的检查点编号在 Flink 完成含采集位点的检查点后更新，金仓还要等采集进程收到该批次的确认。任务正在恢复时，卡片以 Flink 的恢复状态为准，恢复后的采集阶段由新的读取器上报。没有变更的增量任务也可以显示正在采集，检查点编号在有位点可确认时才出现。
+
+### 同步位点保存与恢复
+
+内置 Flink 任务的检查点写入数据目录下的 `checkpoints/<任务ID>`，每个任务保留最近 3 个。停止任务时，平台取消 Flink 作业。作业失败或控制台退出后，已完成的检查点不会删除。下次启动从编号最大的已完成检查点恢复，即 `chk-N/_metadata` 存在且非空的目录。进程被杀时残留的未完成目录会被跳过。恢复后连接器从检查点里的位点继续，启动模式不再生效。任务卡片显示下次启动从哪个检查点恢复及其完成时间，没有检查点时显示按哪种启动模式全新开始。
+
+修改以下配置后，旧位点在保存时丢弃；任务运行中修改的，在下次启动时丢弃：源或目标数据源的连接地址、库名、类型，同步表，目标库、表名前缀与映射，字段与行过滤转换，主键，来源标识，启动模式，并行度，DDL 演进开关。删除任务也会一并删除位点。修改刷新间隔、批量大小或限速等调优参数时保留位点。管理员可以在已停止任务的卡片上点「重置同步位点」，确认后删除全部检查点，下次启动按启动模式重新开始。重置后，`initial` 会重新做全量快照，`latest-offset` 会跳过停止期间的变更。
+
+作业采用指数退避重启，间隔从 2 秒增至最长 1 分钟，最多重启 10 次。作业稳定运行 1 小时后重启计数清零。超过次数后任务进入「失败」，卡片显示异常链最底层的根因。排除问题后再次启动，任务从最近完成的检查点重放失败批次。
+
+远程 Flink 集群地址须为 `host:port`，只有管理员可以设置、修改，或启动配置了该地址的任务。远程集群会收到含明文密码的执行 YAML。控制台不管理远程集群的检查点保留和恢复，停止后再次启动按启动模式重新开始，需要恢复时在该集群上配置 savepoint 或外部化检查点。命令行 `--yaml` 模式可加 `--checkpoint-dir <目录>`，保留与恢复规则同上，但不检查配置是否变化。修改源、表或路由后，请换用新目录或清空原目录。该参数不能与 `--remote` 同时使用。
 
 ## KingbaseES Debezium 与 TiDB 版本选择
 
@@ -174,9 +209,10 @@ Kingbase/DM 的厂商 1.9.7 插件与同版本运行库一起隔离。官方 3.7
 - **对账与补数**：在任务卡片点「对账」，选择源表后可用同步字段限定时间范围。对账报告包含范围内行数、每 10,000 个主键的 SHA-256 校验和和前 500 个差异主键。管理员可对缺失或内容不同的主键局部补数。补数前会重读记录，仅执行插入或更新。目标独有记录会保留。当前支持一对一路由、单列数值主键和显式字段映射。通过其他平台或节点运行的作业需要人工协调停写，在运行中对账时差异也可能由同步延迟造成。
 - **字段映射与合并路由**：在任务编辑器选择源表并加载字段。取消勾选可剔除字段，填写目标字段名可重命名。源主键必须保留。把多张分表的目标表设为同一个名称即可生成合并路由。汇聚前应保证各分表的目标字段兼容、目标主键全局唯一。
 - **JDBC 死信**：在任务中打开死信选项，或在 JDBC Sink 的 YAML 中设置 `sink.dlq-enabled: true`。确认批次回滚后，写入器会逐条隔离 SQLSTATE 22 数据异常。TaskManager 将记录写到 `CDC_DLQ_DIR` 指定的目录，默认 `data/dlq`。死信保留前后镜像和驱动报错，目录由部署人员控制访问。人工核对目标现状及后续事件后可修正 JSON，用原 JDBC 任务配置重放单条死信。重放要求主键，支持基础标量和二进制字段类型。
-- **操作审计**：管理员在系统设置按操作人和时间查询或导出 JSON。日志写入平台数据目录下的 `audit.jsonl`，记录请求时间、操作人、直连 IP、操作对象和 HTTP 结果。部署时可由集中日志服务归档和管理保留期。
-- **配置迁移**：管理员在系统设置导出脱敏配置或导入为新配置。文件包含数据源模板和任务，导入时为两者分配新 ID 并保留相互引用。迁移后重新填写目标环境的数据源密码，再启动任务。
-- **JDBC Sink 交付语义**：通用 JDBC Sink 直接提交目标库事务，没有参与 Flink checkpoint 的两阶段提交。带主键的 UPSERT 在相同事件顺序下可幂等重放；无主键表在故障恢复后可能出现重复行。Flink checkpoint 的 `EXACTLY_ONCE` 设置本身不等于 JDBC 端到端 exactly-once。
+- **操作审计**：管理员在系统设置按操作人和时间查询或导出 JSON。日志写入平台数据目录下的 `audit.jsonl`，记录请求时间、操作人、直连 IP、操作对象和 HTTP 结果。查询和导出会跳过无法解析的行（例如进程中断留下的半行），跳过行数写在响应头 `X-Audit-Skipped-Lines` 并记入控制台日志。部署时可由集中日志服务归档和管理保留期。
+- **配置迁移**：管理员在系统设置导出脱敏配置或导入为新配置。文件包含数据源模板和任务，导入时为两者分配新 ID 并保留相互引用。迁移后重新填写目标环境的数据源密码，再启动任务。仍使用已作废 LogMiner 采集（或未填写采集方式）的达梦数据源照常导入，其任务不生成 YAML，启动时提示改用 Debezium；导入结果中的 `deprecatedDataSources` 为这类数据源的个数。TiCDC 全量交接任务导入后需重新准备交接，`tidb-cdc` 直连任务导入后直接生成 YAML。
+- **平台配置与主密钥文件**：`data/platform-store.json` 存在但无法解析时，控制台拒绝启动并保留原文件，请从备份恢复后重启。配置写入先同步到临时文件再原子替换；文件系统不支持原子改名时保存会报错，不会退化为直接覆盖。`data/.master.key` 不是 32 字节的 Base64 密钥时同样拒绝启动且不替换该文件，否则已加密的数据源密码将无法解密。
+- **JDBC Sink 交付语义**：通用 JDBC Sink 直接提交目标库事务，没有参与 Flink checkpoint 的两阶段提交。带主键的 UPSERT 在相同事件顺序下可幂等重放；无主键表的 UPDATE 在同一事务内先按前镜像全部列删除旧行（`NULL` 列按 `IS NULL` 匹配）再插入后镜像，完全相同的重复行会被一并删除；无主键表在故障恢复后可能出现重复行。Flink checkpoint 的 `EXACTLY_ONCE` 设置本身不等于 JDBC 端到端 exactly-once。
 
 ### PowerShell 死信重放示例
 

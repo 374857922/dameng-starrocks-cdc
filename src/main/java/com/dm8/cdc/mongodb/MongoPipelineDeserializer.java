@@ -20,6 +20,8 @@ import org.bson.BsonDocument;
 import org.bson.BsonValue;
 import org.bson.json.JsonMode;
 import org.bson.json.JsonWriterSettings;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.HashSet;
 import java.util.Set;
@@ -33,6 +35,7 @@ final class MongoPipelineDeserializer implements DebeziumDeserializationSchema<E
             .physicalColumn("document_json", DataTypes.STRING())
             .primaryKey("_id").build();
     private static final JsonWriterSettings JSON = JsonWriterSettings.builder().outputMode(JsonMode.EXTENDED).build();
+    private static final Logger LOG = LoggerFactory.getLogger(MongoPipelineDeserializer.class);
 
     private transient Set<TableId> announced;
     private transient BinaryRecordDataGenerator rows;
@@ -54,6 +57,12 @@ final class MongoPipelineDeserializer implements DebeziumDeserializationSchema<E
             rows = new BinaryRecordDataGenerator((RowType) SCHEMA.toRowDataType());
         }
         var operation = value.getString(OPERATION_TYPE_FIELD);
+        if ("update".equals(operation) && isBlank(value.getString(FULL_DOCUMENT_FIELD))) {
+            // UPDATE_LOOKUP found no document: it was deleted after this update, and that delete follows.
+            LOG.info("Skipping MongoDB update of {} key {}: document no longer exists at lookup time",
+                    table, value.getString(DOCUMENT_KEY_FIELD));
+            return;
+        }
         DataChangeEvent event = switch (operation) {
             case "insert" -> DataChangeEvent.insertEvent(table, row(document(value, FULL_DOCUMENT_FIELD), false));
             case "replace", "update" -> DataChangeEvent.replaceEvent(table, row(document(value, FULL_DOCUMENT_FIELD), false));
@@ -68,10 +77,14 @@ final class MongoPipelineDeserializer implements DebeziumDeserializationSchema<E
 
     private static BsonDocument document(Struct value, String field) {
         String json = value.getString(field);
-        if (json == null || json.isBlank()) {
+        if (isBlank(json)) {
             throw new IllegalStateException("MongoDB change is missing " + field);
         }
         return BsonDocument.parse(json);
+    }
+
+    private static boolean isBlank(String json) {
+        return json == null || json.isBlank();
     }
 
     private RecordData row(BsonDocument doc, boolean keyOnly) {

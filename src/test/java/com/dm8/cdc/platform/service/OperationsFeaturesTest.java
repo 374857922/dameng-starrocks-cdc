@@ -46,6 +46,7 @@ class OperationsFeaturesTest {
         String yaml = PipelineYamlBuilder.buildYaml(source, sink, task);
         assertTrue(yaml.contains("type: dameng-debezium\n"));
         assertTrue(yaml.contains("type: jdbc\n"));
+        assertFalse(yaml.contains("debezium.string-max-bytes"));
         assertTrue(yaml.contains("${SOURCE_PASSWORD}"));
         assertThrows(IllegalStateException.class, () -> SourceConnectorManager.validateInstalled(source));
         source.captureEngine = "unknown";
@@ -63,6 +64,7 @@ class OperationsFeaturesTest {
         assertTrue(yaml.contains("type: kingbase-debezium\n"));
         assertTrue(yaml.contains("slot.name: \"dbz_kb_kingbase_orders\""));
         assertTrue(yaml.contains("sink.properties.strict_mode: true"));
+        assertTrue(yaml.contains("debezium.string-max-bytes: 1048576\n"));
         task.startupMode = "latest-offset";
         assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, sink, task));
     }
@@ -261,8 +263,8 @@ class OperationsFeaturesTest {
         log.append(new AuditLog.Entry(100, "alice", "127.0.0.1", "POST", "/api/auth/login", 200));
         log.append(new AuditLog.Entry(200, "bob", "127.0.0.1", "POST", "/api/tasks/t/start", 200));
         log.append(new AuditLog.Entry(300, "alice", "127.0.0.1", "DELETE", "/api/datasources/d", 200));
-        assertEquals(300, log.query("alice", 0, 300, 1).get(0).timestamp());
-        assertEquals(100, log.query("alice", 0, 299, 500).get(0).timestamp());
+        assertEquals(300, log.query("alice", 0, 300, 1).entries().get(0).timestamp());
+        assertEquals(100, log.query("alice", 0, 299, 500).entries().get(0).timestamp());
 
         var export = directory.resolve("export.json");
         log.export("alice", 0, 300, export);
@@ -290,6 +292,116 @@ class OperationsFeaturesTest {
 
         var store = new PlatformStore(directory.toFile());
         assertEquals("stored", store.findTask("task-legacy").generatedYaml);
+    }
+
+    @Test
+    void auditSkipsUnreadableLinesAndReportsTheirCount() throws Exception {
+        var file = directory.resolve("audit.jsonl");
+        var log = new AuditLog(file);
+        log.append(new AuditLog.Entry(100, "alice", "127.0.0.1", "POST", "/api/a", 200));
+        // A crash in the middle of an append leaves an unterminated fragment.
+        java.nio.file.Files.writeString(file, "{\"timestamp\":15", java.nio.file.StandardOpenOption.APPEND);
+        log.append(new AuditLog.Entry(200, "alice", "127.0.0.1", "POST", "/api/b", 200));
+        java.nio.file.Files.writeString(file, "garbage\nnull\n", java.nio.file.StandardOpenOption.APPEND);
+
+        var result = log.query(null, 0, Long.MAX_VALUE, 500);
+        assertEquals(List.of(200L, 100L), result.entries().stream().map(AuditLog.Entry::timestamp).toList(),
+                "The entry appended after the fragment must not be lost with it");
+        assertEquals(3, result.skippedLines());
+
+        var export = directory.resolve("export.json");
+        assertEquals(3, log.export(null, 0, Long.MAX_VALUE, export));
+        assertEquals(2, new ObjectMapper().readTree(export.toFile()).size());
+    }
+
+    @Test
+    void importKeepsDeprecatedDamengSourcesWithoutYaml() {
+        var store = new PlatformStore(directory.toFile());
+        var logMiner = config("dameng");
+        logMiner.id = "old-logminer";
+        logMiner.captureEngine = "logminer";
+        var legacy = config("dameng");
+        legacy.id = "old-blank-engine";
+        var sink = config("mysql");
+        sink.id = "old-sink";
+        var tasks = new java.util.ArrayList<SyncTaskConfig>();
+        for (var source : List.of(logMiner, legacy)) {
+            var task = new SyncTaskConfig();
+            task.id = "task-" + source.id;
+            task.sourceId = source.id;
+            task.sinkId = sink.id;
+            task.tables = List.of("APP.ORDERS");
+            tasks.add(task);
+        }
+        var result = store.importConfig(new PlatformStore.ConfigBackup(1, List.of(logMiner, legacy, sink), tasks));
+        assertEquals(Map.of("dataSources", 3, "tasks", 2, "deprecatedDataSources", 2), result);
+        for (var task : tasks) {
+            assertNull(store.findTask(task.id).generatedYaml);
+        }
+        assertEquals("logminer", store.findDataSource(tasks.get(0).sourceId).captureEngine);
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(
+                store.findDataSource(tasks.get(0).sourceId), store.findDataSource(tasks.get(0).sinkId), tasks.get(0)));
+
+        var unsafe = config("dameng");
+        unsafe.id = "unsafe";
+        unsafe.captureEngine = "logminer";
+        unsafe.host = "127.0.0.1?autoDeserialize=true";
+        assertThrows(IllegalArgumentException.class,
+                () -> store.importConfig(new PlatformStore.ConfigBackup(1, List.of(unsafe), List.of())),
+                "Deprecated sources still need safe connection settings");
+    }
+
+    @Test
+    void tiDbYamlRuleIsTheSameOnSaveImportAndLoad() throws Exception {
+        var store = new PlatformStore(directory.toFile());
+        var tiDbCdc = config("tidb");
+        tiDbCdc.captureEngine = "tidb-cdc";
+        tiDbCdc.loadUrl = "pd.example.test:2379";
+        var cdcSource = store.saveDataSource(tiDbCdc);
+        var handoffSource = store.saveDataSource(config("tidb"));
+        var sink = config("mysql");
+        sink.port = 3306;
+        sink = store.saveDataSource(sink);
+        for (var source : List.of(cdcSource, handoffSource)) {
+            var task = new SyncTaskConfig();
+            task.name = source.captureEngine == null ? "handoff" : "direct";
+            task.sourceId = source.id;
+            task.sinkId = sink.id;
+            task.tables = List.of("app.orders");
+            task.tablePrimaryKeys = Map.of("app.orders", List.of("ID"));
+            store.saveTask(task);
+        }
+        store.importConfig(new ObjectMapper().readValue(new ObjectMapper().writeValueAsString(store.exportConfig()),
+                PlatformStore.ConfigBackup.class));
+        for (var reloaded : List.of(store, new PlatformStore(directory.toFile()))) {
+            var tiDbTasks = reloaded.listTasks().stream().filter(task -> "direct".equals(task.name)
+                    || "handoff".equals(task.name)).toList();
+            assertEquals(4, tiDbTasks.size());
+            for (var task : tiDbTasks) {
+                if ("direct".equals(task.name)) {
+                    assertNotNull(task.generatedYaml, "tidb-cdc tasks keep their YAML");
+                    assertTrue(task.generatedYaml.contains("type: tidb-cdc"));
+                } else {
+                    assertNull(task.generatedYaml, "TiCDC handoff tasks need a confirmed handoff first");
+                }
+            }
+        }
+    }
+
+    @Test
+    void dorisTargetNamespaceUsesMySqlProtocolInsteadOfAJdbcDialect() {
+        assertTrue(DiagnosticService.createsDatabaseOverMySqlProtocol("doris"));
+        assertTrue(DiagnosticService.createsDatabaseOverMySqlProtocol(" Doris "));
+        assertTrue(DiagnosticService.createsDatabaseOverMySqlProtocol("starrocks"));
+        assertFalse(DiagnosticService.createsDatabaseOverMySqlProtocol("mysql"));
+        assertEquals("CREATE DATABASE IF NOT EXISTS `ods_test`", DiagnosticService.createDatabaseSql("ods_test"));
+        assertThrows(IllegalArgumentException.class, () -> DiagnosticService.createDatabaseSql("ods`; DROP"));
+
+        var doris = config("doris");
+        doris.loadUrl = "bad-fe-address";
+        var error = assertThrows(IllegalArgumentException.class,
+                () -> new DiagnosticService().createTargetNamespace(doris, "ods_test"));
+        assertFalse(error.getMessage().contains("Unsupported JDBC sink dialect"), error.getMessage());
     }
 
     private static DataSourceConfig config(String type) {

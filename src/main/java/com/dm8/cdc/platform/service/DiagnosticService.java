@@ -323,6 +323,17 @@ public class DiagnosticService {
             throw new IllegalArgumentException("数据源配置不能为空");
         }
         SourceConnectorManager.validateSelection(ds);
+        validateConnectionSettings(ds);
+    }
+
+    /**
+     * 仅校验连接参数，不校验采集引擎选择。配置导入用它保留已弃用的达梦 LogMiner 数据源：
+     * 连接参数仍须安全，弃用提示在启动任务时给出。
+     */
+    public static void validateConnectionSettings(PlatformModels.DataSourceConfig ds) {
+        if (ds == null) {
+            throw new IllegalArgumentException("数据源配置不能为空");
+        }
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         boolean uriSink = ConnectorTypes.URI_SINKS.contains(type);
         if (!uriSink || (ds.host != null && !ds.host.isBlank())) {
@@ -503,7 +514,7 @@ public class DiagnosticService {
 
             Map<String, String> iniParams = new LinkedHashMap<>();
             try (ResultSet rs = st.executeQuery(
-                    "SELECT PARA_NAME, PARA_VALUE FROM V$DM_INI WHERE PARA_NAME IN ('ARCH_INI','RLOG_APPEND_LOGIC','COMPATIBLE_MODE')")) {
+                    "SELECT PARA_NAME, PARA_VALUE FROM V$DM_INI WHERE PARA_NAME IN ('ARCH_INI','RLOG_APPEND_LOGIC','COMPATIBLE_MODE','ENABLE_FLASHBACK')")) {
                 while (rs.next())
                     iniParams.put(rs.getString(1), rs.getString(2));
             }
@@ -520,6 +531,19 @@ public class DiagnosticService {
                                     ? "RLOG_APPEND_LOGIC=2（推荐值），完整记录前镜像与行变更，支持 INSERT/UPDATE/DELETE"
                                     : (rlogOk ? "当前值为 1，建议设为 2 以输出完整前镜像" : "未开启逻辑附加日志！LogMiner 无法解析行级 DML 变更。"),
                             rlogBest ? null : "SP_SET_PARA_VALUE(1, 'RLOG_APPEND_LOGIC', 2);"));
+
+            // The Debezium DM connector snapshots with SELECT ... AS OF SCN, a flashback query.
+            boolean flashbackOn = "1".equals(iniParams.get("ENABLE_FLASHBACK"));
+            report.checks.add(
+                    new CheckItem(
+                            "enable_flashback",
+                            "闪回查询 (ENABLE_FLASHBACK)",
+                            flashbackOn ? "PASS" : "WARN",
+                            iniParams.getOrDefault("ENABLE_FLASHBACK", "未知"),
+                            flashbackOn
+                                    ? "已开启闪回，Debezium 全量快照可按起始 SCN 一致读取"
+                                    : "未开启闪回！Debezium 采集的 initial 全量快照执行 SELECT ... AS OF SCN 会失败；仅用 latest-offset 增量或仅作目标库时不受影响。",
+                            flashbackOn ? null : "SP_SET_PARA_VALUE(1, 'ENABLE_FLASHBACK', 1);"));
 
             long curLsn = 0;
             try (ResultSet rs = st.executeQuery("SELECT CUR_LSN FROM V$RLOG")) {
@@ -1352,6 +1376,7 @@ public class DiagnosticService {
                     while (rs.next()) {
                         String n = rs.getString(1);
                         if (!"information_schema".equalsIgnoreCase(n)
+                                && !"__internal_schema".equalsIgnoreCase(n)
                                 && !"mysql".equalsIgnoreCase(n)
                                 && !"performance_schema".equalsIgnoreCase(n)
                                 && !"sys".equalsIgnoreCase(n)) {
@@ -1364,12 +1389,26 @@ public class DiagnosticService {
         return Map.of("databases", list, "recommendedReplicationNum", recommendedReplica);
     }
 
+    /** StarRocks 与 Doris 走 MySQL 协议在 FE 上建库，二者都不是 JDBC Sink 方言。 */
+    static boolean createsDatabaseOverMySqlProtocol(String type) {
+        String normalized = type == null ? "" : type.trim().toLowerCase(Locale.ROOT);
+        return "starrocks".equals(normalized) || "doris".equals(normalized);
+    }
+
+    static String createDatabaseSql(String dbName) {
+        if (dbName == null || !dbName.matches("[A-Za-z0-9_]+")) {
+            throw new IllegalArgumentException("数据库名称仅允许字母、数字和下划线");
+        }
+        return "CREATE DATABASE IF NOT EXISTS `" + dbName + "`";
+    }
+
     public void createTargetNamespace(PlatformModels.DataSourceConfig ds, String name) throws SQLException {
         if (name == null || !name.matches("[A-Za-z0-9_]+")) {
             throw new IllegalArgumentException("库/Schema 名称仅允许字母、数字和下划线");
         }
-        if ("starrocks".equalsIgnoreCase(ds.type)) {
-            createStarRocksDatabase(ds.host, ds.port, ds.username, ds.password, name);
+        if (createsDatabaseOverMySqlProtocol(ds.type)) {
+            validateDataSourceConfig(ds);
+            createMySqlProtocolDatabase(ds.host.trim(), ds.port, ds.username, ds.password, name);
             return;
         }
         JdbcDialect dialect = JdbcDialect.of(ds.type);
@@ -1378,18 +1417,17 @@ public class DiagnosticService {
         }
     }
 
-    public void createStarRocksDatabase(
+    private static void createMySqlProtocolDatabase(
             String host, int queryPort, String username, String password, String dbName)
             throws SQLException {
-        if (dbName == null || !dbName.matches("[A-Za-z0-9_]+")) {
-            throw new IllegalArgumentException("数据库名称仅允许字母、数字和下划线");
-        }
+        String ddl = createDatabaseSql(dbName);
         String jdbcUrl = String.format(
-                "jdbc:mysql://%s:%d/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai",
+                "jdbc:mysql://%s:%d/?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false"
+                        + "&allowUrlInLocalInfile=false&autoDeserialize=false&serverTimezone=Asia/Shanghai",
                 host, queryPort);
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
                 Statement st = conn.createStatement()) {
-            st.execute("CREATE DATABASE IF NOT EXISTS `" + dbName + "`");
+            st.execute(ddl);
         }
     }
 
@@ -1492,8 +1530,9 @@ public class DiagnosticService {
 
     private static void finalizeReport(DiagnosticReport r, String okMsg, String failMsg) {
         boolean anyFail = r.checks.stream().anyMatch(c -> "FAIL".equals(c.status));
+        long warnings = r.checks.stream().filter(c -> "WARN".equals(c.status)).count();
         r.cdcReady = !anyFail;
-        r.summary = r.cdcReady ? okMsg : failMsg;
+        r.summary = !r.cdcReady ? failMsg : warnings == 0 ? okMsg : okMsg + "（另有 " + warnings + " 项警告，请查看详情）";
     }
 
     private static void failConnectivity(DiagnosticReport r, String jdbcUrl, String msg) {

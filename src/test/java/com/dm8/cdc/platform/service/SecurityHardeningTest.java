@@ -99,8 +99,8 @@ class SecurityHardeningTest {
         assertTrue(rawJson.contains("ENC(v1:"), "Stored JSON must encrypt datasource passwords");
 
         AuthService auth = new AuthService(store);
-        AuthService.SessionInfo s1 = auth.login("admin", "Admin@2026");
-        AuthService.SessionInfo s2 = auth.login("admin", "Admin@2026");
+        AuthService.SessionInfo s1 = auth.login("admin", "Admin@2026", "10.0.0.1");
+        AuthService.SessionInfo s2 = auth.login("admin", "Admin@2026", "10.0.0.1");
         assertNotNull(s1);
         assertNotNull(s2);
 
@@ -109,10 +109,109 @@ class SecurityHardeningTest {
         assertNull(auth.validateToken(s1.token), "Old session must be revoked after password change");
         assertNotNull(auth.validateToken(s2.token));
 
-        // 5 consecutive failed logins trigger temporary lockout
+        // 5 consecutive failed logins from one IP lock that (account, IP) only
         for (int i = 0; i < 5; i++) {
-            assertNull(auth.login("admin", "wrong-password"));
+            assertNull(auth.login("admin", "wrong-password", "10.0.0.66"));
         }
-        assertThrows(IllegalStateException.class, () -> auth.login("admin", "NewStrong@2026"));
+        assertThrows(AuthService.ThrottledException.class, () -> auth.login("admin", "NewStrong@2026", "10.0.0.66"));
+        assertNotNull(auth.login("admin", "NewStrong@2026", "10.0.0.1"),
+                "A remote attacker must not lock the account out for other addresses");
+    }
+
+    @Test
+    void perIpThrottleCoversEveryAccountAndKeepsAfterOwnSuccessfulLogin(@TempDir File tmpDir) {
+        AuthService auth = new AuthService(new PlatformStore(tmpDir));
+        for (int i = 0; i < AuthService.MAX_IP_LOGIN_FAILURES - 1; i++) {
+            assertNull(auth.login("guess" + i, "wrong", "10.0.0.7"));
+        }
+        assertNotNull(auth.login("admin", "Admin@2026", "10.0.0.7"));
+        assertNull(auth.login("guess-last", "wrong", "10.0.0.7"));
+        var blocked = assertThrows(AuthService.ThrottledException.class,
+                () -> auth.login("admin", "Admin@2026", "10.0.0.7"));
+        assertTrue(blocked.getMessage().contains("该地址"));
+        assertNotNull(auth.login("admin", "Admin@2026", "10.0.0.8"));
+    }
+
+    @Test
+    void loginTrackingIsBoundedAndFailsClosedWhenFull(@TempDir File tmpDir) {
+        AuthService auth = new AuthService(new PlatformStore(tmpDir));
+        for (int i = 0; i < AuthService.MAX_TRACKED_KEYS; i++) {
+            assertNull(auth.login("nobody", "wrong", "ip-" + i));
+        }
+        // An attempt that cannot be counted is refused before the password is checked.
+        assertThrows(AuthService.ThrottledException.class,
+                () -> auth.login("admin", "Admin@2026", "fresh-ip"));
+        assertNull(auth.login("nobody", "wrong", "ip-0"), "Tracked keys keep working");
+    }
+
+    @Test
+    void captchaIsAPathImageAndIssuanceIsBoundedWithoutClearingOthers(@TempDir File tmpDir) {
+        AuthService auth = new AuthService(new PlatformStore(tmpDir));
+        var captcha = auth.generateCaptcha("10.0.0.1");
+        String image = captcha.get("image");
+        assertTrue(image.startsWith("data:image/svg+xml;base64,"));
+        String svg = new String(java.util.Base64.getDecoder().decode(image.substring(image.indexOf(',') + 1)),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(svg.startsWith("<svg") && svg.contains("<path"));
+        assertFalse(svg.contains("<text"), "The expression must not be a parseable text node");
+        assertFalse(svg.matches("(?s).*>[^<]*[0-9+=?-][^<]*<.*"), "No character data between tags");
+
+        // One client displaces only its own oldest challenges.
+        for (int i = 0; i < AuthService.MAX_ACTIVE_CAPTCHAS_PER_IP + 3; i++) {
+            auth.generateCaptcha("10.0.0.2");
+        }
+        assertEquals(1 + AuthService.MAX_ACTIVE_CAPTCHAS_PER_IP, auth.activeCaptchaCount());
+
+        // Per-IP issuance rate.
+        for (int i = 1; i < AuthService.MAX_CAPTCHAS_PER_IP_PER_MINUTE; i++) {
+            auth.generateCaptcha("10.0.0.1");
+        }
+        assertThrows(AuthService.ThrottledException.class, () -> auth.generateCaptcha("10.0.0.1"));
+
+        // Global capacity: new challenges are refused instead of invalidating everyone's.
+        int active = auth.activeCaptchaCount();
+        for (int ip = 0; active < AuthService.MAX_ACTIVE_CAPTCHAS; ip++) {
+            for (int i = 0; i < AuthService.MAX_ACTIVE_CAPTCHAS_PER_IP && active < AuthService.MAX_ACTIVE_CAPTCHAS; i++) {
+                auth.generateCaptcha("172.16.0." + ip);
+                active++;
+            }
+        }
+        assertEquals(AuthService.MAX_ACTIVE_CAPTCHAS, auth.activeCaptchaCount());
+        assertThrows(AuthService.ThrottledException.class, () -> auth.generateCaptcha("192.168.1.1"));
+        assertEquals(AuthService.MAX_ACTIVE_CAPTCHAS, auth.activeCaptchaCount());
+    }
+
+    @Test
+    void invalidMasterKeyFailsWithoutBeingReplaced(@TempDir File tmpDir) throws Exception {
+        var keyFile = new File(tmpDir, ".master.key").toPath();
+        Files.writeString(keyFile, java.util.Base64.getEncoder().encodeToString(new byte[16]));
+        String original = Files.readString(keyFile);
+        assertThrows(IllegalStateException.class, () -> new CryptoUtils(tmpDir));
+        assertEquals(original, Files.readString(keyFile), "A 16-byte key must not be replaced");
+        Files.writeString(keyFile, "not base64 !!");
+        assertThrows(IllegalStateException.class, () -> new CryptoUtils(tmpDir));
+        assertEquals("not base64 !!", Files.readString(keyFile));
+
+        File fresh = new File(tmpDir, "fresh");
+        assertTrue(fresh.mkdirs());
+        String secret = new CryptoUtils(fresh).encrypt("pw");
+        assertEquals("pw", new CryptoUtils(fresh).decrypt(secret), "A created key is reused, never regenerated");
+        try (var files = Files.list(fresh.toPath())) {
+            assertEquals(List.of(".master.key"), files.map(p -> p.getFileName().toString()).toList(),
+                    "No temporary key file is left behind");
+        }
+    }
+
+    @Test
+    void unreadableStoreFailsStartupAndIsNotOverwritten(@TempDir File tmpDir) throws Exception {
+        var storeFile = new File(tmpDir, "platform-store.json").toPath();
+        Files.writeString(storeFile, "{\"users\": [ {\"username\": \"ops\"");
+        var error = assertThrows(IllegalStateException.class, () -> new PlatformStore(tmpDir));
+        assertTrue(error.getMessage().contains("platform-store.json"));
+        assertEquals("{\"users\": [ {\"username\": \"ops\"", Files.readString(storeFile));
+
+        Files.writeString(storeFile, "null");
+        assertThrows(IllegalStateException.class, () -> new PlatformStore(tmpDir));
+        assertEquals("null", Files.readString(storeFile));
     }
 }

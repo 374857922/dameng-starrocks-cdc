@@ -7,6 +7,8 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
@@ -43,27 +45,45 @@ public class CryptoUtils {
         File keyFile = new File(dataDir, ".master.key");
         try {
             if (keyFile.exists()) {
-                String b64 = Files.readString(keyFile.toPath(), StandardCharsets.UTF_8).trim();
-                byte[] decoded = Base64.getDecoder().decode(b64);
-                if (decoded.length == 32) {
-                    return decoded;
-                }
+                return readKeyFile(keyFile.toPath());
             }
             byte[] key = new byte[32];
             random.nextBytes(key);
-            Files.writeString(
-                    keyFile.toPath(),
-                    Base64.getEncoder().encodeToString(key),
-                    StandardCharsets.UTF_8);
-            // 尽量收紧本地密钥文件权限
-            keyFile.setReadable(false, false);
-            keyFile.setReadable(true, true);
-            keyFile.setWritable(false, false);
-            keyFile.setWritable(true, true);
+            Path tmp = Files.createTempFile(dataDir.toPath(), ".master.key", ".tmp");
+            try {
+                Files.writeString(tmp, Base64.getEncoder().encodeToString(key), StandardCharsets.UTF_8);
+                // 尽量收紧本地密钥文件权限
+                File tmpFile = tmp.toFile();
+                tmpFile.setReadable(false, false);
+                tmpFile.setReadable(true, true);
+                tmpFile.setWritable(false, false);
+                tmpFile.setWritable(true, true);
+                // 先写临时文件再原子改名，进程中断不会留下半截密钥文件
+                Files.move(tmp, keyFile.toPath(), StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
             return key;
         } catch (IOException e) {
             throw new IllegalStateException("无法初始化本地加密主密钥文件: " + keyFile, e);
         }
+    }
+
+    /** 已存在但无法解析的密钥文件绝不替换：替换会让全部 ENC(v1:…) 凭据永久无法解密。 */
+    private static byte[] readKeyFile(Path keyFile) throws IOException {
+        String b64 = Files.readString(keyFile, StandardCharsets.UTF_8).trim();
+        byte[] decoded;
+        try {
+            decoded = Base64.getDecoder().decode(b64);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException("本地加密主密钥文件不是有效的 Base64，已拒绝启动且未修改该文件: " + keyFile
+                    + "（请恢复原密钥文件或设置 CDC_MASTER_KEY）", e);
+        }
+        if (decoded.length != 32) {
+            throw new IllegalStateException("本地加密主密钥文件长度为 " + decoded.length
+                    + " 字节（应为 32），已拒绝启动且未修改该文件: " + keyFile + "（请恢复原密钥文件或设置 CDC_MASTER_KEY）");
+        }
+        return decoded;
     }
 
     public String encrypt(String plaintext) {

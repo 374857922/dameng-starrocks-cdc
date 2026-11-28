@@ -475,6 +475,17 @@ async function loadTasks(silent = false) {
         const cityBadge = t.cityTagColumn
             ? `<span class="badge badge-PASS">🏷️ ${esc(t.cityTagColumn)}=${esc(t.cityTagValue || '')}${t.appendCityTagToPrimaryKey ? ' (联合PK)' : ''}</span>`
             : '';
+        const nextStart = rt.positionManaged === false
+            ? '<span>同步位点: <code>远程集群自行管理</code></span>'
+            : rt.positionError
+                ? `<span>同步位点: <code>${esc(rt.positionError)}</code></span>`
+                : rt.positionResetPending
+                    ? '<span>下次启动: <code>配置已变化，丢弃旧位点重新开始</code></span>'
+                    : rt.resumeCheckpointId != null
+                        ? `<span>下次启动: 从检查点 <code>#${esc(rt.resumeCheckpointId)}</code> (${esc(new Date(rt.resumeCheckpointTime).toLocaleString())}) 恢复</span>`
+                        : `<span>下次启动: <code>按 ${esc(t.startupMode)} 全新开始</code></span>`;
+        const canResetPosition = state.user?.role === 'ADMIN' && !running && rt.positionManaged !== false
+            && (rt.resumeCheckpointId != null || rt.positionResetPending);
         return `
         <div class="task-card">
             <div class="task-head">
@@ -496,6 +507,7 @@ async function loadTasks(silent = false) {
                         ? '' : `<button class="btn btn-outline btn-sm" data-action="open-parity" data-id="${esc(t.id)}">对账</button>`}
                     <button class="btn btn-outline btn-sm" data-action="logs-task" data-id="${esc(t.id)}">📜 日志</button>
                     <button class="btn btn-outline btn-sm" data-action="edit-task" data-id="${esc(t.id)}" ${running ? 'disabled' : ''}>编辑</button>
+                    ${canResetPosition ? `<button class="btn btn-ghost btn-sm" data-action="reset-position" data-id="${esc(t.id)}">重置同步位点</button>` : ''}
                     <button class="btn btn-ghost btn-sm" data-action="delete-task" data-id="${esc(t.id)}">删除</button>
                 </div>
             </div>
@@ -504,6 +516,7 @@ async function loadTasks(silent = false) {
                 <span>目标库: <strong>${esc(t.sinkName)}</strong> / <code>${esc(t.targetDatabase)}</code></span>
                 <span>同步表: <code>${(t.tables || []).length} 张</code></span>
                 ${rt.captureCheckpointId != null ? `<span>已确认位点的检查点 <code>#${esc(rt.captureCheckpointId)}</code></span>` : ''}
+                ${nextStart}
                 <span>模式: <code>${esc(t.startupMode)}</code></span>
                 <span>DDL 演进: <code>${t.schemaChangeEnabled ? '开启' : '关闭'}</code></span>
                 ${t.snapshotChunkSize > 0 ? `<span>快照分片: <code>${t.snapshotChunkSize} 行</code></span>` : ''}
@@ -554,7 +567,9 @@ async function openTaskModal(taskId) {
     document.getElementById('task-chunk-sleep-ms').value = existing && existing.snapshotChunkSleepMs !== undefined ? existing.snapshotChunkSleepMs : 0;
     document.getElementById('task-sink-batch-size').value = existing && existing.sinkBatchSize ? existing.sinkBatchSize : 1000;
     document.getElementById('task-replica').value = existing ? (existing.replicationNum || 1) : 1;
-    document.getElementById('task-remote-flink').value = existing ? (existing.remoteFlinkCluster || '') : '';
+    const remoteFlink = document.getElementById('task-remote-flink');
+    remoteFlink.value = existing ? (existing.remoteFlinkCluster || '') : '';
+    remoteFlink.disabled = state.user?.role !== 'ADMIN';
     document.getElementById('task-city-col').value = existing ? (existing.cityTagColumn || '') : '';
     document.getElementById('task-city-val').value = existing ? (existing.cityTagValue || '') : '';
     document.getElementById('task-city-name-col').value = existing ? (existing.cityNameColumn || '') : '';
@@ -813,8 +828,21 @@ async function stopTask(id) {
     }
 }
 
+async function resetTaskPosition(id) {
+    const t = state.tasks.find(x => x.id === id);
+    if (!t) return;
+    if (!confirm(`重置「${t.name}」的同步位点？\n将删除该任务保存的全部检查点，下次启动按启动模式 ${t.startupMode} 重新开始：initial 会重新全量快照，latest-offset 会跳过停止期间的变更。`)) return;
+    try {
+        await api(`/api/tasks/${id}/reset-position`, { method: 'POST' });
+        showToast('同步位点已重置');
+        await loadTasks();
+    } catch (e) {
+        showToast('重置失败: ' + e.message);
+    }
+}
+
 async function deleteTask(id) {
-    if (!confirm('确定删除该同步任务吗？（运行中的作业将先被停止）')) return;
+    if (!confirm('确定删除该同步任务吗？（运行中的作业将先被停止，保存的同步位点一并删除）')) return;
     await api('/api/tasks/' + id, { method: 'DELETE' });
     showToast('任务已删除');
     await refreshAll();
@@ -1221,6 +1249,7 @@ document.addEventListener('click', e => {
         case 'tidb-handoff': manageTiDbHandoff(id).catch(error => showToast(error.message)); break;
         case 'start-task': startTask(id); break;
         case 'stop-task': stopTask(id); break;
+        case 'reset-position': resetTaskPosition(id); break;
         case 'clone-task': openCloneTaskModal(id); break;
         case 'yaml-task': showTaskYaml(id); break;
         case 'logs-task': showTaskLogs(id); break;

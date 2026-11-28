@@ -73,7 +73,14 @@ class RestCloudCompatibility {
         } else {
             output = output.resolve(task + ".class");
             Files.createDirectories(output.getParent());
-            Files.write(output, patched);
+            // A concurrent reader must see either no class or the complete patched class.
+            Path temporary = Files.createTempFile(output.getParent(), ".restcloud-", ".class");
+            try {
+                Files.write(temporary, patched);
+                Files.move(temporary, output, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
         }
     }
 

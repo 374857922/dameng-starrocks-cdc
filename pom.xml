@@ -35,6 +35,16 @@
     </properties>
 
     <dependencies>
+        <!--
+            First on purpose: several Flink CDC fat jars (mongodb/db2/vitess/tidb sql connectors) and
+            flink-cdc-flink2-compat bundle a Flink 1.x-shaped org.apache.flink.api.connector.sink2.Sink;
+            the Flink 2.2 API must win on the compile classpath.
+        -->
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-core</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
         <!-- Apache Flink CDC 3.7.0 Core & Pipeline Engine -->
         <dependency>
             <groupId>org.apache.flink</groupId>
@@ -49,12 +59,6 @@
         <dependency>
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-cdc-runtime</artifactId>
-            <version>${flink-cdc.version}</version>
-        </dependency>
-        <!-- Compile scope: legacy SourceFunction API used by the Vitess/TiDB pipeline adapters -->
-        <dependency>
-            <groupId>org.apache.flink</groupId>
-            <artifactId>flink-cdc-flink2-compat</artifactId>
             <version>${flink-cdc.version}</version>
         </dependency>
         <dependency>
@@ -395,6 +399,13 @@
             </exclusions>
         </dependency>
 
+        <!-- Compile scope: legacy SourceFunction API used by the Vitess/TiDB pipeline adapters. -->
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-flink2-compat</artifactId>
+            <version>${flink-cdc.version}</version>
+        </dependency>
+
         <!-- Unit Tests -->
         <dependency>
             <groupId>org.junit.jupiter</groupId>
@@ -406,6 +417,30 @@
 
     <build>
         <plugins>
+            <!--
+                target/vendor holds the separately fetched RestCloud Debezium connectors and their isolated
+                dependencies (scripts/fetch-restcloud-*.sh, probe-restcloud-dm-connector.sh). `mvn clean`
+                must keep them; everything else under target/ is removed as usual.
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-clean-plugin</artifactId>
+                <version>2.5</version>
+                <configuration>
+                    <excludeDefaultDirectories>true</excludeDefaultDirectories>
+                    <filesets>
+                        <fileset>
+                            <directory>${project.build.directory}</directory>
+                            <includes>
+                                <include>**</include>
+                            </includes>
+                            <excludes>
+                                <exclude>vendor/**</exclude>
+                            </excludes>
+                        </fileset>
+                    </filesets>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>

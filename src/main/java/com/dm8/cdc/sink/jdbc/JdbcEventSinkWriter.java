@@ -388,11 +388,12 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                         batchCount++;
                     }
                 } else {
-                    // UPDATE 若修改了主键值，先刷出前置批次并按 before 主键删除旧行，避免目标库残留脏数据
+                    // UPDATE 修改了主键值，或目标表无主键（upsert 退化为 INSERT）时，先刷出前置批次并按
+                    // before 镜像删除旧行，再写入 after，避免目标库残留旧行；同一事务内保持事件顺序
                     if (op == OperationType.UPDATE
                             && dce.before() != null
                             && dce.after() != null
-                            && hasPrimaryKeyChanged(state, dce.before(), dce.after())) {
+                            && requiresDeleteOfBeforeImage(state, dce.before(), dce.after())) {
                         batchPs = flushAndCloseBatch(batchPs, batchCount);
                         batchTable = null;
                         batchCount = 0;
@@ -451,11 +452,14 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         return null;
     }
 
-    /** 检查 UPDATE 事件前后主键字段值是否发生变化（含单主键与联合主键）。 */
-    private boolean hasPrimaryKeyChanged(
+    /**
+     * UPDATE 是否需要先删除 before 镜像：无主键表的 upsert 只是普通 INSERT，必须删除旧行；
+     * 有主键表仅在主键值（含联合主键）变化时删除。
+     */
+    private boolean requiresDeleteOfBeforeImage(
             TableWriterState state, RecordData before, RecordData after) {
         if (state.schema.primaryKeys().isEmpty()) {
-            return false;
+            return true;
         }
         for (int colIdx : state.deleteKeyIndexes) {
             Object bVal = state.fieldGetters[colIdx].getFieldOrNull(before);

@@ -113,4 +113,12 @@ public final class DamengDataSourceOptions {
                         .stringType()
                         .defaultValue("Asia/Shanghai")
                         .withDescription("Session time zone of the Dameng 8 server.");
+
+        public static final ConfigOption<Long> DEBEZIUM_STRING_MAX_BYTES = ConfigOptions
+                        .key("debezium.string-max-bytes")
+                        .longType()
+                        .defaultValue(0L)
+                        .withDescription("Debezium sources only: reject a CHAR/VARCHAR/STRING value whose UTF-8 "
+                                        + "length exceeds this many bytes, naming table, column and primary key. "
+                                        + "0 disables the check.");
 }

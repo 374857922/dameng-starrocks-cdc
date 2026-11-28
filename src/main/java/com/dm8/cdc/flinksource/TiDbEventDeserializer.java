@@ -25,7 +25,8 @@ import org.tikv.shade.com.google.protobuf.ByteString;
  * from the TiDB catalog through PD.
  *
  * <p>Snapshot pairs become inserts; change rows become deletes (old value), updates (put with old value) or inserts
- * (put without old value). Rows are located by integer handle, as in the official connector, so clustered tables
+ * (put without old value). A put whose old value carries a different primary key becomes a delete of the old key
+ * followed by an insert. Rows are located by integer handle, as in the official connector, so clustered tables
  * with a non-integer primary key are not supported. DDL is not observed: the cached table definition is used until
  * the job restarts.
  */
@@ -66,9 +67,18 @@ final class TiDbEventDeserializer
             }
             case PUT -> {
                 RecordData after = decode(row.getKey(), row.getValue());
-                emit(hasOldValue
-                        ? DataChangeEvent.updateEvent(tableId, decode(row.getKey(), row.getOldValue()), after)
-                        : DataChangeEvent.insertEvent(tableId, after), out);
+                if (!hasOldValue) {
+                    emit(DataChangeEvent.insertEvent(tableId, after), out);
+                    return;
+                }
+                RecordData before = decode(row.getKey(), row.getOldValue());
+                if (converter().samePrimaryKey(before, after)) {
+                    emit(DataChangeEvent.updateEvent(tableId, before, after), out);
+                } else {
+                    // Same row handle, new primary key (non-clustered table): upsert sinks write only after().
+                    emit(DataChangeEvent.deleteEvent(tableId, before), out);
+                    emit(DataChangeEvent.insertEvent(tableId, after), out);
+                }
             }
             default -> throw new IllegalStateException("Unsupported TiKV row operation " + row.getOpType()
                     + " for " + tableId);

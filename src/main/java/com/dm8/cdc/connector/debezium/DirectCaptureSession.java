@@ -7,8 +7,11 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /** Runs the blocking pipe reader outside the Flink mailbox. */
 final class DirectCaptureSession implements AutoCloseable {
@@ -23,14 +26,16 @@ final class DirectCaptureSession implements AutoCloseable {
     private IOException failure;
     private boolean closed;
 
-    DirectCaptureSession(Process worker, int frameLimit, int byteLimit) {
+    /** {@code acknowledgeCheckpoints}: the worker blocks after each batch until its checkpoint completes (Kingbase). */
+    DirectCaptureSession(Process worker, boolean acknowledgeCheckpoints, int frameLimit, int byteLimit) {
         if (frameLimit <= 0 || byteLimit <= 0) throw new IllegalArgumentException("Capture limits must be positive");
         this.worker = worker;
         this.frameLimit = frameLimit;
         this.byteLimit = byteLimit;
         this.protocol = new DirectCaptureProtocol(
                 new BufferedReader(new InputStreamReader(worker.getInputStream(), StandardCharsets.UTF_8)),
-                new BufferedWriter(new OutputStreamWriter(worker.getOutputStream(), StandardCharsets.UTF_8)));
+                new BufferedWriter(new OutputStreamWriter(worker.getOutputStream(), StandardCharsets.UTF_8)),
+                acknowledgeCheckpoints);
         pump = new Thread(this::readLoop, "dm8-debezium-output");
         pump.setDaemon(true);
         pump.start();
@@ -111,11 +116,24 @@ final class DirectCaptureSession implements AutoCloseable {
             availability.complete(null);
         }
         pump.interrupt();
-        worker.destroy();
-        try {
-            if (!worker.waitFor(3, TimeUnit.SECONDS)) worker.destroyForcibly();
-        } finally {
-            if (worker.isAlive()) worker.destroyForcibly();
+        // The launcher is bash, which runs javac and the java worker as children (Git Bash keeps a parent
+        // process even for exec). Collect the tree first: once the launcher dies its children are orphaned.
+        var tree = new ArrayList<ProcessHandle>();
+        tree.add(worker.toHandle());
+        worker.descendants().forEach(tree::add);
+        tree.forEach(ProcessHandle::destroy);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        for (var process : tree) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) break;
+            try {
+                process.onExit().get(remaining, TimeUnit.NANOSECONDS);
+            } catch (TimeoutException | ExecutionException e) {
+                // Still running; terminated forcibly below.
+            }
+        }
+        for (var process : tree) {
+            if (process.isAlive()) process.destroyForcibly();
         }
         pump.join(1000);
     }

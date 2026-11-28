@@ -12,6 +12,8 @@ import org.tikv.common.codec.TableCodec;
 import org.tikv.common.key.RowKey;
 import org.tikv.common.meta.CIStr;
 import org.tikv.common.meta.TiColumnInfo;
+import org.tikv.common.meta.TiIndexColumn;
+import org.tikv.common.meta.TiIndexInfo;
 import org.tikv.common.meta.TiTableInfo;
 import org.tikv.common.types.DataType;
 import org.tikv.common.types.DataTypeFactory;
@@ -79,6 +81,34 @@ class TiDbEventDeserializerTest {
     }
 
     @Test
+    void primaryKeyChangeOnNonClusteredRowBecomesDeleteAndInsert() throws Exception {
+        var primary = new TiIndexInfo(1, CIStr.newCIStr("PRIMARY"), CIStr.newCIStr("orders"),
+                List.of(new TiIndexColumn(CIStr.newCIStr("id"), 0, -1)), true, true, 5, "", 1, false);
+        var decoder = new TiDbEventDeserializer(ORDERS, table(false, COLUMNS, List.of(primary)));
+        List<Event> events = new ArrayList<>();
+        Collector<Event> out = collector(events);
+
+        long rowId = 100;
+        decoder.deserialize(change(Cdcpb.Event.Row.OpType.PUT, rowId, rowValue(9, "alice", "12.34"),
+                rowValue(7, "alice", "12.34")), out);
+        decoder.deserialize(change(Cdcpb.Event.Row.OpType.PUT, rowId, rowValue(9, "bob", "12.34"),
+                rowValue(9, "alice", "12.34")), out);
+
+        assertEquals(4, events.size());
+        assertInstanceOf(CreateTableEvent.class, events.get(0));
+        var delete = (DataChangeEvent) events.get(1);
+        assertEquals(OperationType.DELETE, delete.op());
+        assertEquals(7L, delete.before().getLong(0));
+        var insert = (DataChangeEvent) events.get(2);
+        assertEquals(OperationType.INSERT, insert.op());
+        assertEquals(9L, insert.after().getLong(0));
+        assertEquals("alice", insert.after().getString(1).toString());
+        var update = (DataChangeEvent) events.get(3);
+        assertEquals(OperationType.UPDATE, update.op());
+        assertEquals("bob", update.after().getString(1).toString());
+    }
+
+    @Test
     void rejectsTablesWithoutPrimaryKey() {
         List<TiColumnInfo> columns = List.of(
                 new TiColumnInfo(1, "id", 0, type(MySQLType.TypeLonglong, 1, 20, 0, ""), false),
@@ -94,8 +124,12 @@ class TiDbEventDeserializerTest {
     }
 
     private static TiTableInfo table(boolean pkIsHandle, List<TiColumnInfo> columns) {
+        return table(pkIsHandle, columns, List.of());
+    }
+
+    private static TiTableInfo table(boolean pkIsHandle, List<TiColumnInfo> columns, List<TiIndexInfo> indices) {
         return new TiTableInfo(TABLE_ID, CIStr.newCIStr("orders"), "utf8mb4", "utf8mb4_bin", pkIsHandle, columns,
-                List.of(), "", 0, columns.size(), 0, 0, null, null, null, 0, 0, 0, null);
+                indices, "", 0, columns.size(), 0, 0, null, null, null, 0, 0, 0, null);
     }
 
     private static ByteString key(long handle) {
@@ -105,6 +139,12 @@ class TiDbEventDeserializerTest {
     private static ByteString value(long id, String name, String price) throws Exception {
         return ByteString.copyFrom(TableCodec.encodeRow(COLUMNS, new Object[]{id, name, new BigDecimal(price),
                 Timestamp.valueOf("2026-01-02 03:04:05.678")}, true, true));
+    }
+
+    /** Row value of a non-clustered table: the primary key is stored in the value, the key holds _tidb_rowid. */
+    private static ByteString rowValue(long id, String name, String price) throws Exception {
+        return ByteString.copyFrom(TableCodec.encodeRow(COLUMNS, new Object[]{id, name, new BigDecimal(price),
+                Timestamp.valueOf("2026-01-02 03:04:05.678")}, false, true));
     }
 
     private static Cdcpb.Event.Row change(Cdcpb.Event.Row.OpType op, long handle, ByteString value,

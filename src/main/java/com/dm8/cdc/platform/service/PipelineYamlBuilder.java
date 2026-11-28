@@ -192,6 +192,10 @@ public final class PipelineYamlBuilder {
             default:
                 break;
         }
+        if ("starrocks".equals(sinkType) && Set.of("dameng-debezium", "kingbase-debezium").contains(sourceConnector)) {
+            // StarRocks auto-created STRING columns are VARCHAR(1048576) bytes; fail with table/column/key instead.
+            sb.append("  debezium.string-max-bytes: 1048576\n");
+        }
 
         // -------- SINK --------
         sb.append("\nsink:\n");

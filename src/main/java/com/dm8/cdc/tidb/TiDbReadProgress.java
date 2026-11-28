@@ -73,9 +73,12 @@ final class TiDbReadProgress {
             }
             List<RowKey> identities = keys.apply(row).stream().distinct().toList();
             if (identities.isEmpty()) throw new IllegalStateException("TiDB row has no identity at offset " + offset);
+            // One transaction shares one commit TSO and may touch a key several times (DELETE a +
+            // INSERT a, split PK swaps). Only strictly older events are superseded; a same-TSO replay
+            // re-emits the whole transaction, which is idempotent for upsert targets.
             long alreadyDelivered = identities.stream().filter(key -> {
                 BigInteger previous = updates.getOrDefault(key, latest.get(key));
-                return previous != null && row.tso().compareTo(previous) <= 0;
+                return previous != null && row.tso().compareTo(previous) < 0;
             }).count();
             if (alreadyDelivered == identities.size()) continue;
             if (alreadyDelivered != 0) {

@@ -2,6 +2,7 @@ package com.dm8.cdc.platform.store;
 
 import com.dm8.cdc.platform.model.PlatformModels;
 import com.dm8.cdc.platform.service.AuthService;
+import com.dm8.cdc.platform.service.ConnectorTypes;
 import com.dm8.cdc.platform.service.CryptoUtils;
 import com.dm8.cdc.platform.service.DiagnosticService;
 import com.dm8.cdc.platform.service.PipelineYamlBuilder;
@@ -13,8 +14,12 @@ import org.slf4j.LoggerFactory;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -28,7 +33,8 @@ import java.util.UUID;
  * <p>运维说明：
  * <ul>
  *   <li>首次启动时若数据文件不存在，自动初始化默认管理员账号（{@code admin / Admin@2026}）与预置数据源/示例任务。
- *   <li>写入采用「先写 {@code .tmp} 临时文件再原子替换」策略，防止进程异常退出导致配置文件损坏。
+ *   <li>写入采用「先写并同步 {@code .tmp} 临时文件再原子替换」策略；文件系统不支持原子改名或写入失败时报错，绝不退化为直接覆盖。
+ *   <li>数据文件存在但无法解析时拒绝启动且不修改该文件，避免以默认配置覆盖全部数据源、任务与用户。
  *   <li>更新数据源时若前端提交脱敏占位符 {@code ******}，自动保留原存储密码，避免误覆盖。
  *   <li>跨节点迁移请使用版本化脱敏配置导入导出。
  * </ul>
@@ -55,56 +61,67 @@ public class PlatformStore {
     }
 
     private synchronized void loadOrInitialize() {
-        if (storeFile.exists()) {
-            try {
-                this.state = mapper.readValue(storeFile, PlatformModels.PlatformState.class);
-                if (this.state.users == null)
-                    this.state.users = new ArrayList<>();
-                if (this.state.dataSources == null)
-                    this.state.dataSources = new ArrayList<>();
-                if (this.state.tasks == null)
-                    this.state.tasks = new ArrayList<>();
-                boolean migrated = false;
-                for (PlatformModels.DataSourceConfig ds : this.state.dataSources) {
-                    if (ds.password != null && !ds.password.isEmpty()) {
-                        if (CryptoUtils.isEncrypted(ds.password)) {
-                            ds.password = crypto.decrypt(ds.password);
-                        } else {
-                            migrated = true;
-                        }
-                    }
+        if (!storeFile.exists()) {
+            this.state = new PlatformModels.PlatformState();
+            ensureDefaultAdmin();
+            seedDefaultDataSourcesAndSampleTask();
+            persist();
+            return;
+        }
+        PlatformModels.PlatformState loaded;
+        try {
+            loaded = mapper.readValue(storeFile, PlatformModels.PlatformState.class);
+        } catch (IOException e) {
+            throw unreadableStore(e.getMessage(), e);
+        }
+        if (loaded == null) {
+            throw unreadableStore("文件内容为 null", null);
+        }
+        this.state = loaded;
+        if (this.state.users == null)
+            this.state.users = new ArrayList<>();
+        if (this.state.dataSources == null)
+            this.state.dataSources = new ArrayList<>();
+        if (this.state.tasks == null)
+            this.state.tasks = new ArrayList<>();
+        boolean migrated = false;
+        for (PlatformModels.DataSourceConfig ds : this.state.dataSources) {
+            if (ds.password != null && !ds.password.isEmpty()) {
+                if (CryptoUtils.isEncrypted(ds.password)) {
+                    ds.password = crypto.decrypt(ds.password);
+                } else {
+                    migrated = true;
                 }
-                for (PlatformModels.SyncTaskConfig t : this.state.tasks) {
-                    PlatformModels.DataSourceConfig src = findDataSource(t.sourceId);
-                    PlatformModels.DataSourceConfig sink = findDataSource(t.sinkId);
-                    if (src != null && sink != null && t.tables != null && !t.tables.isEmpty()) {
-                        boolean tiDbHandoff = "tidb".equalsIgnoreCase(src.type) && !"tidb-cdc".equals(src.captureEngine);
-                        try {
-                            String masked = tiDbHandoff ? null : PipelineYamlBuilder.buildYaml(src, sink, t, true);
-                            if (!java.util.Objects.equals(masked, t.generatedYaml)) {
-                                t.generatedYaml = masked;
-                                migrated = true;
-                            }
-                        } catch (IllegalArgumentException e) {
-                            // Deprecated or invalid configurations must not block the console; starting
-                            // the task reports the same error to the operator.
-                            LOG.warn("Task {} keeps its stored YAML: {}", t.id, e.getMessage());
-                        }
-                    }
-                }
-                ensureDefaultAdmin();
-                if (migrated) {
-                    persist();
-                }
-                return;
-            } catch (IOException e) {
-                LOG.warn("Failed to read existing store file, initializing defaults: {}", e.getMessage());
             }
         }
-        this.state = new PlatformModels.PlatformState();
+        for (PlatformModels.SyncTaskConfig t : this.state.tasks) {
+            PlatformModels.DataSourceConfig src = findDataSource(t.sourceId);
+            PlatformModels.DataSourceConfig sink = findDataSource(t.sinkId);
+            if (src != null && sink != null && t.tables != null && !t.tables.isEmpty()) {
+                boolean tiDbHandoff = ConnectorTypes.isTiDbHandoffSource(src);
+                try {
+                    String masked = tiDbHandoff ? null : PipelineYamlBuilder.buildYaml(src, sink, t, true);
+                    if (!java.util.Objects.equals(masked, t.generatedYaml)) {
+                        t.generatedYaml = masked;
+                        migrated = true;
+                    }
+                } catch (IllegalArgumentException e) {
+                    // Deprecated or invalid configurations must not block the console; starting
+                    // the task reports the same error to the operator.
+                    LOG.warn("Task {} keeps its stored YAML: {}", t.id, e.getMessage());
+                }
+            }
+        }
         ensureDefaultAdmin();
-        seedDefaultDataSourcesAndSampleTask();
-        persist();
+        if (migrated) {
+            persist();
+        }
+    }
+
+    /** Never fall back to defaults: persisting them would overwrite every data source, task and user. */
+    private IllegalStateException unreadableStore(String reason, Exception cause) {
+        return new IllegalStateException("平台配置文件无法解析，已拒绝启动且未修改该文件: " + storeFile.getAbsolutePath()
+                + "（原因: " + reason + "；请从备份恢复该文件后重启）", cause);
     }
 
     private void ensureDefaultAdmin() {
@@ -172,11 +189,11 @@ public class PlatformStore {
         state.tasks.add(sample);
     }
 
+    /**
+     * Writes the whole state to a synced temp file and atomically replaces the store file. Any failure — including
+     * a file system without atomic rename — leaves the previous file intact and is reported to the caller.
+     */
     private void persist() {
-        persist(false);
-    }
-
-    private void persist(boolean atomicImport) {
         // 落盘前对副本中的数据源密码执行 AES-256-GCM 加密，内存中保持明文供运行时连接
         PlatformModels.PlatformState toSave = new PlatformModels.PlatformState();
         toSave.users = this.state.users;
@@ -199,23 +216,25 @@ public class PlatformStore {
             copy.updatedAt = ds.updatedAt;
             toSave.dataSources.add(copy);
         }
+        Path tmp = new File(storeFile.getParentFile(), storeFile.getName() + ".tmp").toPath();
         try {
-            File tmp = new File(storeFile.getParentFile(), storeFile.getName() + ".tmp");
-            mapper.writeValue(tmp, toSave);
-            Files.move(
-                    tmp.toPath(),
-                    storeFile.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE);
+            ByteBuffer json = ByteBuffer.wrap(mapper.writeValueAsBytes(toSave));
+            try (FileChannel channel = FileChannel.open(tmp, StandardOpenOption.CREATE,
+                    StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+                while (json.hasRemaining()) {
+                    channel.write(json);
+                }
+                channel.force(true);
+            }
+            Files.move(tmp, storeFile.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException e) {
-            if (atomicImport) {
-                throw new IllegalStateException("无法原子保存导入配置", e);
-            }
             try {
-                mapper.writeValue(storeFile, toSave);
-            } catch (IOException fallback) {
-                LOG.error("Failed to persist platform store", fallback);
+                Files.deleteIfExists(tmp);
+            } catch (IOException cleanup) {
+                e.addSuppressed(cleanup);
             }
+            LOG.error("Failed to persist platform store {}", storeFile, e);
+            throw new IllegalStateException("无法原子保存平台配置文件 " + storeFile.getName() + "：" + e.getMessage(), e);
         }
     }
 
@@ -239,6 +258,11 @@ public class PlatformStore {
         return new ConfigBackup(1, sources, tasks);
     }
 
+    /**
+     * Imports a backup as new data sources and tasks. DM sources on the deprecated LogMiner capture are kept
+     * (connection settings still validated) and their tasks get no YAML, exactly as when they are loaded; starting
+     * such a task reports the deprecation. {@code deprecatedDataSources} counts them.
+     */
     public synchronized Map<String, Integer> importConfig(ConfigBackup backup) {
         if (backup == null || backup.version() != 1 || backup.dataSources() == null || backup.tasks() == null) {
             throw new IllegalArgumentException("不支持的配置备份格式");
@@ -247,11 +271,19 @@ public class PlatformStore {
         var importedTasks = new ArrayList<PlatformModels.SyncTaskConfig>();
         var taskIds = new HashSet<String>();
         long now = System.currentTimeMillis();
+        int deprecated = 0;
         for (var source : backup.dataSources()) {
             if (source == null || source.id == null || source.id.isBlank() || ids.containsKey(source.id)) {
                 throw new IllegalArgumentException("数据源 ID 缺失或重复");
             }
-            DiagnosticService.validateDataSourceConfig(source);
+            if (ConnectorTypes.isDeprecatedDamengSource(source)) {
+                DiagnosticService.validateConnectionSettings(source);
+                LOG.warn("Imported data source {} uses the deprecated DM LogMiner capture; switch it to Debezium "
+                        + "before starting its tasks", source.name);
+                deprecated++;
+            } else {
+                DiagnosticService.validateDataSourceConfig(source);
+            }
             String oldId = source.id;
             source.id = "ds-" + UUID.randomUUID();
             source.password = "";
@@ -271,8 +303,9 @@ public class PlatformStore {
             task.createdAt = now;
             task.updatedAt = now;
             task.tiDbHandoff = null;
-            task.generatedYaml = "tidb".equalsIgnoreCase(source.type) ? null
-                    : PipelineYamlBuilder.buildYaml(source, sink, task, true);
+            task.generatedYaml = ConnectorTypes.isTiDbHandoffSource(source)
+                    || ConnectorTypes.isDeprecatedDamengSource(source)
+                    ? null : PipelineYamlBuilder.buildYaml(source, sink, task, true);
             importedTasks.add(task);
         }
         var previous = state;
@@ -284,12 +317,12 @@ public class PlatformStore {
         next.tasks.addAll(importedTasks);
         state = next;
         try {
-            persist(true);
+            persist();
         } catch (RuntimeException e) {
             state = previous;
             throw e;
         }
-        return Map.of("dataSources", ids.size(), "tasks", importedTasks.size());
+        return Map.of("dataSources", ids.size(), "tasks", importedTasks.size(), "deprecatedDataSources", deprecated);
     }
 
     // ---- Users ----
@@ -397,7 +430,7 @@ public class PlatformStore {
         }
         current.tiDbHandoff = handoff;
         try {
-            persist(true);
+            persist();
         } catch (IllegalStateException e) {
             current.tiDbHandoff = previous;
             throw new IllegalStateException("无法保存 TiDB 全量交接状态", e);
@@ -420,7 +453,7 @@ public class PlatformStore {
         PlatformModels.DataSourceConfig src = findDataSource(task.sourceId);
         PlatformModels.DataSourceConfig sink = findDataSource(task.sinkId);
         if (src != null && sink != null && task.tables != null && !task.tables.isEmpty()) {
-            task.generatedYaml = "tidb".equalsIgnoreCase(src.type) ? null
+            task.generatedYaml = ConnectorTypes.isTiDbHandoffSource(src) ? null
                     : PipelineYamlBuilder.buildYaml(src, sink, task, true);
         }
         state.tasks.removeIf(x -> x.id.equals(task.id));

@@ -28,7 +28,6 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 
@@ -69,7 +68,7 @@ public class CdcWebServer {
         this.auditLog = new AuditLog(dataDir.toPath().resolve("audit.jsonl"));
         this.authService = new AuthService(store);
         this.diagnosticService = new DiagnosticService();
-        this.taskRunnerService = new TaskRunnerService(store, diagnosticService);
+        this.taskRunnerService = new TaskRunnerService(store, diagnosticService, dataDir.toPath().resolve("checkpoints"));
         this.mapper = new ObjectMapper()
                 .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
     }
@@ -150,7 +149,11 @@ public class CdcWebServer {
                 return;
             }
             if ("GET".equals(method) && "/api/auth/captcha".equals(path)) {
-                sendJson(ex, 200, authService.generateCaptcha());
+                try {
+                    sendJson(ex, 200, authService.generateCaptcha(ex.getRemoteAddress().getAddress().getHostAddress()));
+                } catch (AuthService.ThrottledException e) {
+                    sendJson(ex, 429, Map.of("error", e.getMessage()));
+                }
                 return;
             }
             if ("POST".equals(method) && "/api/auth/login".equals(path)) {
@@ -162,7 +165,14 @@ public class CdcWebServer {
                     sendJson(ex, 400, Map.of("error", "验证码错误或已过期，请重新计算"));
                     return;
                 }
-                AuthService.SessionInfo session = authService.login(body.get("username"), body.get("password"));
+                AuthService.SessionInfo session;
+                try {
+                    session = authService.login(body.get("username"), body.get("password"),
+                            ex.getRemoteAddress().getAddress().getHostAddress());
+                } catch (AuthService.ThrottledException e) {
+                    sendJson(ex, 429, Map.of("error", e.getMessage()));
+                    return;
+                }
                 if (session == null) {
                     sendJson(ex, 401, Map.of("error", "用户名或密码错误"));
                     return;
@@ -198,7 +208,8 @@ public class CdcWebServer {
                     auditResource = path + "/export";
                     var exportFile = Files.createTempFile("cdc-audit-", ".json");
                     try {
-                        auditLog.export(query.get("username"), from, to, exportFile);
+                        long skipped = auditLog.export(query.get("username"), from, to, exportFile);
+                        ex.getResponseHeaders().set("X-Audit-Skipped-Lines", String.valueOf(skipped));
                         ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=audit.json");
                         ex.getResponseHeaders().set("Content-Type", "application/json; charset=utf-8");
                         ex.getResponseHeaders().set("Cache-Control", "no-store");
@@ -211,7 +222,10 @@ public class CdcWebServer {
                         Files.deleteIfExists(exportFile);
                     }
                 } else {
-                    sendJson(ex, 200, auditLog.query(query.get("username"), from, to, 500));
+                    var result = auditLog.query(query.get("username"), from, to, 500);
+                    // The body stays the entry array the console reads; unreadable lines are reported in a header.
+                    ex.getResponseHeaders().set("X-Audit-Skipped-Lines", String.valueOf(result.skippedLines()));
+                    sendJson(ex, 200, result.entries());
                 }
                 return;
             }
@@ -354,7 +368,13 @@ public class CdcWebServer {
                     PlatformModels.DataSourceConfig ds = readJson(ex, PlatformModels.DataSourceConfig.class);
                     ds.id = dsId;
                     DiagnosticService.validateDataSourceConfig(ds);
-                    sendJson(ex, 200, maskDataSource(store.saveDataSource(ds)));
+                    var saved = store.saveDataSource(ds);
+                    for (var task : store.listTasks()) {
+                        if (dsId.equals(task.sourceId) || dsId.equals(task.sinkId)) {
+                            taskRunnerService.reconcilePosition(task.id);
+                        }
+                    }
+                    sendJson(ex, 200, maskDataSource(saved));
                     return;
                 }
                 if (parts.length == 1 && "DELETE".equals(method)) {
@@ -413,7 +433,10 @@ public class CdcWebServer {
             }
             if ("POST".equals(method) && "/api/tasks".equals(path)) {
                 PlatformModels.SyncTaskConfig t = readJson(ex, PlatformModels.SyncTaskConfig.class);
+                TaskRunnerService.authorizeRemoteCluster(session.role, t,
+                        t.id == null || t.id.isBlank() ? null : store.findTask(t.id));
                 var saved = store.saveTask(t);
+                taskRunnerService.reconcilePosition(saved.id);
                 auditResource = "/api/tasks/" + saved.id;
                 sendJson(ex, 200, enrichTask(saved));
                 return;
@@ -434,13 +457,20 @@ public class CdcWebServer {
                 if (parts.length == 1 && "PUT".equals(method)) {
                     PlatformModels.SyncTaskConfig t = readJson(ex, PlatformModels.SyncTaskConfig.class);
                     t.id = taskId;
-                    sendJson(ex, 200, enrichTask(store.saveTask(t)));
+                    TaskRunnerService.authorizeRemoteCluster(session.role, t, store.findTask(taskId));
+                    var saved = store.saveTask(t);
+                    taskRunnerService.reconcilePosition(saved.id);
+                    sendJson(ex, 200, enrichTask(saved));
                     return;
                 }
                 if (parts.length == 1 && "DELETE".equals(method)) {
                     requireAdmin(session);
                     taskRunnerService.removeTask(taskId);
-                    sendJson(ex, 200, Map.of("deleted", store.deleteTask(taskId)));
+                    boolean deleted = store.deleteTask(taskId);
+                    if (deleted) {
+                        taskRunnerService.discardPosition(taskId);
+                    }
+                    sendJson(ex, 200, Map.of("deleted", deleted));
                     return;
                 }
                 if (parts.length == 3 && "tidb-handoff".equals(parts[1]) && "POST".equals(method)) {
@@ -477,15 +507,28 @@ public class CdcWebServer {
                         }
                         default -> throw new IllegalArgumentException("未知的 TiDB 交接操作");
                     }
-                    sendJson(ex, 200, enrichTask(store.saveTiDbHandoff(task, previousHandoff, handoff, source, sink, kafka)));
+                    var savedHandoff = store.saveTiDbHandoff(task, previousHandoff, handoff, source, sink, kafka);
+                    taskRunnerService.reconcilePosition(savedHandoff.id);
+                    sendJson(ex, 200, enrichTask(savedHandoff));
                     return;
                 }
                 if (parts.length == 2 && "start".equals(parts[1]) && "POST".equals(method)) {
+                    var task = requireTask(taskId);
+                    if (TaskRunnerService.remoteCluster(task) != null) {
+                        requireAdmin(session);
+                    }
                     sendJson(ex, 200, taskRunnerService.startTask(taskId));
                     return;
                 }
                 if (parts.length == 2 && "stop".equals(parts[1]) && "POST".equals(method)) {
                     sendJson(ex, 200, taskRunnerService.stopTask(taskId));
+                    return;
+                }
+                if (parts.length == 2 && "reset-position".equals(parts[1]) && "POST".equals(method)) {
+                    requireAdmin(session);
+                    var task = requireTask(taskId);
+                    taskRunnerService.discardPosition(task.id);
+                    sendJson(ex, 200, enrichTask(task));
                     return;
                 }
                 if (parts.length == 2 && "POST".equals(method)
@@ -508,7 +551,7 @@ public class CdcWebServer {
                                     if (!task.sinkId.equals(candidate.sinkId)) continue;
                                     String status = String.valueOf(
                                             taskRunnerService.getRuntimeStatus(candidate.id).get("status"));
-                                    if (Set.of("STARTING", "RUNNING", "STOPPING").contains(status)) {
+                                    if (TaskRunnerService.isActive(status)) {
                                         throw new IllegalArgumentException("请先确认写入该目标数据源的同步作业已停止");
                                     }
                                 }
@@ -539,6 +582,7 @@ public class CdcWebServer {
                     PlatformModels.SyncTaskConfig cloned = cloneTaskForCity(template, body);
                     requireDataSource(cloned.sourceId);
                     requireDataSource(cloned.sinkId);
+                    TaskRunnerService.authorizeRemoteCluster(session.role, cloned, null);
                     var saved = store.saveTask(cloned);
                     auditResource = path + " -> /api/tasks/" + saved.id;
                     sendJson(ex, 200, enrichTask(saved));

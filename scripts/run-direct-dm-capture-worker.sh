@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
+# Java on Windows (Git Bash/MSYS) needs native paths and ';' between classpath entries.
+sep=':'
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) sep=';'; root="$(cygpath -m "$root")" ;;
+esac
 if [[ $# -ne 1 ]]; then
     echo 'Usage: run-direct-dm-capture-worker.sh <connector.properties>' >&2
     exit 2
@@ -14,9 +19,27 @@ if [[ "$(git hash-object "$connector")" != 8badea63fbe9cfd184e03f6b6ec7f83e16501
     echo 'Unexpected RestCloud DM connector hash' >&2
     exit 1
 fi
-classes="$runtime/worker-classes"
-mkdir -p "$classes"
-classpath="$connector:$runtime/dependencies/*"
-javac -cp "$classpath" -d "$classes" "$root/tools/dm-debezium/DirectCaptureWorker.java" "$root/tools/dm-debezium/DamengLobLookup.java"
-java -cp "$classpath" "$root/tools/dm-debezium/RestCloudCompatibility.java" "$connector" "$classes"
-exec java "-Dorg.slf4j.simpleLogger.log.io.debezium.connector.dm=${CDC_DM_DEBEZIUM_LOG_LEVEL:-info}" -cp "$classes:$classpath" DirectCaptureWorker "$1"
+classpath="$connector${sep}$runtime/dependencies/*"
+tools="$root/tools/dm-debezium"
+sources=("$tools/DirectCaptureWorker.java" "$tools/DamengLobLookup.java" "$tools/SchemaHistoryState.java")
+# Compile once per content: worker sources, the patcher, the connector JAR and the JDK. The directory is
+# built privately and renamed into place, so concurrent launches never load a partial class.
+key="$({ sha256sum "${sources[@]}" "$tools/RestCloudCompatibility.java" "$connector" | cut -d' ' -f1; javac -version 2>&1; } | sha256sum | cut -c1-32)"
+classes="$runtime/worker-classes-dm-$key"
+if [[ ! -d "$classes" ]]; then
+    staging="$(mktemp -d "$runtime/.worker-classes-dm-$key.XXXXXX")"
+    trap 'rm -rf "$staging"' EXIT
+    javac -cp "$classpath" -d "$staging" "${sources[@]}"
+    java -cp "$classpath" "$tools/RestCloudCompatibility.java" "$connector" "$staging"
+    # Another launch may have published the same content first; its directory is equivalent.
+    # GNU mv -T renames atomically and refuses to nest; BSD mv lacks -T, so fall back to a plain
+    # rename only while the destination is still absent.
+    mv -T "$staging" "$classes" 2>/dev/null || { [[ ! -e "$classes" ]] && mv "$staging" "$classes"; } || true
+    rm -rf "$staging"
+    trap - EXIT
+fi
+if [[ ! -f "$classes/DirectCaptureWorker.class" ]]; then
+    echo "Compiled DM capture worker classes are missing from $classes" >&2
+    exit 1
+fi
+exec java "-Dorg.slf4j.simpleLogger.log.io.debezium.connector.dm=${CDC_DM_DEBEZIUM_LOG_LEVEL:-info}" -cp "$classes${sep}$classpath" DirectCaptureWorker "$1"

@@ -5,7 +5,7 @@ import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
 import java.util.Set;
 
 /** Connector families whose platform behaviour differs from JDBC databases. */
-final class ConnectorTypes {
+public final class ConnectorTypes {
     private ConnectorTypes() {}
 
     /** Official pipeline sinks without a JDBC namespace, dead-letter files, preview or parity checks. */
@@ -22,5 +22,20 @@ final class ConnectorTypes {
 
     static boolean isTiDbCdc(DataSourceConfig source) {
         return "tidb".equalsIgnoreCase(source.type) && TIDB_CDC_ENGINE.equals(source.captureEngine);
+    }
+
+    /**
+     * TiDB sources replicated through a TiCDC → Kafka handoff. Their YAML depends on a confirmed handoff, so
+     * save, import and load all store none; {@code tidb-cdc} sources get a regular YAML.
+     */
+    public static boolean isTiDbHandoffSource(DataSourceConfig source) {
+        return "tidb".equalsIgnoreCase(source.type) && !isTiDbCdc(source);
+    }
+
+    /** DM sources still on the removed self-built LogMiner capture (explicit {@code logminer} or legacy blank engine). */
+    public static boolean isDeprecatedDamengSource(DataSourceConfig source) {
+        return "dameng".equalsIgnoreCase(source.type)
+                && (source.captureEngine == null || source.captureEngine.isBlank()
+                        || "logminer".equals(source.captureEngine));
     }
 }

@@ -1,6 +1,9 @@
 package com.dm8.cdc.connector.debezium;
 
 import com.dm8.cdc.connector.factory.DamengDataSourceFactory;
+import com.dm8.cdc.connector.schema.DamengSchemaResolver;
+import com.dm8.cdc.connector.schema.DamengTypeMapper;
+import com.dm8.cdc.connector.source.DamengMetadataAccessor;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.schema.Schema;
@@ -10,6 +13,8 @@ import org.apache.flink.cdc.common.source.MetadataAccessor;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -53,12 +58,29 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
             case "latest-offset" -> "schema_only";
             default -> throw new IllegalArgumentException("DM8 Debezium 只支持 initial 或 latest-offset");
         };
-        var metadata = standard.openMetadataSource(context).getMetadataAccessor();
+        long stringMaxBytes = config.get(DEBEZIUM_STRING_MAX_BYTES);
+        if (stringMaxBytes < 0) throw new IllegalArgumentException("debezium.string-max-bytes 不能为负数");
+        var sourceConfig = standard.sourceConfig(context);
+        var metadata = new DamengMetadataAccessor(sourceConfig);
+        var resolver = new DamengSchemaResolver(sourceConfig);
         var schemas = new LinkedHashMap<TableId, Schema>();
-        for (var table : metadata.listTables(config.get(DATABASE_NAME), null)) {
-            var schema = metadata.getTableSchema(table);
-            if (schema.primaryKeys().isEmpty()) throw new IllegalArgumentException("请选择带主键的 DM8 表: " + table);
-            schemas.put(table, schema);
+        try (var connection = resolver.openConnection()) {
+            for (var table : resolver.listMatchedTables(connection)) {
+                var schema = resolver.loadTableSchema(connection, table);
+                if (schema.primaryKeys().isEmpty()) throw new IllegalArgumentException("请选择带主键的 DM8 表: " + table);
+                var unsupported = new ArrayList<String>();
+                resolver.loadColumnTypes(connection, table).forEach((column, type) -> {
+                    if (!DamengTypeMapper.isDebeziumSupported(type)) unsupported.add(column + "（" + type + "）");
+                });
+                if (!unsupported.isEmpty()) {
+                    throw new IllegalArgumentException("DM8 Debezium 不支持表 " + table + " 的列类型: "
+                            + String.join(", ", unsupported) + "。请取消选择该表");
+                }
+                DamengDebeziumProjection.requireSupported(table, schema);
+                schemas.put(table, schema);
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("无法读取 DM8 源表结构", e);
         }
         if (schemas.isEmpty()) throw new IllegalArgumentException("DM8 Debezium 未匹配到源表");
 
@@ -75,7 +97,7 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
         settings.put("snapshot.mode", mode);
         settings.put("table.include.list", schemas.keySet().stream().map(LocalDamengDebeziumAdapter::capturePattern).collect(Collectors.joining(",")));
         settings.put("database.history.store.only.captured.tables.ddl", "true");
-        var source = new DirectDamengSource(settings, schemas, worker.toString());
+        var source = new DirectDamengSource(settings, schemas, worker.toString(), stringMaxBytes);
         return new DataSource() {
             @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
             @Override public MetadataAccessor getMetadataAccessor() { return metadata; }

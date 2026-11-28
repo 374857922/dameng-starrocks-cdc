@@ -13,6 +13,7 @@ import org.apache.flink.core.io.SimpleVersionedSerializer;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -22,6 +23,7 @@ import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.time.Duration;
 import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 
@@ -29,25 +31,63 @@ import java.util.concurrent.CompletableFuture;
 final class DirectDamengSource implements Source<Event, DirectDamengSource.Split, DirectDamengSource.Assignment>,
         ResultTypeQueryable<Event> {
     private static final long serialVersionUID = 1L;
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DirectDamengSource.class);
     private static final ObjectMapper JSON = new ObjectMapper();
     private final Map<String, String> settings;
     private final Map<TableId, Schema> schemas;
     private final String launcher;
     private final String identity;
+    private final long stringMaxBytes;
+
+    /** Settings that name the capture target; a checkpoint is valid only for the same values. */
+    private static final List<String> TARGET_SETTINGS = List.of("capture.connector", "name",
+            "database.server.name", "database.hostname", "database.port", "database.dbname", "database.url",
+            "slot.name", "plugin.name");
 
     DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, String launcher) {
+        this(settings, schemas, launcher, 0);
+    }
+
+    DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, String launcher,
+                       long stringMaxBytes) {
+        if (stringMaxBytes < 0) throw new IllegalArgumentException("debezium.string-max-bytes must not be negative");
         this.settings = Map.copyOf(settings);
         this.schemas = Map.copyOf(schemas);
         this.launcher = launcher;
-        var fingerprint = new java.util.TreeMap<>(settings);
-        fingerprint.remove("database.password");
-        for (var entry : schemas.entrySet()) {
-            fingerprint.put("schema:" + entry.getKey().identifier(), entry.getValue().toString());
+        this.stringMaxBytes = stringMaxBytes;
+        // Identity = connector + connection target + captured tables. Column structure is not part of
+        // it: the checkpointed projection state and Debezium history carry it, so comments or DDL do
+        // not invalidate a restored checkpoint.
+        var fingerprint = new java.util.TreeMap<String, String>();
+        for (String key : TARGET_SETTINGS) {
+            if (settings.containsKey(key)) fingerprint.put(key, settings.get(key));
         }
+        fingerprint.put("tables", schemas.keySet().stream().map(TableId::identifier).sorted().toList().toString());
         this.identity = sha256(fingerprint.toString().getBytes(StandardCharsets.UTF_8));
     }
 
-    record Split(String splitId, DirectCaptureProtocol.Position position) implements SourceSplit {}
+    String identity() {
+        return identity;
+    }
+
+    /** A fresh projection from the catalog schemas, or the one checkpointed with the position. */
+    DamengDebeziumProjection newProjection(String state) {
+        boolean kingbase = "kingbase".equals(settings.get("capture.connector"));
+        if (state == null) return new DamengDebeziumProjection(schemas, kingbase, stringMaxBytes);
+        DamengDebeziumProjection projection;
+        try {
+            projection = DamengDebeziumProjection.restore(state, kingbase, stringMaxBytes);
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot restore DM8 Debezium projection state from checkpoint", e);
+        }
+        if (!projection.tableIds().equals(schemas.keySet())) {
+            throw new IllegalStateException("DM8 Debezium checkpoint tables do not match source configuration");
+        }
+        return projection;
+    }
+
+    /** {@code projection} is the projection state captured at the same BatchEnd as {@code position}. */
+    record Split(String splitId, DirectCaptureProtocol.Position position, String projection) implements SourceSplit {}
     record Assignment(Split pending) {}
 
     @Override public Boundedness getBoundedness() { return Boundedness.CONTINUOUS_UNBOUNDED; }
@@ -62,7 +102,7 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
 
     @Override
     public SplitEnumerator<Split, Assignment> createEnumerator(SplitEnumeratorContext<Split> context) {
-        return restoreEnumerator(context, new Assignment(new Split(identity, null)));
+        return restoreEnumerator(context, new Assignment(new Split(identity, null, null)));
     }
 
     @Override
@@ -93,10 +133,12 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
 
     @Override public SimpleVersionedSerializer<Split> getSplitSerializer() {
         return new SimpleVersionedSerializer<>() {
-            @Override public int getVersion() { return 1; }
+            // Version 2 adds the projection state; version 1 splits also predate the current identity.
+            @Override public int getVersion() { return 2; }
             @Override public byte[] serialize(Split split) throws IOException { return JSON.writeValueAsBytes(split); }
             @Override public Split deserialize(int version, byte[] bytes) throws IOException {
-                if (version != 1) throw new IOException("Unsupported DM8 Debezium split version");
+                if (version != 2) throw new IOException("Unsupported DM8 Debezium split version " + version
+                        + "; restart the task without its old checkpoint");
                 return JSON.readValue(bytes, Split.class);
             }
         };
@@ -118,9 +160,11 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
 
     private final class Reader implements SourceReader<Event, Split> {
         private final CompletableFuture<Void> assigned = new CompletableFuture<>();
-        private final DamengDebeziumProjection projection = new DamengDebeziumProjection(
-                schemas, "kingbase".equals(settings.get("capture.connector")));
-        private final ArrayDeque<Event> initialSchemas = new ArrayDeque<>(projection.schemas());
+        private final boolean kingbase = "kingbase".equals(settings.get("capture.connector"));
+        private DamengDebeziumProjection projection;
+        private final ArrayDeque<Event> initialSchemas = new ArrayDeque<>();
+        /** Projection state at the last delivered BatchEnd, checkpointed with that BatchEnd's position. */
+        private String projectionAtBatchEnd;
         private Split split;
         private volatile DirectCaptureSession session;
         private Path scratch;
@@ -139,6 +183,8 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
                 throw new IllegalStateException("DM8 Debezium checkpoint does not match source configuration");
             }
             split = splits.get(0);
+            projection = newProjection(split.projection());
+            initialSchemas.addAll(projection.schemas());
             assigned.complete(null);
         }
 
@@ -157,12 +203,21 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
                 progress.phase(phase.phase());
             }
             session.markDelivered(frame);
+            if (frame instanceof DirectCaptureProtocol.BatchEnd) projectionAtBatchEnd = projection.snapshotState();
             return InputStatus.MORE_AVAILABLE;
         }
 
         private void open() throws IOException {
-            scratch = Files.createTempDirectory("dm8-capture-", PosixFilePermissions.asFileAttribute(
-                    PosixFilePermissions.fromString("rwx------")));
+            Path root = Path.of(System.getProperty("java.io.tmpdir"));
+            removeStaleScratch(root);
+            // The scratch directory holds connector.properties with the database password until the worker
+            // has loaded it and deleted it. POSIX file systems get an owner-only mode; on Windows the per-user
+            // %TEMP% ACL already restricts it. The name carries this JVM's pid for stale-directory cleanup.
+            String prefix = SCRATCH_PREFIX + ProcessHandle.current().pid() + "-";
+            scratch = FileSystems.getDefault().supportedFileAttributeViews().contains("posix")
+                    ? Files.createTempDirectory(root, prefix, PosixFilePermissions.asFileAttribute(
+                            PosixFilePermissions.fromString("rwx------")))
+                    : Files.createTempDirectory(root, prefix);
             Path history = scratch.resolve("schema-history.jsonl");
             var properties = new Properties();
             settings.forEach(properties::setProperty);
@@ -185,13 +240,13 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             }
             Process worker = new ProcessBuilder("bash", launcher, config.toString())
                     .redirectError(ProcessBuilder.Redirect.INHERIT).start();
-            session = new DirectCaptureSession(worker, 512, 16 * 1024 * 1024);
+            session = new DirectCaptureSession(worker, kingbase, 512, 16 * 1024 * 1024);
         }
 
         @Override public List<Split> snapshotState(long id) {
             if (split == null) return List.of();
             var position = session == null ? null : session.snapshot(id);
-            if (position != null) split = new Split(identity, position);
+            if (position != null) split = new Split(identity, position, projectionAtBatchEnd);
             return List.of(split);
         }
 
@@ -219,12 +274,52 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             try {
                 if (session != null) session.close();
             } finally {
-                if (scratch != null) {
-                    try (var files = Files.walk(scratch)) {
-                        for (var file : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(file);
-                    }
+                if (scratch != null) deleteTree(scratch);
+            }
+        }
+    }
+
+    static final String SCRATCH_PREFIX = "dm8-capture-";
+    static final Duration STALE_SCRATCH_AGE = Duration.ofHours(1);
+
+    /**
+     * Removes scratch directories left by a killed JVM. A directory is stale when it is older than
+     * {@link #STALE_SCRATCH_AGE} and its owning JVM (pid in the name) is gone or unknown (older layout).
+     */
+    static void removeStaleScratch(Path root) throws IOException {
+        if (!Files.isDirectory(root)) return;
+        var cutoff = java.time.Instant.now().minus(STALE_SCRATCH_AGE);
+        try (var entries = Files.newDirectoryStream(root, SCRATCH_PREFIX + "*")) {
+            for (Path entry : entries) {
+                if (!Files.isDirectory(entry, java.nio.file.LinkOption.NOFOLLOW_LINKS)) continue;
+                if (!Files.getLastModifiedTime(entry).toInstant().isBefore(cutoff)) continue;
+                if (ownerAlive(entry.getFileName().toString())) continue;
+                try {
+                    deleteTree(entry);
+                } catch (IOException e) {
+                    // Another process may still hold a file open; the next reader start retries.
+                    LOG.warn("Cannot remove stale DM8 capture scratch directory {}", entry, e);
                 }
             }
+        }
+    }
+
+    private static boolean ownerAlive(String name) {
+        String rest = name.substring(SCRATCH_PREFIX.length());
+        int dash = rest.indexOf('-');
+        if (dash <= 0) return false;
+        try {
+            long pid = Long.parseLong(rest.substring(0, dash));
+            return ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static void deleteTree(Path directory) throws IOException {
+        if (!Files.exists(directory, java.nio.file.LinkOption.NOFOLLOW_LINKS)) return;
+        try (var files = Files.walk(directory)) {
+            for (var file : files.sorted(Comparator.reverseOrder()).toList()) Files.deleteIfExists(file);
         }
     }
 

@@ -10,7 +10,15 @@ import java.io.Writer;
 import java.util.NavigableMap;
 import java.util.TreeMap;
 
-/** Consumer side of the local, single-batch capture protocol. */
+/**
+ * Consumer side of the local capture protocol.
+ *
+ * <p>Every checkpoint stores the position of the last BatchEnd delivered before its barrier, so recovery
+ * replays at least everything after it. DM does not wait for checkpoints: its worker keeps offsets only
+ * in memory and always restarts from the Flink checkpoint, so it streams batch after batch. Kingbase must
+ * confirm its replication slot only after the checkpoint holding the batch completes; its worker blocks
+ * after each batch until this side writes {@code checkpoint <batch>} to its control pipe.
+ */
 final class DirectCaptureProtocol {
     private static final ObjectMapper JSON = new ObjectMapper().enable(
             DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
@@ -27,15 +35,19 @@ final class DirectCaptureProtocol {
 
     private final BufferedReader workerOutput;
     private final Writer workerInput;
+    private final boolean acknowledgeCheckpoints;
     private final NavigableMap<Long, Long> snapshots = new TreeMap<>();
-    private long previousBatch;
+    /** Reader thread only: the worker sends the history only when it changed. */
+    private String lastHistory;
+    private long lastBatch;
     private long openBatch;
-    private long deliveredBatch;
+    private boolean awaitingAcknowledgement;
     private Position deliveredPosition;
 
-    DirectCaptureProtocol(BufferedReader workerOutput, Writer workerInput) {
+    DirectCaptureProtocol(BufferedReader workerOutput, Writer workerInput, boolean acknowledgeCheckpoints) {
         this.workerOutput = workerOutput;
         this.workerInput = workerInput;
+        this.acknowledgeCheckpoints = acknowledgeCheckpoints;
     }
 
     /**
@@ -62,7 +74,7 @@ final class DirectCaptureProtocol {
         return new WireFrame(parse(text), bytes);
     }
 
-    private static Frame parse(String line) throws IOException {
+    private Frame parse(String line) throws IOException {
         try {
             var node = JSON.readTree(line);
             if (node != null && node.isObject() && "phase".equals(node.path("type").asText())) {
@@ -80,8 +92,15 @@ final class DirectCaptureProtocol {
             return switch (node.path("type").asText()) {
                 case "event" -> new Change(id, text(node, "destination", false),
                         text(node, "key", true), text(node, "value", true));
-                case "batch-end" -> new BatchEnd(id, new Position(
-                        objectJson(node, "sourcePartition"), objectJson(node, "sourceOffset"), text(node, "schemaHistory", false)));
+                case "batch-end" -> {
+                    if (node.has("schemaHistory")) {
+                        lastHistory = text(node, "schemaHistory", false);
+                    } else if (lastHistory == null) {
+                        throw new IOException("First DM8 capture batch has no schema history");
+                    }
+                    yield new BatchEnd(id, new Position(
+                            objectJson(node, "sourcePartition"), objectJson(node, "sourceOffset"), lastHistory));
+                }
                 default -> throw new IOException("Unknown DM8 capture frame type");
             };
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
@@ -107,26 +126,29 @@ final class DirectCaptureProtocol {
         return value.textValue();
     }
 
-    /** Called by the mailbox after successfully handing this frame's events to Flink. */
+    /**
+     * Called by the mailbox after successfully handing this frame's events to Flink. A batch may end
+     * without events when the worker dropped all of them; its BatchEnd still advances the position.
+     */
     void markDelivered(Frame frame) throws IOException {
         if (frame instanceof Phase) return;
-        if (deliveredBatch != 0 || frame.batch() <= previousBatch
-                || (openBatch != 0 && frame.batch() != openBatch)) {
-            throw new IOException("Unexpected DM8 capture batch " + frame.batch());
-        }
+        long batch = frame.batch();
+        boolean expected = openBatch != 0 ? batch == openBatch
+                : batch > lastBatch && !awaitingAcknowledgement;
+        if (!expected) throw new IOException("Unexpected DM8 capture batch " + batch);
         if (frame instanceof Change) {
-            openBatch = frame.batch();
-        } else if (openBatch == 0) {
-            throw new IOException("DM8 capture batch ended before its first event");
+            openBatch = batch;
         } else {
-            deliveredBatch = openBatch;
-            deliveredPosition = ((BatchEnd) frame).position();
             openBatch = 0;
+            lastBatch = batch;
+            deliveredPosition = ((BatchEnd) frame).position();
+            awaitingAcknowledgement = acknowledgeCheckpoints;
         }
     }
 
+    /** The position of the last BatchEnd delivered before this checkpoint's barrier. */
     Position snapshot(long checkpointId) {
-        if (deliveredBatch != 0) snapshots.put(checkpointId, deliveredBatch);
+        if (deliveredPosition != null) snapshots.put(checkpointId, lastBatch);
         return deliveredPosition;
     }
 
@@ -134,15 +156,16 @@ final class DirectCaptureProtocol {
         snapshots.remove(checkpointId);
     }
 
+    /** Returns whether the completed checkpoint holds a capture position. */
     boolean notifyCompleted(long checkpointId) throws IOException {
         Long batch = snapshots.get(checkpointId);
         snapshots.headMap(checkpointId, true).clear();
-        if (batch == null || batch != deliveredBatch) return false;
+        if (batch == null) return false;
+        if (!acknowledgeCheckpoints) return true;
+        if (!awaitingAcknowledgement || batch != lastBatch) return false;
         workerInput.write("checkpoint " + batch + "\n");
         workerInput.flush();
-        previousBatch = batch;
-        deliveredBatch = 0;
-        snapshots.values().removeIf(value -> value.equals(batch));
+        awaitingAcknowledgement = false;
         return true;
     }
 }

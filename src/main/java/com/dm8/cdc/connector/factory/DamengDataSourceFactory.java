@@ -56,6 +56,7 @@ public class DamengDataSourceFactory implements DataSourceFactory {
         optional.add(DamengDataSourceOptions.SNAPSHOT_CHUNK_SLEEP_MS);
         optional.add(DamengDataSourceOptions.SCHEMA_CHANGE_ENABLED);
         optional.add(DamengDataSourceOptions.SERVER_TIME_ZONE);
+        optional.add(DamengDataSourceOptions.DEBEZIUM_STRING_MAX_BYTES);
         return optional;
     }
 
@@ -70,10 +71,15 @@ public class DamengDataSourceFactory implements DataSourceFactory {
 
     /** Builds the JDBC-backed source used only for table discovery and schemas. */
     public DamengDataSource openMetadataSource(Context context) {
+        return new DamengDataSource(sourceConfig(context));
+    }
+
+    /** Validates the options and returns the JDBC connection settings. */
+    public DamengSourceConfig sourceConfig(Context context) {
         FactoryHelper.createFactoryHelper(this, context).validate();
         Configuration cfg = context.getFactoryConfiguration();
 
-        DamengSourceConfig sourceConfig = new DamengSourceConfig(
+        return new DamengSourceConfig(
                 cfg.get(DamengDataSourceOptions.HOSTNAME),
                 cfg.get(DamengDataSourceOptions.PORT),
                 cfg.get(DamengDataSourceOptions.USERNAME),
@@ -92,7 +98,5 @@ public class DamengDataSourceFactory implements DataSourceFactory {
                 cfg.get(DamengDataSourceOptions.SNAPSHOT_CHUNK_SLEEP_MS),
                 cfg.get(DamengDataSourceOptions.SCHEMA_CHANGE_ENABLED),
                 cfg.get(DamengDataSourceOptions.SERVER_TIME_ZONE));
-
-        return new DamengDataSource(sourceConfig);
     }
 }

@@ -146,6 +146,23 @@ public class DamengSchemaResolver {
         return builder.build();
     }
 
+    /** Returns COLUMN_NAME → DM8 DATA_TYPE in column order, used to reject unsupported Debezium types. */
+    public Map<String, String> loadColumnTypes(Connection conn, TableId tableId) throws SQLException {
+        Map<String, String> types = new LinkedHashMap<>();
+        String sql = "SELECT COLUMN_NAME, DATA_TYPE FROM ALL_TAB_COLUMNS "
+                + "WHERE OWNER = ? AND TABLE_NAME = ? ORDER BY COLUMN_ID ASC";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, tableId.getSchemaName());
+            ps.setString(2, tableId.getTableName());
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    types.put(rs.getString(1), rs.getString(2));
+                }
+            }
+        }
+        return types;
+    }
+
     private List<String> loadPrimaryKeys(Connection conn, String owner, String tableName)
             throws SQLException {
         List<String> pks = new ArrayList<>();

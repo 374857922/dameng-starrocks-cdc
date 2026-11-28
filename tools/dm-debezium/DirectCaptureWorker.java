@@ -5,6 +5,7 @@ import io.debezium.config.Configuration;
 import io.debezium.document.DocumentReader;
 import io.debezium.document.DocumentWriter;
 import io.debezium.relational.history.AbstractDatabaseHistory;
+import io.debezium.relational.history.DatabaseHistoryException;
 import io.debezium.relational.history.DatabaseHistoryListener;
 import io.debezium.relational.history.HistoryRecord;
 import io.debezium.relational.history.HistoryRecordComparator;
@@ -21,6 +22,8 @@ import java.nio.charset.StandardCharsets;
 import java.lang.management.ManagementFactory;
 import javax.management.JMException;
 import javax.management.ObjectName;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.nio.ByteBuffer;
@@ -29,20 +32,47 @@ import java.util.HexFormat;
 import org.apache.kafka.connect.storage.MemoryOffsetBackingStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
-/** Brokerless Debezium worker. stdout is reserved for the batch protocol. */
+/**
+ * Brokerless Debezium worker. stdout is reserved for the batch protocol; stdin is the control pipe.
+ *
+ * <p>The worker deletes {@code connector.properties} (database password) and the restore bundle as soon as
+ * it has loaded them. It stops when the control pipe reaches EOF, so a dead parent JVM never leaves an
+ * orphan holding the database session.
+ */
 public class DirectCaptureWorker {
-    public static void main(String[] args) throws Exception {
+    /** Exit code used when the parent closed the control pipe. */
+    static final int PEER_GONE = 3;
+
+    public static void main(String[] args) {
+        int status;
+        try {
+            run(args);
+            System.err.println("Direct Debezium capture engine stopped");
+            status = 0;
+        } catch (Throwable e) {
+            System.err.println("Direct Debezium capture worker failed");
+            e.printStackTrace(System.err);
+            status = 1;
+        }
+        exit(status);
+    }
+
+    private static void run(String[] args) throws Exception {
         if (args.length != 1) throw new IllegalArgumentException("Usage: DirectCaptureWorker <connector.properties>");
         var properties = new Properties();
-        try (var reader = Files.newBufferedReader(Path.of(args[0]))) {
+        Path config = Path.of(args[0]);
+        try (var reader = Files.newBufferedReader(config)) {
             properties.load(reader);
         }
+        // The file holds the database password; nothing reads it again.
+        Files.delete(config);
         require(properties, "name");
         require(properties, "database.history.file.filename");
         String connector = properties.getProperty("capture.connector", "dameng");
@@ -59,30 +89,51 @@ public class DirectCaptureWorker {
         properties.setProperty("internal.key.converter", JsonConverter.class.getName());
         properties.setProperty("internal.key.converter.schemas.enable", "false");
         properties.setProperty("internal.value.converter", JsonConverter.class.getName());
-        if (dameng) properties.setProperty("database.history", CheckpointHistory.class.getName());
+        if (dameng) {
+            properties.setProperty("database.history", CheckpointHistory.class.getName());
+            // SchemaHistoryState de-duplicates by tableChanges, which recovery only uses when DDL is not preferred.
+            properties.setProperty("database.history.prefer.ddl", "false");
+        }
         properties.setProperty("offset.flush.interval.ms", "0");
         properties.setProperty("tombstones.on.delete", "false");
         properties.setProperty("decimal.handling.mode", "string");
-        if (dameng && "true".equalsIgnoreCase(System.getenv("CDC_DM_DEBEZIUM_ENABLE_LOB"))) {
-            properties.setProperty("lob.enabled", "true");
-        }
+        // Kingbase waits for one checkpoint per batch, so larger batches raise its throughput; the queue stays
+        // at Debezium's default 8192 records, and the stdout pipe applies backpressure from the Flink queue.
+        properties.setProperty("max.batch.size", "4096");
+        properties.setProperty("max.queue.size", "8192");
         properties.setProperty("include.schema.changes", Boolean.toString(dameng));
+        // Every row schema carries each column's source type/length/scale. The RestCloud DM connector emits no
+        // schema change record for streaming DDL, so the Flink-side projection derives schema evolution from these.
+        properties.setProperty("column.propagate.source.type", ".*");
 
         PrintStream protocol = new PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), false, StandardCharsets.UTF_8);
         System.setOut(System.err);
-        var replies = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        // Only Kingbase is acknowledged; at most one checkpoint reply is outstanding per blocked batch.
+        BlockingQueue<String> replies = dameng ? null : new ArrayBlockingQueue<>(16);
+        var peer = new Thread(() -> {
+            String reason = drainControl(new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)), replies);
+            System.err.println("Direct Debezium capture worker stopping: " + reason);
+            Runtime.getRuntime().halt(PEER_GONE);
+        }, "capture-peer");
+        peer.setDaemon(true);
+        peer.start();
+
         var json = new ObjectMapper();
         var converter = new JsonConverter();
         converter.configure(Map.of("schemas.enable", true), false);
         var lob = new DamengLobLookup(properties, json);
         var nextBatch = new AtomicLong();
+        var sentHistory = new AtomicReference<String>();
         var failure = new AtomicReference<Throwable>();
         DebeziumEngine.ChangeConsumer<RecordChangeEvent<SourceRecord>> capture = (events, committer) -> {
             if (events.isEmpty()) return;
             long id = nextBatch.incrementAndGet();
             try {
-                writeBatch(protocol, json, converter, dameng ? lob : null, id, events);
-                requireCheckpointReply(replies, id);
+                writeBatch(protocol, json, converter, dameng ? lob : null, id, events, sentHistory);
+                // DM offsets live only in this process and every restart seeds them from the Flink checkpoint,
+                // whose position is the last BatchEnd delivered before the barrier, so DM needs no wait here.
+                // Kingbase confirms its replication slot on commit, which must follow the checkpoint.
+                if (!dameng) requireCheckpointReply(replies, id);
             } catch (IOException e) {
                 failure.compareAndSet(null, e);
                 throw new InterruptedException("Capture peer disconnected or rejected batch " + id);
@@ -109,6 +160,38 @@ public class DirectCaptureWorker {
             metricsPoller.shutdownNow();
         }
         if (failure.get() != null) throw new IOException(connector + " Debezium capture failed", failure.get());
+    }
+
+    /**
+     * Reads the control pipe until the peer is gone and returns why. Replies are queued for the blocked
+     * Kingbase consumer; DM receives none, so any input there is a protocol violation.
+     */
+    static String drainControl(BufferedReader input, BlockingQueue<String> replies) {
+        try {
+            String line;
+            while ((line = input.readLine()) != null) {
+                if (replies == null) return "unexpected input on the control pipe";
+                if (!replies.offer(line)) return "too many unconsumed checkpoint replies";
+            }
+            return "the capture peer closed the control pipe";
+        } catch (IOException e) {
+            return "the control pipe failed";
+        }
+    }
+
+    /** System.exit can block on vendor shutdown hooks; the watchdog guarantees the process ends. */
+    private static void exit(int status) {
+        var watchdog = new Thread(() -> {
+            try {
+                Thread.sleep(10_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            Runtime.getRuntime().halt(status);
+        }, "capture-exit-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+        System.exit(status);
     }
 
     private static void publishPhase(PrintStream protocol, AtomicReference<String> lastPhase) {
@@ -138,8 +221,14 @@ public class DirectCaptureWorker {
         }
     }
 
+    /**
+     * Writes the batch's events and its BatchEnd. Events dropped by the LOB lookup are omitted, so a batch
+     * may end without events; its BatchEnd still advances the position. The schema history is included only
+     * when it differs from the one last sent, and the consumer reuses the previous copy otherwise.
+     */
     private static void writeBatch(PrintStream stream, ObjectMapper json, JsonConverter converter,
-                                   DamengLobLookup lob, long id, List<RecordChangeEvent<SourceRecord>> events) throws IOException {
+                                   DamengLobLookup lob, long id, List<RecordChangeEvent<SourceRecord>> events,
+                                   AtomicReference<String> sentHistory) throws IOException {
         SourceRecord last = events.get(events.size() - 1).record();
         if (last.sourcePartition() == null || last.sourcePartition().isEmpty()
                 || last.sourceOffset() == null || last.sourceOffset().isEmpty()) {
@@ -150,20 +239,29 @@ public class DirectCaptureWorker {
             if (!last.sourcePartition().equals(record.sourcePartition())) {
                 throw new IOException("DM8 capture batch contains multiple source partitions");
             }
-            var row = new java.util.LinkedHashMap<String, Object>();
+            String value = asJson(converter, record.topic(), record.valueSchema(), record.value());
+            if (value != null && lob != null) {
+                value = lob.resolve(record, value);
+                if (value == null) continue;
+            }
+            var row = new LinkedHashMap<String, Object>();
             row.put("type", "event");
             row.put("batch", id);
             row.put("destination", record.topic());
             row.put("key", asJson(converter, record.topic(), record.keySchema(), record.key()));
-            String value = asJson(converter, record.topic(), record.valueSchema(), record.value());
-            row.put("value", lob == null ? value : lob.resolve(record, value));
+            row.put("value", value);
             stream.println(json.writeValueAsString(row));
         }
         String history = lob == null ? "no-schema-history" : CheckpointHistory.snapshot(last);
-        stream.println(json.writeValueAsString(Map.of("type", "batch-end", "batch", id,
-                "sourcePartition", last.sourcePartition(), "sourceOffset", last.sourceOffset(),
-                "schemaHistory", history)));
+        var end = new LinkedHashMap<String, Object>();
+        end.put("type", "batch-end");
+        end.put("batch", id);
+        end.put("sourcePartition", last.sourcePartition());
+        end.put("sourceOffset", last.sourceOffset());
+        if (!history.equals(sentHistory.get())) end.put("schemaHistory", history);
+        stream.println(json.writeValueAsString(end));
         if (stream.checkError()) throw new IOException("DM8 capture output is unavailable");
+        sentHistory.set(history);
     }
 
     private static String asJson(JsonConverter converter, String topic,
@@ -172,17 +270,27 @@ public class DirectCaptureWorker {
         return new String(converter.fromConnectData(topic, schema, value), StandardCharsets.UTF_8);
     }
 
-    /** Uses the same ordering comparator supplied by the DM connector at recovery. */
+    /**
+     * Uses the same ordering comparator supplied by the DM connector at recovery. Records superseded by a
+     * later structure record of the same table are pruned, and the checkpoint copy is bounded in bytes.
+     */
     public static final class CheckpointHistory extends AbstractDatabaseHistory {
+        private static final ObjectMapper JSON = new ObjectMapper();
         private static volatile CheckpointHistory active;
-        private final java.util.ArrayList<HistoryRecord> records = new java.util.ArrayList<>();
+        private final java.util.ArrayList<Stored> records = new java.util.ArrayList<>();
         private HistoryRecordComparator ordering;
+        private long limit;
+        private List<SchemaHistoryState.Entry> lastKept = List.of();
+        private String lastRendered;
+
+        private record Stored(HistoryRecord record, SchemaHistoryState.Entry entry) {}
 
         @Override
         public void configure(Configuration configuration, HistoryRecordComparator comparator,
                               DatabaseHistoryListener listener, boolean useCatalogBeforeSchema) {
             super.configure(configuration, comparator, listener, useCatalogBeforeSchema);
             ordering = comparator;
+            limit = SchemaHistoryState.limit(System.getenv(SchemaHistoryState.LIMIT_ENV));
             var path = Path.of(configuration.getString("database.history.file.filename"));
             if (Files.isRegularFile(path)) {
                 try (var input = Files.newBufferedReader(path)) {
@@ -190,7 +298,7 @@ public class DirectCaptureWorker {
                     while ((line = input.readLine()) != null) {
                         var record = new HistoryRecord(DocumentReader.defaultReader().read(line));
                         if (!record.isValid()) throw new IOException("Invalid DM8 schema history entry");
-                        records.add(record);
+                        records.add(new Stored(record, SchemaHistoryState.entry(JSON, line)));
                     }
                 } catch (IOException e) {
                     throw new IllegalStateException("Cannot restore DM8 schema history", e);
@@ -201,12 +309,17 @@ public class DirectCaptureWorker {
 
         @Override
         protected synchronized void storeRecord(HistoryRecord record) {
-            records.add(record);
+            try {
+                String line = DocumentWriter.defaultWriter().write(record.document());
+                records.add(new Stored(record, SchemaHistoryState.entry(JSON, line)));
+            } catch (IOException e) {
+                throw new DatabaseHistoryException("Cannot serialize DM8 schema history record", e);
+            }
         }
 
         @Override
         protected synchronized void recoverRecords(java.util.function.Consumer<HistoryRecord> consumer) {
-            records.forEach(consumer);
+            records.forEach(stored -> consumer.accept(stored.record()));
         }
 
         @Override
@@ -227,14 +340,30 @@ public class DirectCaptureWorker {
         }
 
         synchronized String snapshotAt(HistoryRecord boundary) throws IOException {
-            var state = new StringBuilder();
-            for (var record : records) {
-                if (!ordering.isAtOrBefore(record, boundary)) continue;
-                state.append(DocumentWriter.defaultWriter().write(record.document())).append('\n');
-                if (state.length() > 4 * 1024 * 1024) throw new IOException("DM8 schema history exceeds checkpoint limit");
+            var included = new java.util.ArrayList<SchemaHistoryState.Entry>();
+            for (var stored : records) {
+                if (ordering.isAtOrBefore(stored.record(), boundary)) included.add(stored.entry());
             }
-            if (state.isEmpty()) throw new IOException("No DM8 schema history at capture offset");
-            return state.toString();
+            if (included.isEmpty()) throw new IOException("No DM8 schema history at capture offset");
+            var kept = SchemaHistoryState.compact(included);
+            if (kept.size() != included.size()) {
+                // Batch boundaries only move forward, so a superseded record is never needed again.
+                var superseded = SchemaHistoryState.superseded(included, kept);
+                records.removeIf(stored -> superseded.contains(stored.entry()));
+            }
+            if (!sameEntries(kept, lastKept)) {
+                lastRendered = SchemaHistoryState.render(kept, limit);
+                lastKept = kept;
+            }
+            return lastRendered;
+        }
+
+        private static boolean sameEntries(List<SchemaHistoryState.Entry> left, List<SchemaHistoryState.Entry> right) {
+            if (left.size() != right.size()) return false;
+            for (int i = 0; i < left.size(); i++) {
+                if (left.get(i) != right.get(i)) return false;
+            }
+            return true;
         }
     }
 
@@ -253,7 +382,9 @@ public class DirectCaptureWorker {
                 return;
             }
             var json = new ObjectMapper();
-            var position = json.readTree(Files.readString(Path.of(restore)));
+            Path restoreFile = Path.of(restore);
+            var position = json.readTree(Files.readString(restoreFile));
+            Files.delete(restoreFile);
             String name = properties.getProperty("name");
             if (position == null || !name.equals(position.path("name").asText())
                     || !position.path("sourcePartition").isObject() || position.path("sourcePartition").isEmpty()
@@ -284,8 +415,8 @@ public class DirectCaptureWorker {
         }
     }
 
-    static void requireCheckpointReply(BufferedReader replies, long id) throws IOException {
-        String reply = replies.readLine();
+    static void requireCheckpointReply(BlockingQueue<String> replies, long id) throws IOException, InterruptedException {
+        String reply = replies.take();
         if (!("checkpoint " + id).equals(reply)) throw new IOException("Invalid checkpoint acknowledgement");
     }
 

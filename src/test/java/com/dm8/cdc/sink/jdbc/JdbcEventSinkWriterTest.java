@@ -1,0 +1,195 @@
+package com.dm8.cdc.sink.jdbc;
+
+import org.apache.flink.cdc.common.data.RecordData;
+import org.apache.flink.cdc.common.data.binary.BinaryStringData;
+import org.apache.flink.cdc.common.event.CreateTableEvent;
+import org.apache.flink.cdc.common.event.DataChangeEvent;
+import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.types.DataType;
+import org.apache.flink.cdc.common.types.DataTypes;
+import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.Driver;
+import java.sql.DriverManager;
+import java.sql.DriverPropertyInfo;
+import java.sql.PreparedStatement;
+import java.sql.SQLFeatureNotSupportedException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Properties;
+import java.util.TreeMap;
+import java.util.logging.Logger;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/** Drives the writer against a recording JDBC driver: every executed statement is logged with its parameters. */
+class JdbcEventSinkWriterTest {
+    private static final TableId TABLE = TableId.tableId("ods", "t");
+    private static final String URL = "jdbc:recording:test";
+
+    private final List<String> executed = new ArrayList<>();
+    private RecordingDriver driver;
+
+    @BeforeEach
+    void registerDriver() throws Exception {
+        driver = new RecordingDriver(executed);
+        DriverManager.registerDriver(driver);
+    }
+
+    @AfterEach
+    void deregisterDriver() throws Exception {
+        DriverManager.deregisterDriver(driver);
+    }
+
+    @Test
+    void updateWithoutPrimaryKeyDeletesBeforeImageThenInsertsAfterInOrder() throws Exception {
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT())
+                .physicalColumn("name", DataTypes.STRING())
+                .build();
+        try (var writer = writer()) {
+            writer.write(new CreateTableEvent(TABLE, schema), null);
+            writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "a")), null);
+            writer.write(DataChangeEvent.updateEvent(TABLE, row(schema, 1, "a"), row(schema, 1, "b")), null);
+            writer.write(DataChangeEvent.updateEvent(TABLE, row(schema, 2, null), row(schema, 2, "c")), null);
+            writer.flush(false);
+        }
+        assertEquals(List.of(
+                "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [1, a]",
+                "DELETE FROM `ods`.`t` WHERE `id` = ? AND `name` = ? [1, a]",
+                "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [1, b]",
+                "DELETE FROM `ods`.`t` WHERE `id` = ? AND `name` IS NULL [2]",
+                "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [2, c]",
+                "COMMIT"), executed);
+    }
+
+    @Test
+    void updateWithPrimaryKeyStaysAnUpsertUnlessTheKeyChanges() throws Exception {
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING())
+                .primaryKey("id")
+                .build();
+        String upsert = "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)";
+        try (var writer = writer()) {
+            writer.write(new CreateTableEvent(TABLE, schema), null);
+            writer.write(DataChangeEvent.updateEvent(TABLE, row(schema, 1, "a"), row(schema, 1, "b")), null);
+            writer.write(DataChangeEvent.updateEvent(TABLE, row(schema, 1, "b"), row(schema, 2, "b")), null);
+            writer.flush(false);
+        }
+        assertEquals(List.of(
+                upsert + " [1, b]",
+                "DELETE FROM `ods`.`t` WHERE `id` = ? [1]",
+                upsert + " [2, b]",
+                "COMMIT"), executed);
+    }
+
+    private static JdbcEventSinkWriter writer() throws Exception {
+        return new JdbcEventSinkWriter(new JdbcSinkConfig("mysql", URL, "u", "p", 100, 60_000L, false));
+    }
+
+    private static RecordData row(Schema schema, Object... values) {
+        Object[] fields = new Object[values.length];
+        for (int i = 0; i < values.length; i++) {
+            fields[i] = values[i] instanceof String s ? BinaryStringData.fromString(s) : values[i];
+        }
+        return new BinaryRecordDataGenerator(schema.getColumnDataTypes().toArray(new DataType[0])).generate(fields);
+    }
+
+    private static final class RecordingDriver implements Driver {
+        private final List<String> executed;
+
+        RecordingDriver(List<String> executed) {
+            this.executed = executed;
+        }
+
+        @Override
+        public Connection connect(String url, Properties info) {
+            if (!acceptsURL(url)) {
+                return null;
+            }
+            return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Connection.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "prepareStatement" -> statement((String) args[0]);
+                        case "commit" -> {
+                            executed.add("COMMIT");
+                            yield null;
+                        }
+                        case "rollback" -> {
+                            executed.add("ROLLBACK");
+                            yield null;
+                        }
+                        case "isClosed" -> false;
+                        default -> null;
+                    });
+        }
+
+        private PreparedStatement statement(String sql) {
+            var params = new TreeMap<Integer, Object>();
+            var batch = new ArrayList<String>();
+            return (PreparedStatement) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class<?>[] {PreparedStatement.class}, (proxy, method, args) -> {
+                        String name = method.getName();
+                        if (name.startsWith("set") && args != null && args.length == 2 && args[0] instanceof Integer i) {
+                            params.put(i, name.equals("setNull") ? null : args[1]);
+                            return null;
+                        }
+                        return switch (name) {
+                            case "addBatch" -> {
+                                batch.add(sql + " " + params.values());
+                                params.clear();
+                                yield null;
+                            }
+                            case "executeBatch" -> {
+                                executed.addAll(batch);
+                                int[] counts = new int[batch.size()];
+                                batch.clear();
+                                yield counts;
+                            }
+                            case "executeUpdate" -> {
+                                executed.add(sql + " " + params.values().stream().filter(v -> v != null).toList());
+                                params.clear();
+                                yield 1;
+                            }
+                            default -> null;
+                        };
+                    });
+        }
+
+        @Override
+        public boolean acceptsURL(String url) {
+            return url != null && url.startsWith("jdbc:recording:");
+        }
+
+        @Override
+        public DriverPropertyInfo[] getPropertyInfo(String url, Properties info) {
+            return new DriverPropertyInfo[0];
+        }
+
+        @Override
+        public int getMajorVersion() {
+            return 1;
+        }
+
+        @Override
+        public int getMinorVersion() {
+            return 0;
+        }
+
+        @Override
+        public boolean jdbcCompliant() {
+            return false;
+        }
+
+        @Override
+        public Logger getParentLogger() throws SQLFeatureNotSupportedException {
+            throw new SQLFeatureNotSupportedException();
+        }
+    }
+}

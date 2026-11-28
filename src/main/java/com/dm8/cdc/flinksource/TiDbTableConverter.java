@@ -38,6 +38,7 @@ import org.tikv.common.meta.TiTableInfo;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 /**
  * Pipeline schema and row conversion for one TiDB table. Decoded TiKV values are converted with the official
@@ -51,6 +52,7 @@ final class TiDbTableConverter {
     private final List<DataType> types = new ArrayList<>();
     private final TiKVDeserializationRuntimeConverter converter;
     private final BinaryRecordDataGenerator generator;
+    private final List<RecordData.FieldGetter> primaryKeyGetters;
 
     TiDbTableConverter(TableId id, TiTableInfo table) {
         this.table = table;
@@ -72,6 +74,11 @@ final class TiDbTableConverter {
         this.schema = builder.primaryKey(primaryKey).build();
         this.converter = RowDataTiKVEventDeserializationSchemaBase.createNotNullConverter(new RowType(fields));
         this.generator = new BinaryRecordDataGenerator(types.toArray(DataType[]::new));
+        List<String> names = schema.getColumnNames();
+        this.primaryKeyGetters = primaryKey.stream().map(name -> {
+            int position = names.indexOf(name);
+            return RecordData.createFieldGetter(types.get(position), position);
+        }).toList();
     }
 
     Schema schema() {
@@ -80,6 +87,14 @@ final class TiDbTableConverter {
 
     TiTableInfo tableInfo() {
         return table;
+    }
+
+    /** True when both records carry the same primary key values; a PUT may rewrite the key of a non-clustered row. */
+    boolean samePrimaryKey(RecordData left, RecordData right) {
+        for (RecordData.FieldGetter getter : primaryKeyGetters) {
+            if (!Objects.deepEquals(getter.getFieldOrNull(left), getter.getFieldOrNull(right))) return false;
+        }
+        return true;
     }
 
     /** Converts the values produced by {@code TableCodec.decodeObjects} (column offset order). */

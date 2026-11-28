@@ -1,6 +1,6 @@
 package com.dm8.cdc.connector.debezium;
 
-import com.dm8.cdc.kingbase.KingbaseDataSourceFactory;
+import com.dm8.cdc.kingbase.KingbaseMetadataAccessor;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.factories.DataSourceFactory;
@@ -12,20 +12,25 @@ import org.apache.flink.cdc.common.source.MetadataAccessor;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
+import static com.dm8.cdc.connector.config.DamengDataSourceOptions.DEBEZIUM_STRING_MAX_BYTES;
 import static com.dm8.cdc.kingbase.KingbaseDataSourceOptions.*;
 
 public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
     public static final String IDENTIFIER = "kingbase-debezium";
-    private final KingbaseDataSourceFactory metadataFactory = new KingbaseDataSourceFactory();
 
     @Override public String identifier() { return IDENTIFIER; }
-    @Override public Set<ConfigOption<?>> requiredOptions() { return metadataFactory.requiredOptions(); }
-    @Override public Set<ConfigOption<?>> optionalOptions() { return metadataFactory.optionalOptions(); }
+    @Override public Set<ConfigOption<?>> requiredOptions() { return KingbaseMetadataAccessor.requiredOptions(); }
+    @Override public Set<ConfigOption<?>> optionalOptions() {
+        Set<ConfigOption<?>> options = new HashSet<>(KingbaseMetadataAccessor.optionalOptions());
+        options.add(DEBEZIUM_STRING_MAX_BYTES);
+        return options;
+    }
 
     public static Path requireInstalled() {
         var launcher = Path.of("scripts/run-direct-kingbase-capture-worker.sh").toAbsolutePath().normalize();
@@ -52,13 +57,16 @@ public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
         if (!Set.of("test_decoding", "syslogical_output", "decoderbufs").contains(plugin)) {
             throw new IllegalArgumentException("Kingbase Debezium 不支持此逻辑复制插件");
         }
+        long stringMaxBytes = config.get(DEBEZIUM_STRING_MAX_BYTES);
+        if (stringMaxBytes < 0) throw new IllegalArgumentException("debezium.string-max-bytes 不能为负数");
 
         String database = config.get(DATABASE_NAME);
-        var metadata = metadataFactory.createDataSource(context).getMetadataAccessor();
+        var metadata = new KingbaseMetadataAccessor(config);
         var schemas = new LinkedHashMap<TableId, Schema>();
         for (var table : metadata.listTables(database, null)) {
             var schema = metadata.getTableSchema(table);
             if (schema.primaryKeys().isEmpty()) throw new IllegalArgumentException("请选择带主键的 Kingbase 表: " + table);
+            DamengDebeziumProjection.requireSupported(table, schema);
             schemas.put(table, schema);
         }
         if (schemas.isEmpty()) throw new IllegalArgumentException("Kingbase Debezium 未匹配到源表");
@@ -81,7 +89,7 @@ public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
         settings.put("table.include.list", schemas.keySet().stream()
                 .map(table -> Pattern.quote(table.getSchemaName() + "." + table.getTableName()))
                 .collect(Collectors.joining(",")));
-        var source = new DirectDamengSource(settings, schemas, launcher.toString());
+        var source = new DirectDamengSource(settings, schemas, launcher.toString(), stringMaxBytes);
         return new DataSource() {
             @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
             @Override public MetadataAccessor getMetadataAccessor() { return metadata; }

@@ -14,13 +14,20 @@ import org.apache.flink.cdc.common.types.RowType;
 import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /** Projects Open Protocol row images into the fixed schemas captured at handoff. */
 final class TiDbRowProjection implements TiDbKafkaReader.Projection {
+    private static final int TINY_BLOB = 249;
+    private static final int BLOB = 252;
+    private static final int BINARY_FLAG_BIT = 0;
     private record Table(Schema schema, BinaryRecordDataGenerator rows) {}
     private final Map<TableId, Table> tables = new LinkedHashMap<>();
 
@@ -158,13 +165,35 @@ final class TiDbRowProjection implements TiDbKafkaReader.Projection {
         };
     }
 
+    /**
+     * TiCDC Open Protocol (https://docs.pingcap.com/tidb/stable/ticdc-open-protocol/#column-type-code):
+     * TINY/MEDIUM/LONG/plain TEXT and BLOB (type codes 249-252) carry Base64 of the raw bytes; CHAR/VARCHAR
+     * carry the UTF-8 text itself. BinaryFlag (0x01) marks charset-binary columns (BINARY/VARBINARY/BLOB),
+     * whose CHAR/VARCHAR values are Go-escaped; those are never captured as STRING columns.
+     */
     private static String string(TiCdcOpenProtocol.Column column) {
         if (!column.value().isTextual()) throw new IllegalArgumentException("Expected a string");
-        return column.value().textValue();
+        if (column.flags().testBit(BINARY_FLAG_BIT)) {
+            throw new IllegalArgumentException("Binary TiDB column (type " + column.type() + ") cannot be read as text");
+        }
+        if (column.type() < TINY_BLOB || column.type() > BLOB) return column.value().textValue();
+        byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(column.value().textValue());
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid Base64 in TiDB TEXT value", e);
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+        } catch (CharacterCodingException e) {
+            throw new IllegalArgumentException("Invalid UTF-8 in TiDB TEXT value", e);
+        }
     }
 
+    /** Numeric columns have charset binary in TiDB, so their BinaryFlag is set; DECIMAL arrives as a JSON string. */
     private static BigDecimal number(TiCdcOpenProtocol.Column column) {
         if (column.value().isNumber()) return column.value().decimalValue();
-        return new BigDecimal(string(column));
+        if (!column.value().isTextual()) throw new IllegalArgumentException("Expected a number");
+        return new BigDecimal(column.value().textValue());
     }
 }

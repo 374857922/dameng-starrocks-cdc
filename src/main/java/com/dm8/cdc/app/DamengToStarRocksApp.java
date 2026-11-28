@@ -1,6 +1,7 @@
 package com.dm8.cdc.app;
 
 import com.dm8.cdc.platform.service.DiagnosticService;
+import com.dm8.cdc.platform.service.FlinkRecovery;
 import com.dm8.cdc.platform.web.CdcWebServer;
 import org.apache.flink.cdc.cli.parser.YamlPipelineDefinitionParser;
 import org.apache.flink.cdc.common.configuration.Configuration;
@@ -22,8 +23,9 @@ import java.util.Collections;
  * <ol>
  * <li><b>可视化 Web 控制台模式（默认）：</b>{@code --web [--port 18080] [--data-dir data]}
  * <li><b>命令行 YAML
- * 管道执行模式：</b>{@code --yaml config/dameng-to-starrocks.yaml [--remote flink-jm:8081]}
- * （不传 {@code --remote} 时自动使用内置 Flink 2.2 MiniCluster 运行，传入时提交至远程 Flink 集群）
+ * 管道执行模式：</b>{@code --yaml config/dameng-to-starrocks.yaml [--remote flink-jm:8081] [--checkpoint-dir data/cli-checkpoints/x]}
+ * （不传 {@code --remote} 时自动使用内置 Flink 2.2 MiniCluster 运行，传入时提交至远程 Flink 集群；
+ * {@code --checkpoint-dir} 仅用于内置集群：检查点在取消/失败后保留，下次启动从最新完成的检查点恢复）
  * <li><b>命令行环境预检模式：</b>{@code --check [--dm-host ...] [--sr-host ...]}
  * （快速核验达梦 LogMiner 与 StarRocks Stream Load 是否就绪）
  * </ol>
@@ -61,32 +63,43 @@ public class DamengToStarRocksApp {
 
         String yamlPath = getArgValue(args, "--yaml", "config/dameng-to-starrocks.yaml");
         String remote = getArgValue(args, "--remote", null);
-        runYamlPipeline(yamlPath, remote);
+        String checkpointDir = getArgValue(args, "--checkpoint-dir", null);
+        runYamlPipeline(yamlPath, remote, checkpointDir);
     }
 
-    public static void runYamlPipeline(String yamlPath, String remoteCluster) throws Exception {
+    public static void runYamlPipeline(String yamlPath, String remoteCluster, String checkpointDir) throws Exception {
         File f = new File(yamlPath);
         if (!f.exists()) {
             throw new IllegalArgumentException("YAML pipeline file not found: " + f.getAbsolutePath());
         }
+        boolean remote = remoteCluster != null && !remoteCluster.isBlank();
+        if (remote && checkpointDir != null) {
+            throw new IllegalArgumentException(
+                    "--checkpoint-dir 只用于内置 MiniCluster；远程集群的检查点与恢复请在该集群上配置");
+        }
         LOG.info("Loading Flink CDC 3.7.0 Pipeline YAML: {}", f.getAbsolutePath());
 
         YamlPipelineDefinitionParser parser = new YamlPipelineDefinitionParser();
-        PipelineDef pipelineDef = parser.parse(new Path(f.toURI()), new Configuration());
+        PipelineDef pipelineDef = parser.parse(new Path(f.toURI()), FlinkRecovery.pipelineConfiguration());
 
-        org.apache.flink.configuration.Configuration flinkCfg = new org.apache.flink.configuration.Configuration();
-        flinkCfg.setString("execution.checkpointing.interval", "10s");
-        flinkCfg.setString("execution.checkpointing.mode", "EXACTLY_ONCE");
-        flinkCfg.setString("classloader.resolve-order", "parent-first");
+        org.apache.flink.configuration.Configuration flinkCfg = FlinkRecovery.jobConfiguration();
 
         FlinkPipelineComposer composer;
-        if (remoteCluster != null && !remoteCluster.isBlank()) {
-            String[] hp = remoteCluster.split(":");
-            flinkCfg.setString("rest.address", hp[0]);
-            flinkCfg.setString("rest.port", hp.length > 1 ? hp[1] : "8081");
+        if (remote) {
+            DiagnosticService.ReplicationEndpoint endpoint =
+                    DiagnosticService.hostPortEndpoint(remoteCluster, "--remote 须为 host:port（如 flink-jm:8081）");
+            flinkCfg.setString("rest.address", endpoint.host());
+            flinkCfg.setString("rest.port", String.valueOf(endpoint.port()));
             composer = FlinkPipelineComposer.ofRemoteCluster(flinkCfg, Collections.emptyList());
             LOG.info("Submitting Flink CDC 3.7.0 Pipeline to remote cluster {}", remoteCluster);
         } else {
+            if (checkpointDir != null) {
+                java.nio.file.Path dir = java.nio.file.Path.of(checkpointDir);
+                FlinkRecovery.enableRetainedCheckpoints(flinkCfg, dir).ifPresentOrElse(
+                        c -> LOG.info("Resuming from retained checkpoint #{} at {}", c.id(), c.directory()),
+                        () -> LOG.info("No complete checkpoint under {}; starting with the YAML startup mode",
+                                dir.toAbsolutePath()));
+            }
             composer = FlinkPipelineComposer.ofMiniCluster(flinkCfg, Collections.emptyList());
             LOG.info("Starting Flink CDC 3.7.0 Pipeline on local MiniCluster...");
         }

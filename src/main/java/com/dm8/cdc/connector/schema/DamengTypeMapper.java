@@ -2,6 +2,7 @@ package com.dm8.cdc.connector.schema;
 
 import org.apache.flink.cdc.common.data.DateData;
 import org.apache.flink.cdc.common.data.DecimalData;
+import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
 import org.apache.flink.cdc.common.data.TimeData;
 import org.apache.flink.cdc.common.data.TimestampData;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
@@ -23,6 +24,8 @@ import java.sql.Timestamp;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
@@ -129,17 +132,24 @@ public final class DamengTypeMapper {
                 dt = DataTypes.DATE();
                 break;
             case "TIME":
-            case "TIME WITH TIME ZONE":
                 int timeScale = clampScale(dataScale, 0, 6, 0);
                 dt = DataTypes.TIME(timeScale);
                 break;
+            case "TIME WITH TIME ZONE":
+                // Flink CDC has no TIME WITH TIME ZONE; keep the ISO-8601 text and its offset.
+                dt = DataTypes.STRING();
+                break;
             case "TIMESTAMP":
             case "DATETIME":
+                int tsScale = clampScale(dataScale, 0, 6, 6);
+                dt = DataTypes.TIMESTAMP(tsScale);
+                break;
             case "TIMESTAMP WITH TIME ZONE":
             case "TIMESTAMP WITH LOCAL TIME ZONE":
             case "DATETIME WITH TIME ZONE":
-                int tsScale = clampScale(dataScale, 0, 6, 6);
-                dt = DataTypes.TIMESTAMP(tsScale);
+                // Debezium sends these as io.debezium.time.ZonedTimestamp, an absolute instant.
+                int ltzScale = clampScale(dataScale, 0, 6, 6);
+                dt = DataTypes.TIMESTAMP_LTZ(ltzScale);
                 break;
             case "CHAR":
             case "CHARACTER":
@@ -180,6 +190,35 @@ public final class DamengTypeMapper {
                 break;
         }
         return nullable ? dt.nullable() : dt.notNull();
+    }
+
+    /**
+     * DM8 column types whose RestCloud Debezium representation the Debezium projection converts.
+     * Other types (INTERVAL, BFILE, ROWID, object types) map to STRING for metadata only and are
+     * rejected before a Debezium task starts.
+     *
+     * <p>TIMESTAMP/DATETIME WITH (LOCAL) TIME ZONE is excluded, verified on DM8: the connector streams
+     * WITH TIME ZONE as {@code io.debezium.time.Timestamp} without the offset and fails to parse
+     * negative offsets (Debezium then logs the error and emits NULL); WITH LOCAL TIME ZONE arrives as the
+     * database-local wall time labelled UTC, so the instant is shifted by the server offset.
+     */
+    private static final java.util.Set<String> DEBEZIUM_TYPES = java.util.Set.of(
+            "BIT", "BOOL", "BOOLEAN", "TINYINT", "BYTE", "SMALLINT", "INT", "INTEGER", "PLS_INTEGER",
+            "BIGINT", "REAL", "FLOAT", "DOUBLE", "DOUBLE PRECISION", "BINARY_DOUBLE", "BINARY_FLOAT",
+            "DECIMAL", "DEC", "NUMERIC", "NUMBER", "DATE", "TIME", "TIME WITH TIME ZONE", "TIMESTAMP",
+            "DATETIME",
+            "CHAR", "CHARACTER", "NCHAR", "VARCHAR", "VARCHAR2", "NVARCHAR", "NVARCHAR2", "TEXT",
+            "LONGVARCHAR", "CLOB", "NCLOB", "BINARY", "VARBINARY", "RAW", "BLOB", "IMAGE", "LONGVARBINARY");
+
+    /** Whether a DM8 type name (with or without precision suffixes) is supported by the Debezium chain. */
+    public static boolean isDebeziumSupported(String dmTypeName) {
+        if (dmTypeName == null) {
+            return false;
+        }
+        // Drop every precision group: "TIMESTAMP(6) WITH TIME ZONE" must not be read as plain TIMESTAMP.
+        String baseType = dmTypeName.toUpperCase(Locale.ROOT).replaceAll("\\([^)]*\\)", " ")
+                .trim().replaceAll("\\s+", " ");
+        return DEBEZIUM_TYPES.contains(baseType);
     }
 
     private static DataType mapNumericType(Integer precision, Integer scale) {
@@ -285,8 +324,6 @@ public final class DamengTypeMapper {
                 return TimeData.fromLocalTime(toLocalTime(raw));
 
             case TIMESTAMP_WITHOUT_TIME_ZONE:
-            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
-            case TIMESTAMP_WITH_TIME_ZONE:
                 LocalDateTime ldt = toLocalDateTime(raw);
                 if (targetType instanceof TimestampType) {
                     int p = ((TimestampType) targetType).getPrecision();
@@ -297,6 +334,12 @@ public final class DamengTypeMapper {
                     }
                 }
                 return TimestampData.fromLocalDateTime(ldt);
+
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return LocalZonedTimestampData.fromInstant(toInstant(raw));
+
+            case TIMESTAMP_WITH_TIME_ZONE:
+                throw new IllegalArgumentException("TIMESTAMP WITH TIME ZONE values are mapped to TIMESTAMP_LTZ");
 
             case BINARY:
             case VARBINARY:
@@ -385,5 +428,22 @@ public final class DamengTypeMapper {
             return LocalDateTime.parse(s, FLEXIBLE_TS_ISO_FORMATTER);
         }
         return LocalDateTime.parse(s, FLEXIBLE_TS_FORMATTER);
+    }
+
+    /** Instants need an explicit offset; zone-less text is ambiguous for TIMESTAMP_LTZ. */
+    private static java.time.Instant toInstant(Object raw) {
+        if (raw instanceof java.time.Instant) {
+            return (java.time.Instant) raw;
+        }
+        if (raw instanceof OffsetDateTime) {
+            return ((OffsetDateTime) raw).toInstant();
+        }
+        if (raw instanceof ZonedDateTime) {
+            return ((ZonedDateTime) raw).toInstant();
+        }
+        if (raw instanceof Timestamp) {
+            return ((Timestamp) raw).toInstant();
+        }
+        return OffsetDateTime.parse(raw.toString().trim(), DateTimeFormatter.ISO_OFFSET_DATE_TIME).toInstant();
     }
 }
