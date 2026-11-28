@@ -574,7 +574,8 @@
                     <div id="mapping-columns"></div>
                 </div>
                 <div class="checkbox-row">
-                    <label class="inline-check"><input type="checkbox" id="task-dlq"> JDBC 行数据异常写入死信文件</label>
+                    <label class="inline-check"><input type="checkbox" id="task-dlq"> JDBC 行异常保存死信并停止任务</label>
+                    <label class="inline-check"><input type="checkbox" id="task-allow-keyless"> 允许 JDBC 无主键表（可能重复写入或扩大删除范围）</label>
                     <label class="inline-check"><input type="checkbox" id="task-schema-evolve" checked> 开启 DDL Schema
                         自动演进</label>
                     <label class="inline-check"><input type="checkbox" id="task-ignore-drop-col" checked> 安全演进：自动拦截

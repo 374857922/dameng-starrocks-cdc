@@ -94,7 +94,7 @@ Remove-Item Env:CDC_ADMIN_INITIAL_PASSWORD -ErrorAction SilentlyContinue
 - 默认监听 127.0.0.1。需要跨主机访问时显式设置 `CDC_WEB_BIND`，并在可信反向代理配置 HTTPS、访问控制及请求限制。
 - `CDC_CAPTURE_WORKER_HEAP_MB` 默认 1024，允许 256–32768；按 Worker 数量配置机器容量。Debezium 队列额外配置 64 MiB 字节预算，不能替代整进程 RSS 限制或大字段真实压测。
 - 保留检查点不因保存任务配置而删除；启动发现不兼容时拒绝恢复，用户必须还原配置，或由管理员明确重置位点。旧作业文件也不自动移除；监控磁盘容量，确认不再被任何恢复状态引用后再做离线清理。
-- JDBC 仍是至少一次/同序幂等语义，LOB 最新值回查不是历史一致性模式；尚未实现 SCN 精确回查和有序死信补偿。
+- JDBC 仍是至少一次/同序幂等语义；默认禁止无主键表。新增 LOB SCN 实验模式、死信隔离停止及禁止无序历史重放。逐事件历史一致性和自动有序死信补偿仍需专项验收。
 - CI 使用公开 Maven 依赖运行 Java 17 构建和单元测试；不把 RestCloud vendor JAR、数据库密码、私服配置上传为构建产物。真实 DM8/Kingbase 等数据库联调仍需授权测试环境。
 
 ## OceanBase 源联调
@@ -164,7 +164,7 @@ source:
 
 全量快照通过 JDBC 读取 CLOB。RestCloud 连接器在 `lob.enabled=false` 时只返回达梦驱动对象内部已加载的部分，行外 CLOB 会被写成空串且不报错。采集进程在内存中修补连接器的 `DMValueConverters`，让快照中的 CLOB 总是完整读取；增量仍保持 `lob.enabled=false`，行外 CLOB 走上文的占位符与回查逻辑。
 
-如目标只需要同步最新状态，可在启动控制台或同步应用时设置 `CDC_DM_DEBEZIUM_LOB_LOOKUP=true`。采集进程使用源连接和主键回查 CLOB/TEXT 正文，每条事件最多回查 4,194,304 个 Java 字符单元。前镜像中缺失的 LOB 正文不会回查，主键保留。回查时源行已不存在，说明流中后面还有它的 DELETE：插入事件直接丢弃，更新事件改为按前镜像删除目标行，采集日志以 WARN 记录表名和主键。超过回查上限或遇到二进制 LOB 后镜像占位符时，任务报错并保留失败批次的位点。
+设置 `CDC_DM_DEBEZIUM_LOB_POLICY` 选择策略：`STRICT`（默认）拒绝不完整后镜像；`SCN_LOOKUP`（实验）要求事件 `source.commit_scn` 为正整数，按 `AS OF SCN` 读取事务提交时的 CLOB，查询失败、位点缺失或行不存在时停止，绝不回退至最新值。须实测 RestCloud 事件的提交 SCN 语义、闪回保留窗口、同一事务多次修改以及跨 DDL；不能用于逐版本审计。`LATEST_LOOKUP` 仅读取最新状态；未指定新策略时，旧开关 `CDC_DM_DEBEZIUM_LOB_LOOKUP=true` 仍选择此模式。采集进程使用源连接和主键回查 CLOB/TEXT 正文，每条事件最多回查 4,194,304 个 Java 字符单元。前镜像中缺失的 LOB 正文不会回查，主键保留。回查时源行已不存在，说明流中后面还有它的 DELETE：插入事件直接丢弃，更新事件改为按前镜像删除目标行，采集日志以 WARN 记录表名和主键。超过回查上限或遇到二进制 LOB 后镜像占位符时，任务报错并保留失败批次的位点。
 
 回查只能读取查询时可见的正文。并发更新和重放时，它可能读到更新版本，与同一事件中的其他字段属于不同提交。逐版本审计应保持回查关闭。达梦的实例级 `LOGMNR_PARSE_LOB` 可让 LogMiner 挖掘行外大字段逻辑日志，仍需采集器按事务组装日志片段。参见[达梦 DBMS_LOGMNR 文档](https://eco.dameng.com/document/dm/zh-cn/pm/dbms_logmnr-package)。
 
@@ -226,16 +226,16 @@ Kingbase/DM 的厂商 1.9.7 插件与同版本运行库一起隔离。官方 3.7
 
 - **对账与补数**：在任务卡片点「对账」，选择源表后可用同步字段限定时间范围。对账报告包含范围内行数、每 10,000 个主键的 SHA-256 校验和和前 500 个差异主键。管理员可对缺失或内容不同的主键局部补数。补数前会重读记录，仅执行插入或更新。目标独有记录会保留。当前支持一对一路由、单列数值主键和显式字段映射。通过其他平台或节点运行的作业需要人工协调停写，在运行中对账时差异也可能由同步延迟造成。
 - **字段映射与合并路由**：在任务编辑器选择源表并加载字段。取消勾选可剔除字段，填写目标字段名可重命名。源主键必须保留。把多张分表的目标表设为同一个名称即可生成合并路由。汇聚前应保证各分表的目标字段兼容、目标主键全局唯一。
-- **JDBC 死信**：在任务中打开死信选项，或在 JDBC Sink 的 YAML 中设置 `sink.dlq-enabled: true`。确认批次回滚后，写入器会逐条隔离 SQLSTATE 22 数据异常。TaskManager 将记录写到 `CDC_DLQ_DIR` 指定的目录，默认 `data/dlq`。死信保留前后镜像和驱动报错，目录由部署人员控制访问。人工核对目标现状及后续事件后可修正 JSON，用原 JDBC 任务配置重放单条死信。重放要求主键，支持基础标量和二进制字段类型。
+- **JDBC 死信隔离**：启用 `sink.dlq-enabled: true` 后，确认批次回滚才逐条定位 SQLSTATE 22 数据异常。首个失败事件写入 `CDC_DLQ_DIR`（默认 `data/dlq`）并使作业失败，不跳过该事件。新版 JSON v2 保存事故编号、目标及表结构指纹、主键和前后镜像（敏感数据，应保护目录）；不再保存驱动原始报错。修复数据/目标结构后从有效 checkpoint 恢复；仅改源库当前值未必能修复历史事件，无法恢复时需制定受控重新初始化与对账方案。旧版 v1 已跳过的事件不得直接重放，先停掉相关写入任务，使用当前源数据对账补数；现有补数仅支持一对一路由单列数值主键且不删除目标多余行，其他情况人工核验。
 - **操作审计**：管理员在系统设置按操作人和时间查询或导出 JSON。日志写入平台数据目录下的 `audit.jsonl`，记录请求时间、操作人、直连 IP、操作对象和 HTTP 结果。查询和导出会跳过无法解析的行（例如进程中断留下的半行），跳过行数写在响应头 `X-Audit-Skipped-Lines` 并记入控制台日志。部署时可由集中日志服务归档和管理保留期。
 - **配置迁移**：管理员在系统设置导出脱敏配置或导入为新配置。文件包含数据源模板和任务，导入时为两者分配新 ID 并保留相互引用。迁移后重新填写目标环境的数据源密码，再启动任务。仍使用已作废 LogMiner 采集（或未填写采集方式）的达梦数据源照常导入，其任务不生成 YAML，启动时提示改用 Debezium；导入结果中的 `deprecatedDataSources` 为这类数据源的个数。TiCDC 全量交接任务导入后需重新准备交接，`tidb-cdc` 直连任务导入后直接生成 YAML。
 - **平台配置与主密钥文件**：`data/platform-store.json` 存在但无法解析时，控制台拒绝启动并保留原文件，请从备份恢复后重启。配置写入先同步到临时文件再原子替换；文件系统不支持原子改名时保存会报错，不会退化为直接覆盖。`data/.master.key` 不是 32 字节的 Base64 密钥时同样拒绝启动且不替换该文件，否则已加密的数据源密码将无法解密。
-- **JDBC Sink 交付语义**：通用 JDBC Sink 直接提交目标库事务，没有参与 Flink checkpoint 的两阶段提交。带主键的 UPSERT 在相同事件顺序下可幂等重放；无主键表的 UPDATE 在同一事务内先按前镜像全部列删除旧行（`NULL` 列按 `IS NULL` 匹配）再插入后镜像，完全相同的重复行会被一并删除；无主键表在故障恢复后可能出现重复行。Flink checkpoint 的 `EXACTLY_ONCE` 设置本身不等于 JDBC 端到端 exactly-once。
+- **JDBC Sink 交付语义**：通用 JDBC Sink 直接提交目标库事务，没有参与 Flink checkpoint 的两阶段提交。带主键的 UPSERT 在相同事件顺序下可幂等重放；无主键表的 UPDATE 在同一事务内先按前镜像全部列删除旧行（`NULL` 列按 `IS NULL` 匹配）再插入后镜像，完全相同的重复行会被一并删除；无主键表在故障恢复后可能出现重复行。默认拒绝无主键 schema；只有手动启用任务选项或 YAML `sink.allow-keyless: true` 才接受风险（仍须验证目标物理主键）。Flink checkpoint 的 `EXACTLY_ONCE` 设置本身不等于 JDBC 端到端 exactly-once。
 
-### PowerShell 死信重放示例
+### PowerShell 死信只读检查示例
 
 先执行 Maven 打包。
 
 ```powershell
-java -cp "target/classes;target/runtime-libs/flink-core-api-2.2.0.jar;target/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar;target/runtime-libs/*" com.dm8.cdc.app.DamengToStarRocksApp --replay-dlq corrected.json --yaml config/jdbc-pipeline.yaml
+java -cp "target/classes;target/runtime-libs/flink-core-api-2.2.0.jar;target/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar;target/runtime-libs/*" com.dm8.cdc.app.DamengToStarRocksApp --inspect-dlq incident.json
 ```

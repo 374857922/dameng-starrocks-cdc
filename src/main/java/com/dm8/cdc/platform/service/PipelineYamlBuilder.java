@@ -261,6 +261,7 @@ public final class PipelineYamlBuilder {
             if (task.dlqEnabled) {
                 sb.append("  sink.dlq-enabled: true\n");
             }
+            if (task.allowKeyless) sb.append("  sink.allow-keyless: true\n");
             sb.append("  ignore-drop-column: ").append(task.ignoreDropColumn).append("\n");
         }
 

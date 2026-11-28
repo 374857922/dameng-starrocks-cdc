@@ -71,6 +71,30 @@ class JdbcEventSinkWriterTest {
     }
 
     @Test
+    void deadLetterStopsLaterEventsAndCloseDoesNotRetry(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING()).primaryKey("id").build();
+        driver.rejectBad = true;
+        try (var writer = new JdbcEventSinkWriter(new JdbcSinkConfig(
+                "mysql", URL, "u", "p", 100, 60_000L, false, false, true), null, dir)) {
+            writer.write(new CreateTableEvent(TABLE, schema), null);
+            writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "ok")), null);
+            writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 2, "bad")), null);
+            writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 3, "later")), null);
+            assertThrows(java.io.IOException.class, () -> writer.flush(false));
+            assertThrows(java.io.IOException.class, () -> writer.flush(false));
+        }
+        assertTrue(executed.stream().anyMatch(s -> s.endsWith("[1, ok]")));
+        assertFalse(executed.stream().anyMatch(s -> s.endsWith("[3, later]")));
+        assertEquals(1, executed.stream().filter("COMMIT"::equals).count());
+        try (var files = java.nio.file.Files.list(dir)) {
+            var incidents = files.toList();
+            assertEquals(1, incidents.size());
+            assertEquals("FIX_AND_RESUME_CHECKPOINT", JdbcDeadLetterReplay.inspect(incidents.get(0)).get("recoveryPolicy"));
+        }
+    }
+
+    @Test
     void keylessSchemaRejectedByDefaultBeforeAnyWrite() throws Exception {
         Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT()).build();
         try (var writer = writer()) {
@@ -114,6 +138,7 @@ class JdbcEventSinkWriterTest {
 
     private static final class RecordingDriver implements Driver {
         private final List<String> executed;
+        private boolean rejectBad;
 
         RecordingDriver(List<String> executed) {
             this.executed = executed;
@@ -157,6 +182,9 @@ class JdbcEventSinkWriterTest {
                                 yield null;
                             }
                             case "executeBatch" -> {
+                                if (rejectBad && batch.stream().anyMatch(s -> s.endsWith("[2, bad]"))) {
+                                    throw new java.sql.SQLException("invalid data", "22001");
+                                }
                                 executed.addAll(batch);
                                 int[] counts = new int[batch.size()];
                                 batch.clear();

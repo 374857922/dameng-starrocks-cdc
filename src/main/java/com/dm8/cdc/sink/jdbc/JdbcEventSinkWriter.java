@@ -63,6 +63,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
 
     private Connection connection;
     private boolean failed;
+    private final java.nio.file.Path dlqDirectory;
     private long lastFlushTimeMs = System.currentTimeMillis();
 
     private static final class TableWriterState {
@@ -101,7 +102,14 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
             JdbcSinkConfig config,
             org.apache.flink.api.common.operators.ProcessingTimeService timeService)
             throws IOException {
+        this(config, timeService, java.nio.file.Path.of(System.getenv().getOrDefault("CDC_DLQ_DIR", "data/dlq")));
+    }
+
+    JdbcEventSinkWriter(JdbcSinkConfig config,
+            org.apache.flink.api.common.operators.ProcessingTimeService timeService,
+            java.nio.file.Path dlqDirectory) throws IOException {
         this.config = config;
+        this.dlqDirectory = dlqDirectory;
         this.dialect = JdbcDialect.of(config.getDialect());
         try {
             Class.forName(dialect.driverClassName());
@@ -285,8 +293,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
     }
 
     private void writeDeadLetter(DataChangeEvent event, SQLException error) throws IOException {
-        var directory = java.nio.file.Path.of(
-                System.getenv().getOrDefault("CDC_DLQ_DIR", "data/dlq"));
+        var directory = dlqDirectory;
         java.nio.file.Files.createDirectories(directory);
         var entry = new java.util.LinkedHashMap<String, Object>();
         entry.put("version", 2);

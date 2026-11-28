@@ -3,9 +3,9 @@
 V0.2 stabilization — initial work: bootstrap credentials, loopback listener, checkpoint preservation, cross-job selection, capture heap/queue limits, repeatable CI. Not a production certification.
 
 ## Remaining acceptance gates
-- LOB: retain strict default; verify event SCN semantics and historical flashback before implementing SCN lookup; include literal placeholder values, concurrent updates/deletes, large multibyte values and BLOB.
-- JDBC: keyless tables are not replay-safe; test duplicate/reorder recovery; add safe default and explicit opt-in policy after config migration review.
-- Dead letters: persist stable event identity/source ordering and config/schema version; require target/source freshness comparison or repair from latest source, block stale writes. Do not replay against active competing writers.
+- LOB: STRICT default and opt-in experimental SCN_LOOKUP implemented. Verify vendor event commit SCN, historical flashback, literal markers, repeated updates in one transaction, concurrent deletes, multibyte LOB and BLOB in real DM8.
+- JDBC: keyless schemas rejected by default; explicit YAML/UI opt-in implemented. Verify physical target key constraints, duplicate/reorder recovery and configuration migration.
+- Dead letters: fail-stop quarantine v2 and read-only inspection implemented; direct replay blocked. Stable source ordering/version-aware automated repair remains open (legacy v1 cannot prove ordering). Test checkpoint recovery and source reconciliation with no competing writers.
 - Checkpoints: validate actual metadata and referenced state on restore; test previous valid checkpoint fallback; implement explicit versioned lifecycle and disk retention without moving absolute state handles.
 - Kingbase: investigate multi-batch durable acknowledgements without advancing replication slot ahead of completed checkpoints.
 - Security: bounded in-flight login attempts, request size/time limits, log/DLQ redaction, trusted proxy deployment, key rotation and dependency/SBOM review.

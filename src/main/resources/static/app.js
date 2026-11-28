@@ -556,6 +556,7 @@ async function openTaskModal(taskId) {
     state.customMappings = new Map(Object.entries(existing?.customMappings || {}));
     state.mappingList = [];
     document.getElementById('task-dlq').checked = !!existing?.dlqEnabled;
+    document.getElementById('task-allow-keyless').checked = !!existing?.allowKeyless;
     state.selectedTables = new Set(existing ? (existing.tables || []) : []);
     state.editingTablePrimaryKeys = existing && existing.tablePrimaryKeys ? { ...existing.tablePrimaryKeys } : {};
     document.getElementById('task-prefix').value = existing ? (existing.tablePrefix || '') : 'dm8_';
@@ -666,7 +667,10 @@ async function loadSinkDatabasesForTask(preferredDb = null) {
     document.getElementById('task-prefix').disabled = kafka;
     document.getElementById('mapping-target').disabled = kafka;
     const dlq = document.getElementById('task-dlq');
-    dlq.disabled = ['doris', 'oceanbase', ...NON_JDBC_SINKS].includes(sinkType);
+    dlq.disabled = ['starrocks', 'doris', 'oceanbase', ...NON_JDBC_SINKS].includes(sinkType);
+    const keyless = document.getElementById('task-allow-keyless');
+    keyless.disabled = dlq.disabled;
+    if (keyless.disabled) keyless.checked = false;
     if (dlq.disabled) dlq.checked = false;
     const sel = document.getElementById('task-target-db');
     sel.innerHTML = '<option>加载中...</option>';
@@ -726,6 +730,7 @@ function collectTaskForm() {
         tableColumns: Object.fromEntries([...state.tableColumns].filter(([table]) => state.selectedTables.has(table))),
         customMappings: Object.fromEntries([...state.customMappings].filter(([table]) => state.selectedTables.has(table))),
         dlqEnabled: document.getElementById('task-dlq').checked,
+        allowKeyless: document.getElementById('task-allow-keyless').checked,
         targetDatabase: document.getElementById('task-target-db').value,
         tablePrefix: document.getElementById('task-prefix').value.trim(),
         lowerCaseTableName: document.getElementById('task-lower-case').checked,
