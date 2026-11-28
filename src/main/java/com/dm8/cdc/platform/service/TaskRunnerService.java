@@ -94,6 +94,7 @@ public class TaskRunnerService {
         public volatile long startedAt;
         public volatile String errorMessage;
         public volatile JobClient jobClient;
+        public volatile boolean launcherFinished;
         /** 防止任务处于 STARTING 阶段被用户停止时发生启停竞态导致孤儿作业 */
         public final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -179,6 +180,7 @@ public class TaskRunnerService {
         if (task == null) {
             throw new IllegalArgumentException("任务不存在: " + taskId);
         }
+        if(workers!=null&&workers.remoteGuarded(taskId))throw new IllegalStateException("远程作业尚未确认终止，禁止重复启动；请检查 Flink 集群");
         RunningTask existing = runningTasks.get(taskId);
         if (existing != null && isActive(existing.status)) {
             throw new IllegalStateException("任务正在运行中");
@@ -273,6 +275,7 @@ public class TaskRunnerService {
             Files.writeString(checkpointDir.resolve(FINGERPRINT_FILE), fingerprint, StandardCharsets.UTF_8);
         }
 
+        if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,"PENDING");
         RunningTask rt = new RunningTask(taskId);
         runningTasks.put(taskId, rt);
         if (remote != null) {
@@ -290,6 +293,7 @@ public class TaskRunnerService {
                 () -> {
                     try {
                         if (rt.cancelRequested.get()) {
+                            clearUnsubmittedRemote(taskId,remote);
                             rt.status = "STOPPED";
                             rt.appendLog("[INFO] 作业在提交前已被用户取消");
                             return;
@@ -308,6 +312,7 @@ public class TaskRunnerService {
 
                         composer.compose(pipelineDef);
                         if (rt.cancelRequested.get()) {
+                            clearUnsubmittedRemote(taskId,remote);
                             rt.status = "STOPPED";
                             rt.appendLog("[INFO] 作业在启动前已被用户取消");
                             return;
@@ -315,6 +320,7 @@ public class TaskRunnerService {
                         JobClient client = composer.getEnv().executeAsync(task.name);
                         rt.flinkJobId = client.getJobID().toHexString();
                         rt.jobClient = client;
+                        if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,rt.flinkJobId);
                         // Register before honouring a concurrent stop so the job always reaches a terminal status.
                         client.getJobExecutionResult()
                                 .whenComplete((res, err) -> recordCompletion(rt, task.name, positionManaged, err));
@@ -331,7 +337,10 @@ public class TaskRunnerService {
                         LOG.info("Task {} started with Flink JobID {}", task.name, rt.flinkJobId);
                     } catch (Throwable e) {
                         synchronized (rt) {
-                            if (rt.cancelRequested.get() && rt.jobClient == null) {
+                            if(remote!=null&&workers!=null&&workers.remoteGuarded(taskId)){
+                                rt.status="UNKNOWN";
+                                rt.errorMessage="远程提交结果未知，必须确认 Flink 作业状态";
+                            } else if (rt.cancelRequested.get() && rt.jobClient == null) {
                                 rt.status = "STOPPED";
                                 rt.appendLog("[INFO] 作业在提交过程中已被用户取消: " + e.getMessage());
                             } else {
@@ -341,7 +350,7 @@ public class TaskRunnerService {
                             }
                         }
                         LOG.error("Failed to start task {}", task.name, e);
-                    }
+                    } finally {rt.launcherFinished=true;}
                 },
                 "task-launcher-" + taskId);
         launcher.setDaemon(true);
@@ -350,8 +359,20 @@ public class TaskRunnerService {
         return getRuntimeStatus(taskId);
     }
 
+    private void clearUnsubmittedRemote(String taskId,DiagnosticService.ReplicationEndpoint remote) throws IOException{
+        if(remote!=null&&workers!=null)workers.clearRemote(taskId);
+    }
+
     private void recordCompletion(RunningTask rt, String taskName, boolean positionManaged, Throwable error) {
         synchronized (rt) {
+            if(!positionManaged&&workers!=null&&workers.remoteGuarded(rt.taskId)){
+                // A failed remote client future is not proof the remote job stopped.
+                if(error==null){
+                    try{workers.clearRemote(rt.taskId);rt.flinkStatus=JobStatus.FINISHED;rt.status="FINISHED";}
+                    catch(IOException e){rt.status="UNKNOWN";}
+                }else{rt.status="UNKNOWN";rt.errorMessage="远程作业结果未确认，请检查 Flink 集群";}
+                return;
+            }
             if (error == null) {
                 rt.flinkStatus = JobStatus.FINISHED;
                 rt.status = "FINISHED";
@@ -403,6 +424,7 @@ public class TaskRunnerService {
     public synchronized Map<String, Object> stopTask(String taskId) {
         if(workerPinned(taskId))return workers.stop(taskId);
         RunningTask rt = runningTasks.get(taskId);
+        if(rt==null&&workers!=null&&workers.remoteGuarded(taskId))return getRuntimeStatus(taskId);
         if (rt == null) {
             return getRuntimeStatus(taskId);
         }
@@ -481,6 +503,7 @@ public class TaskRunnerService {
 
     /** 管理员重置同步位点：删除任务的全部保留检查点，下次启动按启动模式重新开始。 */
     public synchronized void discardPosition(String taskId) throws IOException {
+        if(workers!=null&&workers.remoteGuarded(taskId))throw new IllegalStateException("远程作业尚未确认终止");
         if(workerPinned(taskId)){
             if(!WorkerDispatch.terminal(workers.status(taskId)))throw new IllegalStateException("Worker stop not confirmed");
             if(!WorkerDispatch.terminal(workers.reset(taskId)))throw new IllegalStateException("Worker reset not confirmed");
@@ -618,11 +641,29 @@ public class TaskRunnerService {
         };
     }
 
+    public synchronized void confirmRemoteStopped(String taskId,boolean confirmed) throws IOException{
+        if(!confirmed||workers==null||!workers.remoteGuarded(taskId))
+            throw new IllegalStateException("请明确确认远程 Flink 作业已终止");
+        var rt=runningTasks.get(taskId);
+        if(rt!=null&&(!rt.launcherFinished||!"UNKNOWN".equals(getRuntimeStatus(taskId).get("status"))))
+            throw new IllegalStateException("远程提交尚未结束或作业仍可查询，请正常停止");
+        workers.clearRemote(taskId);runningTasks.remove(taskId);
+    }
+
     public Map<String, Object> getRuntimeStatus(String taskId) {
         if(workerPinned(taskId))return workers.status(taskId);
         RunningTask rt = runningTasks.get(taskId);
         Map<String, Object> m = new LinkedHashMap<>();
         if (rt == null) {
+            if(workers!=null&&workers.remoteGuarded(taskId)){
+                var entry=workers.remoteEntry(taskId);
+                if(entry!=null){
+                    m.put("status","UNKNOWN");m.put("flinkJobId","PENDING".equals(entry.attempt())?null:entry.attempt());
+                    m.put("positionManaged",false);m.put("logs",List.of());
+                    m.put("errorMessage","控制台重启前的远程 Flink 作业尚未确认终止");
+                    m.put("remoteGuarded",true);return m;
+                }
+            }
             m.put("status", "STOPPED");
             m.put("flinkJobId", null);
             m.put("flinkStatus", null);
@@ -634,20 +675,28 @@ public class TaskRunnerService {
             m.putAll(nextStartPosition(taskId));
             return m;
         }
-        if (isActive(rt.status) && rt.jobClient != null) {
+        boolean guarded=workers!=null&&workers.remoteGuarded(taskId);
+        if ((isActive(rt.status)||guarded) && rt.jobClient != null) {
             try {
                 JobStatus status = rt.jobClient.getJobStatus().get(2, TimeUnit.SECONDS);
                 synchronized (rt) {
-                    if (isActive(rt.status)) {
+                    if (isActive(rt.status)||guarded) {
                         rt.flinkStatus = status;
                         String next = platformStatus(status);
-                        if (!rt.cancelRequested.get() || !isActive(next)) rt.status = next;
+                        if(guarded){
+                            if(status==JobStatus.CANCELED||status==JobStatus.FAILED||status==JobStatus.FINISHED){
+                                workers.clearRemote(taskId);rt.status=next;
+                            }else if(status==JobStatus.SUSPENDED)rt.status="UNKNOWN";
+                            else if(!rt.cancelRequested.get())rt.status=next;
+                        }else if (!rt.cancelRequested.get() || !isActive(next)) rt.status = next;
                     }
                 }
             } catch (Exception ignored) {
-                // Keep the last known state if Flink cannot be queried.
+                if(guarded)rt.status="UNKNOWN";
             }
         }
+        if(guarded&&workers.remoteGuarded(taskId)&&!isActive(rt.status))rt.status="UNKNOWN";
+        m.put("remoteGuarded",workers!=null&&workers.remoteGuarded(taskId));
         var capture = "RUNNING".equals(rt.status) ? CaptureProgress.forJob(rt.flinkJobId) : null;
         m.put("flinkStatus", rt.flinkStatus == null ? null : rt.flinkStatus.name());
         m.put("capturePhase", capture == null ? null : capture.phase().name());

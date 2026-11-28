@@ -92,7 +92,7 @@ public final class WorkerServer implements AutoCloseable {
             task.workerNode="";
             task.generatedYaml=null;
             store.saveDataSource(src);store.saveDataSource(sink);store.saveTask(task);
-            return runner.startTask(task.id);
+            runner.startTask(task.id);return status(task.id);
         }catch(Exception e){
             // An exception before asynchronous launch is safe; if a job is active, return actual status.
             var actual=status(req.taskId());

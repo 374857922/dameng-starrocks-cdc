@@ -37,7 +37,12 @@ final class NodeLedger implements AutoCloseable {
     synchronized Entry get(String task){return entries.get(task);}
     synchronized Map<String,Entry> all(){return Map.copyOf(entries);}
     synchronized void put(String task,Entry entry) throws IOException{
-        var next=new LinkedHashMap<>(entries);next.put(task,entry);
+        var next=new LinkedHashMap<>(entries);next.put(task,entry);persist(next);
+    }
+    synchronized void remove(String task) throws IOException{
+        var next=new LinkedHashMap<>(entries);next.remove(task);persist(next);
+    }
+    private void persist(Map<String,Entry> next) throws IOException{
         if(next.size()>10000)throw new IOException("Execution ledger capacity exceeded");
         Path parent=path.getParent();
         Path tmp=Files.getFileStore(parent).supportsFileAttributeView("posix")?

@@ -51,6 +51,10 @@ public final class WorkerDispatch implements AutoCloseable {
         return u.resolve("/");
     }
     public boolean pinned(String task){return ledger.get(task)!=null;}
+    boolean remoteGuarded(String task){return ledger.get("remote:"+task)!=null;}
+    NodeLedger.Entry remoteEntry(String task){return ledger.get("remote:"+task);}
+    void guardRemote(String task,String endpoint,String jobId) throws IOException{ledger.put("remote:"+task,new NodeLedger.Entry(endpoint,jobId));}
+    void clearRemote(String task) throws IOException{ledger.remove("remote:"+task);}
     public String pinnedNode(String task){var entry=ledger.get(task);return entry==null?null:entry.node();}
     public boolean enabled(){return !nodes.isEmpty();}
     public List<NodeView> list(){

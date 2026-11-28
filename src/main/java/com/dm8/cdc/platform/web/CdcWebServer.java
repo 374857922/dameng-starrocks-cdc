@@ -565,6 +565,12 @@ public class CdcWebServer {
                     sendJson(ex, 200, taskRunnerService.stopTask(taskId));
                     return;
                 }
+                if(parts.length==2&&"confirm-remote-stopped".equals(parts[1])&&"POST".equals(method)){
+                    requireAdmin(session);requireTask(taskId);
+                    Map<String,Boolean> body=readJson(ex,new TypeReference<>(){});
+                    taskRunnerService.confirmRemoteStopped(taskId,body!=null&&Boolean.TRUE.equals(body.get("confirmed")));
+                    sendJson(ex,200,taskRunnerService.getRuntimeStatus(taskId));return;
+                }
                 if (parts.length == 2 && "reset-position".equals(parts[1]) && "POST".equals(method)) {
                     requireAdmin(session);
                     var task = requireTask(taskId);
