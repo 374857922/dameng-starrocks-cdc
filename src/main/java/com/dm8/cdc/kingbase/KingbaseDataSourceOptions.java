@@ -59,8 +59,8 @@ public final class KingbaseDataSourceOptions {
     public static final ConfigOption<String> DECODING_PLUGIN_NAME =
             ConfigOptions.key("decoding.plugin.name")
                     .stringType()
-                    .defaultValue("test_decoding")
-                    .withDescription("KingbaseES logical decoding plugin (default 'test_decoding').");
+                    .defaultValue("syslogical_output")
+                    .withDescription("KingbaseES logical decoding plugin (default 'syslogical_output').");
 
     public static final ConfigOption<String> SCAN_STARTUP_MODE =
             ConfigOptions.key("scan.startup.mode")

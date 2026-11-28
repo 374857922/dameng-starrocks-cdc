@@ -60,6 +60,7 @@ class SecurityHardeningTest {
     void testYamlMasksSecretsByDefault() {
         PlatformModels.DataSourceConfig src = new PlatformModels.DataSourceConfig();
         src.type = "dameng";
+        src.captureEngine = "debezium";
         src.host = "127.0.0.1";
         src.port = 5236;
         src.username = "SYSDBA";

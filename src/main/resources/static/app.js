@@ -203,8 +203,33 @@ const DB_META = {
     postgres: { label: 'PostgreSQL (源/目标)', badge: 'badge-pg', port: 5432, user: 'postgres', db: 'postgres', dbLabel: '数据库名 (如 postgres)' },
     sqlserver: { label: 'SQL Server (源/目标)', badge: 'badge-mssql', port: 1433, user: 'sa', db: 'master', dbLabel: '数据库名 (如 test_db)' },
     kingbase: { label: '人大金仓 KingbaseES (源/目标)', badge: 'badge-kb', port: 54321, user: 'system', db: 'test', dbLabel: '数据库名 (如 test)' },
-    starrocks: { label: 'StarRocks (目标数仓)', badge: 'badge-sr', port: 9030, user: 'root', db: '', dbLabel: '数据库名' }
+    oceanbase: { label: 'OceanBase (MySQL 租户 · 源/目标)', badge: 'badge-sr', port: 2881, user: '', db: '', dbLabel: 'MySQL 租户数据库名' },
+    tidb: { label: 'TiDB (CDC 源 / 目标)', badge: 'badge-sr', port: 4000, user: '', db: '', dbLabel: '数据库名' },
+    mariadb: { label: 'MariaDB 10.x (源/目标)', badge: 'badge-sr', port: 3306, user: '', db: '', dbLabel: '数据库名' },
+    mongodb: { label: 'MongoDB (CDC 源)', badge: 'badge-pg', port: 27017, user: '', db: '', dbLabel: 'MongoDB 数据库名' },
+    oracle: { label: 'Oracle (源库)', badge: 'badge-dm', port: 1521, user: '', db: '', dbLabel: 'Oracle 服务名' },
+    db2: { label: 'IBM Db2 (CDC 源)', badge: 'badge-dm', port: 50000, user: 'db2inst1', db: '', dbLabel: 'Db2 数据库名' },
+    vitess: { label: 'Vitess (CDC 源)', badge: 'badge-mysql', port: 15306, portLabel: 'VTGate MySQL 端口 (默认 15306，用于选表)', user: '', db: '', dbLabel: 'Keyspace' },
+    kafka: { label: 'Kafka (目标)', badge: 'badge-sr', port: 9092, user: '', db: '', dbLabel: 'Kafka Topic' },
+    doris: { label: 'Apache Doris (目标)', badge: 'badge-sr', port: 9030, user: 'root', db: '', dbLabel: '数据库名' },
+    starrocks: { label: 'StarRocks (目标数仓)', badge: 'badge-sr', port: 9030, user: 'root', db: '', dbLabel: '数据库名' },
+    paimon: { label: 'Apache Paimon (湖仓目标)', badge: 'badge-sr', port: 9083, portLabel: 'Hive Metastore 端口 (默认 9083)', user: '', db: '', dbLabel: '' },
+    iceberg: { label: 'Apache Iceberg (湖仓目标)', badge: 'badge-sr', port: 9083, portLabel: 'Hive Metastore 端口 (默认 9083)', user: '', db: '', dbLabel: '' },
+    hudi: { label: 'Apache Hudi (湖仓目标)', badge: 'badge-sr', port: 0, user: '', db: '', dbLabel: '' },
+    fluss: { label: 'Apache Fluss (目标)', badge: 'badge-sr', port: 9123, user: '', db: '', dbLabel: '' },
+    elasticsearch: { label: 'Elasticsearch (目标)', badge: 'badge-sr', port: 9200, user: '', db: '7', dbLabel: 'Elasticsearch 主版本 (6/7/8)' },
+    maxcompute: { label: '阿里云 MaxCompute (目标)', badge: 'badge-sr', port: 0, user: '', db: '', dbLabel: 'MaxCompute 项目名' }
 };
+
+const CAPTURE_ENGINES = {
+    dameng: [['debezium', 'Debezium（需安装 DM8 适配器）']],
+    tidb: [['', 'TiCDC + Kafka 全量交接'], ['tidb-cdc', '官方 TiDB CDC（TiKV 直连，单表）']]
+};
+const SINK_ONLY_TYPES = ['starrocks', 'kafka', 'doris', 'paimon', 'iceberg', 'hudi', 'fluss', 'elasticsearch', 'maxcompute'];
+const SOURCE_ONLY_TYPES = ['oracle', 'mongodb', 'db2', 'vitess'];
+const NON_JDBC_SINKS = ['kafka', 'paimon', 'iceberg', 'hudi', 'fluss', 'elasticsearch', 'maxcompute'];
+const URI_TYPES = ['paimon', 'iceberg', 'hudi', 'maxcompute'];
+const NO_HOST_TYPES = ['hudi', 'maxcompute'];
 
 async function loadDataSources() {
     state.dataSources = await api('/api/datasources');
@@ -244,16 +269,59 @@ async function loadDataSources() {
 function onDataSourceTypeChange(isEdit = false) {
     const type = document.getElementById('ds-type').value;
     const meta = DB_META[type] || DB_META.dameng;
+    const engines = CAPTURE_ENGINES[type];
+    document.getElementById('ds-capture-engine').innerHTML = (engines || [])
+        .map(([value, label]) => `<option value="${value}">${esc(label)}</option>`).join('');
+    document.getElementById('ds-capture-group').classList.toggle('hidden', !engines);
     const isSr = type === 'starrocks';
-    document.getElementById('ds-port-label').textContent = isSr ? 'StarRocks FE 查询端口 (默认 9030)' : `服务端口 (默认 ${meta.port})`;
+    const isKafka = type === 'kafka';
+    const isUri = URI_TYPES.includes(type);
+    const isMaxCompute = type === 'maxcompute';
+    const noCredentials = isKafka || ['paimon', 'iceberg', 'hudi'].includes(type);
+    document.getElementById('ds-host-row').classList.toggle('hidden', NO_HOST_TYPES.includes(type));
+    document.getElementById('ds-host').required = !isUri;
+    document.getElementById('ds-port').required = !isUri;
+    document.getElementById('ds-host-label').textContent = isUri ? 'Hive Metastore 主机（留空使用文件系统 Catalog）' : '主机地址 (IP/域名)';
+    document.getElementById('ds-user').required = !noCredentials && !['mongodb', 'vitess', 'elasticsearch', 'fluss'].includes(type);
+    document.getElementById('ds-user').disabled = noCredentials;
+    document.getElementById('ds-pass').disabled = noCredentials;
+    document.getElementById('ds-user-label').textContent = isMaxCompute ? 'AccessKey ID' : '账号';
+    document.getElementById('ds-pass-label').textContent = isMaxCompute ? 'AccessKey Secret (编辑留空保持不变)' : '密码 (编辑留空或 ****** 保持不变)';
+    document.getElementById('ds-dbname').required = isKafka || ['oracle', 'mongodb', 'db2', 'vitess', 'maxcompute'].includes(type);
+    document.getElementById('ds-port-label').textContent = isSr ? 'StarRocks FE 查询端口 (默认 9030)' : (meta.portLabel || `服务端口 (默认 ${meta.port})`);
     document.getElementById('ds-db-label').textContent = meta.dbLabel;
-    document.getElementById('ds-dm-db-group').classList.toggle('hidden', isSr);
-    document.getElementById('ds-sr-load-group').classList.toggle('hidden', !isSr);
+    document.getElementById('ds-dm-db-group').classList.toggle('hidden', isSr || !meta.dbLabel);
+    document.getElementById('ds-uri-group').classList.toggle('hidden', !isUri);
+    document.getElementById('ds-uri-label').textContent = isMaxCompute ? 'MaxCompute Endpoint（http(s):// 开头）' : '仓库路径（本地路径或 hdfs://、s3://、oss:// 等 URI）';
+    document.getElementById('ds-uri').required = isUri;
     if (!isEdit) {
+        document.getElementById('ds-host').value = isUri ? '' : (document.getElementById('ds-host').value || '127.0.0.1');
         document.getElementById('ds-port').value = meta.port;
         document.getElementById('ds-user').value = meta.user;
         document.getElementById('ds-dbname').value = meta.db;
+        document.getElementById('ds-uri').value = '';
     }
+    refreshEndpointFields(isEdit);
+}
+
+function refreshEndpointFields(isEdit = false) {
+    const type = document.getElementById('ds-type').value;
+    const tiDbCdc = type === 'tidb' && document.getElementById('ds-capture-engine').value === 'tidb-cdc';
+    const isDoris = type === 'doris';
+    const isOceanBase = type === 'oceanbase';
+    const isVitess = type === 'vitess';
+    document.getElementById('ds-load-label').textContent = isOceanBase ? 'Binlog 接入地址（作为源库时必填）'
+        : isDoris ? 'Doris FE HTTP 地址（如 127.0.0.1:8030）'
+        : isVitess ? 'VTGate gRPC 地址（如 127.0.0.1:15991）'
+        : tiDbCdc ? 'PD 地址（host:2379，多个用逗号分隔）' : 'Stream Load 地址 (推荐 BE 8040)';
+    const loadUrl = document.getElementById('ds-loadurl');
+    loadUrl.required = isDoris || isVitess || tiDbCdc;
+    loadUrl.placeholder = isVitess ? '127.0.0.1:15991' : tiDbCdc ? '127.0.0.1:2379' : isDoris ? '127.0.0.1:8030' : '127.0.0.1:8040';
+    if (!isEdit) {
+        loadUrl.value = { starrocks: '127.0.0.1:8040', doris: '127.0.0.1:8030' }[type] || '';
+    }
+    document.getElementById('ds-sr-load-group').classList.toggle('hidden',
+        !['starrocks', 'doris', 'oceanbase', 'vitess'].includes(type) && !tiDbCdc);
 }
 
 function openDataSourceModal(type, existing = null) {
@@ -263,16 +331,18 @@ function openDataSourceModal(type, existing = null) {
     document.getElementById('ds-type').value = selType;
     document.getElementById('ds-type').disabled = !!existing;
     onDataSourceTypeChange(!!existing);
+    document.getElementById('ds-capture-engine').value = existing?.captureEngine
+        || (CAPTURE_ENGINES[selType] || [['']])[0][0];
     document.getElementById('ds-name').value = existing ? existing.name : '';
-    document.getElementById('ds-host').value = existing ? existing.host : '127.0.0.1';
+    document.getElementById('ds-host').value = existing ? existing.host : (URI_TYPES.includes(selType) ? '' : '127.0.0.1');
     if (existing) {
         document.getElementById('ds-port').value = existing.port;
         document.getElementById('ds-dbname').value = existing.databaseName || '';
         document.getElementById('ds-loadurl').value = existing.loadUrl || '';
+        document.getElementById('ds-uri').value = existing.uri || '';
         document.getElementById('ds-user').value = existing.username;
-    } else {
-        document.getElementById('ds-loadurl').value = '127.0.0.1:8040';
     }
+    refreshEndpointFields(!!existing);
     document.getElementById('ds-pass').value = existing ? '******' : '';
     document.getElementById('ds-desc').value = existing ? (existing.description || '') : '';
     document.getElementById('ds-inline-diag').classList.add('hidden');
@@ -288,11 +358,14 @@ function collectDataSourceForm() {
     return {
         id: document.getElementById('ds-id').value || null,
         type: document.getElementById('ds-type').value,
+        captureEngine: CAPTURE_ENGINES[document.getElementById('ds-type').value]
+            ? (document.getElementById('ds-capture-engine').value || null) : null,
         name: document.getElementById('ds-name').value.trim(),
         host: document.getElementById('ds-host').value.trim(),
-        port: parseInt(document.getElementById('ds-port').value, 10),
+        port: parseInt(document.getElementById('ds-port').value, 10) || 0,
         databaseName: document.getElementById('ds-dbname').value.trim(),
-        loadUrl: document.getElementById('ds-loadurl').value.trim(),
+        loadUrl: document.getElementById('ds-sr-load-group').classList.contains('hidden') ? '' : document.getElementById('ds-loadurl').value.trim(),
+        uri: URI_TYPES.includes(document.getElementById('ds-type').value) ? document.getElementById('ds-uri').value.trim() : '',
         username: document.getElementById('ds-user').value.trim(),
         password: document.getElementById('ds-pass').value,
         description: document.getElementById('ds-desc').value.trim()
@@ -381,7 +454,22 @@ async function loadTasks(silent = false) {
     }
     container.innerHTML = state.tasks.map(t => {
         const rt = t.runtime || { status: 'STOPPED' };
-        const running = ['RUNNING', 'STARTING', 'STOPPING'].includes(rt.status);
+        const running = ['RUNNING', 'STARTING', 'RESTARTING', 'FAILING', 'STOPPING'].includes(rt.status);
+        const statusLabel = {
+            STARTING: '启动中', RUNNING: '运行中', RESTARTING: '恢复中',
+            FAILING: '故障处理中', STOPPING: '停止中', STOPPED: '已停止',
+            FAILED: '失败', FINISHED: '已完成'
+        }[rt.status] || rt.status;
+        const capturePhase = {
+            CONNECTING: '正在连接源库',
+            SNAPSHOTTING: '全量快照中',
+            SNAPSHOT_COMPLETE: '全量采集完成',
+            STREAMING: '增量采集中'
+        }[rt.capturePhase];
+        const tiDbDraft = state.dataSources.some(d => d.id === t.sourceId && d.type === 'tidb' && d.captureEngine !== 'tidb-cdc');
+        const handoff = t.tiDbHandoff;
+        const handoffStatus = handoff?.confirmedAt ? '已确认导入' : handoff ? '待确认导入' : '未准备';
+        const canManageHandoff = tiDbDraft && state.user?.role === 'ADMIN';
         const chips = (t.tables || []).slice(0, 12).map(tbl => `<span class="table-chip">${esc(tbl)}</span>`).join('')
             + ((t.tables || []).length > 12 ? `<span class="table-chip">+${t.tables.length - 12} 张表...</span>` : '');
         const cityBadge = t.cityTagColumn
@@ -392,16 +480,20 @@ async function loadTasks(silent = false) {
             <div class="task-head">
                 <div class="task-title">
                     <span>${esc(t.name)}</span>
-                    <span class="badge badge-${esc(rt.status)}">${esc(rt.status)}</span>
+                    <span class="badge badge-${esc(rt.status)}" title="${esc(rt.flinkStatus || rt.status)}">${esc(statusLabel)}</span>
+                    ${capturePhase ? `<span class="badge">Debezium · ${esc(capturePhase)}</span>` : ''}
                     ${cityBadge}
+                    ${tiDbDraft ? `<span class="badge">TiDB 全量交接 · ${esc(handoffStatus)}</span>` : ''}
                 </div>
                 <div class="task-actions">
-                    ${running
+                    ${canManageHandoff && !handoff?.confirmedAt ? `<button class="btn btn-outline btn-sm" data-action="tidb-handoff" data-id="${esc(t.id)}">${handoff ? '确认全量导入' : '准备全量交接'}</button>` : ''}
+                    ${tiDbDraft && !handoff?.confirmedAt && !running ? '' : running
                 ? `<button class="btn btn-danger btn-sm" data-action="stop-task" data-id="${esc(t.id)}" ${rt.status === 'STOPPING' ? 'disabled' : ''}>⏹ 停止</button>`
                 : `<button class="btn btn-secondary btn-sm" data-action="start-task" data-id="${esc(t.id)}">▶ 启动同步</button>`}
                     <button class="btn btn-outline btn-sm" data-action="clone-task" data-id="${esc(t.id)}">📋 克隆</button>
-                    <button class="btn btn-outline btn-sm" data-action="yaml-task" data-id="${esc(t.id)}">📄 YAML</button>
-                    <button class="btn btn-outline btn-sm" data-action="open-parity" data-id="${esc(t.id)}">对账</button>
+                    ${tiDbDraft ? '' : `<button class="btn btn-outline btn-sm" data-action="yaml-task" data-id="${esc(t.id)}">📄 YAML</button>`}
+                    ${state.dataSources.some(d => (d.id === t.sinkId && ['doris', ...NON_JDBC_SINKS].includes(d.type)) || (d.id === t.sourceId && ['oracle', 'mongodb', 'tidb', 'db2', 'vitess'].includes(d.type)))
+                        ? '' : `<button class="btn btn-outline btn-sm" data-action="open-parity" data-id="${esc(t.id)}">对账</button>`}
                     <button class="btn btn-outline btn-sm" data-action="logs-task" data-id="${esc(t.id)}">📜 日志</button>
                     <button class="btn btn-outline btn-sm" data-action="edit-task" data-id="${esc(t.id)}" ${running ? 'disabled' : ''}>编辑</button>
                     <button class="btn btn-ghost btn-sm" data-action="delete-task" data-id="${esc(t.id)}">删除</button>
@@ -411,6 +503,7 @@ async function loadTasks(silent = false) {
                 <span>源库: <strong>${esc(t.sourceName)}</strong></span>
                 <span>目标库: <strong>${esc(t.sinkName)}</strong> / <code>${esc(t.targetDatabase)}</code></span>
                 <span>同步表: <code>${(t.tables || []).length} 张</code></span>
+                ${rt.captureCheckpointId != null ? `<span>已确认位点的检查点 <code>#${esc(rt.captureCheckpointId)}</code></span>` : ''}
                 <span>模式: <code>${esc(t.startupMode)}</code></span>
                 <span>DDL 演进: <code>${t.schemaChangeEnabled ? '开启' : '关闭'}</code></span>
                 ${t.snapshotChunkSize > 0 ? `<span>快照分片: <code>${t.snapshotChunkSize} 行</code></span>` : ''}
@@ -426,8 +519,8 @@ async function loadTasks(silent = false) {
 }
 
 async function openTaskModal(taskId) {
-    const validSources = state.dataSources.filter(d => d.type !== 'starrocks');
-    const validSinks = state.dataSources;
+    const validSources = state.dataSources.filter(d => !SINK_ONLY_TYPES.includes(d.type) && (d.type !== 'oceanbase' || d.loadUrl));
+    const validSinks = state.dataSources.filter(d => !SOURCE_ONLY_TYPES.includes(d.type));
     if (validSources.length === 0 || validSinks.length === 0) {
         showToast('请先配置至少一个源数据源和一个目标数据源');
         return;
@@ -551,6 +644,15 @@ function clearSelectedTables() {
 
 async function loadSinkDatabasesForTask(preferredDb = null) {
     const sinkId = document.getElementById('task-sink-id').value;
+    const sinkType = state.dataSources.find(d => d.id === sinkId)?.type;
+    const kafka = sinkType === 'kafka';
+    document.getElementById('task-target-db-label').textContent = kafka ? 'Kafka Topic' : '目标数据库 / Schema';
+    document.querySelector('[data-action="create-target-db"]').hidden = NON_JDBC_SINKS.includes(sinkType);
+    document.getElementById('task-prefix').disabled = kafka;
+    document.getElementById('mapping-target').disabled = kafka;
+    const dlq = document.getElementById('task-dlq');
+    dlq.disabled = ['doris', 'oceanbase', ...NON_JDBC_SINKS].includes(sinkType);
+    if (dlq.disabled) dlq.checked = false;
     const sel = document.getElementById('task-target-db');
     sel.innerHTML = '<option>加载中...</option>';
     try {
@@ -564,7 +666,7 @@ async function loadSinkDatabasesForTask(preferredDb = null) {
             document.getElementById('task-replica').value = res.recommendedReplicationNum;
         }
     } catch (e) {
-        sel.innerHTML = '<option value="ods_test">ods_test</option>';
+        sel.innerHTML = kafka ? '<option value=>无法加载 Topic</option>' : '<option value="ods_test">ods_test</option>';
     }
 }
 
@@ -666,6 +768,31 @@ document.getElementById('task-form').addEventListener('submit', async e => {
     }
 });
 
+async function manageTiDbHandoff(id) {
+    const task = state.tasks.find(item => item.id === id);
+    if (!task || state.user?.role !== 'ADMIN') return;
+    const handoff = task.tiDbHandoff;
+    const base = `/api/tasks/${encodeURIComponent(id)}/tidb-handoff`;
+    const tso = prompt(handoff ? '请确认目标表已导入该 TSO 的快照，并输入导入使用的 TSO' : '输入用于 TiCDC 与 Dumpling 的十进制 TSO');
+    if (tso === null) return;
+    let operation = 'confirm';
+    const payload = { tso: tso.trim() };
+    if (!handoff) {
+        operation = 'prepare';
+        const topics = state.dataSources.filter(item => item.type === 'kafka');
+        if (topics.length === 0) throw new Error('请先配置专用 Kafka Topic 数据源');
+        const choices = topics.map((item, index) => `${index + 1}. ${item.name} / ${item.databaseName}`).join('\n');
+        const choice = prompt(`请选择一个全新的单分区 Topic，输入序号：\n${choices}`);
+        if (choice === null) return;
+        const topic = topics[Number(choice.trim()) - 1];
+        if (!topic) throw new Error('无效的 Topic 序号');
+        payload.kafkaDataSourceId = topic.id;
+    }
+    await api(`${base}/${operation}`, { method: 'POST', body: JSON.stringify(payload) });
+    await loadTasks();
+    showToast(handoff ? '全量导入已确认' : '全量交接已准备');
+}
+
 async function startTask(id) {
     try {
         await api(`/api/tasks/${id}/start`, { method: 'POST' });
@@ -701,7 +828,7 @@ function showTaskYaml(id) {
 function openCloneTaskModal(id) {
     const t = state.tasks.find(x => x.id === id);
     if (!t) return;
-    const validSources = state.dataSources.filter(d => d.type !== 'starrocks');
+    const validSources = state.dataSources.filter(d => !SINK_ONLY_TYPES.includes(d.type) && (d.type !== 'oceanbase' || d.loadUrl));
     const srcSel = document.getElementById('clone-source-id');
     srcSel.innerHTML = validSources.map(d => `<option value="${esc(d.id)}">[${esc(d.type.toUpperCase())}] ${esc(d.name)}</option>`).join('');
     srcSel.value = t.sourceId;
@@ -756,7 +883,7 @@ async function loadGlobalLogs() {
 }
 
 function populateVerifySinks() {
-    const sinks = state.dataSources;
+    const sinks = state.dataSources.filter(d => !['doris', ...NON_JDBC_SINKS, ...SOURCE_ONLY_TYPES].includes(d.type));
     const sel = document.getElementById('verify-sink-id');
     const prev = sel.value;
     sel.innerHTML = sinks.map(d => `<option value="${esc(d.id)}">[${esc(d.type.toUpperCase())}] ${esc(d.name)}</option>`).join('');
@@ -1091,6 +1218,7 @@ document.addEventListener('click', e => {
         case 'diag-ds': runDataSourceDiagnostic(id); break;
         case 'edit-ds': editDataSource(id); break;
         case 'delete-ds': deleteDataSource(id); break;
+        case 'tidb-handoff': manageTiDbHandoff(id).catch(error => showToast(error.message)); break;
         case 'start-task': startTask(id); break;
         case 'stop-task': stopTask(id); break;
         case 'clone-task': openCloneTaskModal(id); break;
@@ -1112,6 +1240,8 @@ document.addEventListener('change', e => {
 
 document.getElementById('verify-sink-id').addEventListener('change', loadVerifyDatabases);
 document.getElementById('ds-type').addEventListener('change', () => onDataSourceTypeChange(false));
+document.getElementById('ds-capture-engine').addEventListener('change',
+    () => refreshEndpointFields(!!document.getElementById('ds-id').value));
 document.getElementById('task-source-id').addEventListener('change', () => {
     state.selectedTables.clear();
     state.editingTablePrimaryKeys = {};

@@ -23,6 +23,7 @@ import java.util.Map;
  * <p>支持单引号转义 {@code ''}、中文 UTF-8、{@code NULL}/{@code IS NULL}、{@code DATE'...'}、{@code TIMESTAMP'...'}、
  * {@code TO_DATE}/{@code TO_TIMESTAMP}、{@code HEXTORAW}/{@code 0x...} 及 {@code EMPTY_CLOB/BLOB}。
  */
+@Deprecated
 public final class DamengSqlRedoParser {
 
     private DamengSqlRedoParser() {}

@@ -87,6 +87,9 @@ public interface JdbcDialect extends Serializable {
             throw new IllegalArgumentException("JDBC sink dialect is required");
         }
         switch (dialect.trim().toLowerCase(Locale.ROOT)) {
+            case "oceanbase":
+            case "tidb":
+            case "mariadb":
             case "mysql":
                 return new MySqlDialect();
             case "postgres":

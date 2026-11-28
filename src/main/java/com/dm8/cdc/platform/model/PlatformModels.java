@@ -23,9 +23,11 @@ public final class PlatformModels {
         public String id;
         public String name;
         public String type; // "dameng" | "starrocks"
+        public String captureEngine; // Debezium selection for sources with a platform-managed adapter
         public String host;
         public int port;
         public String loadUrl; // StarRocks Stream Load HTTP endpoint (e.g. 127.0.0.1:8040)
+        public String uri; // Lakehouse warehouse path or MaxCompute endpoint
         public String databaseName; // DM8 database name (default DAMENG)
         public String username;
         public String password;
@@ -79,6 +81,7 @@ public final class PlatformModels {
         /** 选表时采集的源表主键映射（SCHEMA.TABLE -> 主键列清单），用于自动生成联合主键 */
         public Map<String, List<String>> tablePrimaryKeys = new LinkedHashMap<>();
         public String remoteFlinkCluster = ""; // blank = built-in MiniCluster
+        public com.dm8.cdc.tidb.TiDbHandoff.State tiDbHandoff;
         public String generatedYaml;
         public long createdAt;
         public long updatedAt;

@@ -71,6 +71,7 @@ class ProvincialScaleUpgradeTest {
     void testTransformCityTagCompositePkParsesWithOfficialFlinkCdc37Parser() throws Exception {
         PlatformModels.DataSourceConfig src = new PlatformModels.DataSourceConfig();
         src.type = "dameng";
+        src.captureEngine = "debezium";
         src.name = "广州达梦库";
         src.host = "127.0.0.1";
         src.port = 5236;
@@ -132,6 +133,7 @@ class ProvincialScaleUpgradeTest {
     void testInvalidCityTagColumnRejected() {
         PlatformModels.DataSourceConfig src = new PlatformModels.DataSourceConfig();
         src.type = "dameng";
+        src.captureEngine = "debezium";
         src.host = "127.0.0.1";
         src.port = 5236;
         src.username = "SYSDBA";
@@ -197,6 +199,7 @@ class ProvincialScaleUpgradeTest {
         // 验证省厅达梦防打爆护航参数（限速休眠、批量大小、关闭自动建表、拦截 DROP COLUMN）正确生成至 YAML
         PlatformModels.DataSourceConfig dmSrc = new PlatformModels.DataSourceConfig();
         dmSrc.type = "dameng";
+        dmSrc.captureEngine = "debezium";
         dmSrc.host = "127.0.0.1";
         dmSrc.port = 5236;
         dmSrc.username = "SYSDBA";

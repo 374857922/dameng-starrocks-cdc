@@ -1,0 +1,181 @@
+package com.dm8.cdc.platform.service;
+
+import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
+import com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig;
+import org.apache.flink.cdc.cli.parser.YamlPipelineDefinitionParser;
+import org.apache.flink.cdc.common.configuration.ConfigOption;
+import org.apache.flink.cdc.common.configuration.Configuration;
+import org.apache.flink.cdc.common.factories.DataSinkFactory;
+import org.apache.flink.cdc.common.factories.DataSourceFactory;
+import org.apache.flink.cdc.common.factories.Factory;
+import org.apache.flink.cdc.composer.definition.PipelineDef;
+import org.apache.flink.cdc.composer.utils.FactoryDiscoveryUtils;
+import org.junit.jupiter.api.Test;
+
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** Every option the platform writes must be one the official connector factory accepts. */
+class OfficialConnectorsYamlTest {
+    private static final List<String> FORWARDED_PREFIXES =
+            List.of("catalog.properties.", "properties.", "table.properties.", "hoodie.");
+
+    @Test
+    void officialSinksReceiveOnlyDeclaredOptions() throws Exception {
+        var source = source("mysql");
+        Map<String, DataSourceConfig> sinks = Map.of(
+                "elasticsearch", sink("elasticsearch", ds -> { ds.port = 9200; ds.databaseName = "8"; }),
+                "fluss", sink("fluss", ds -> ds.port = 9123),
+                "hudi", sink("hudi", ds -> { ds.host = ""; ds.uri = "/data/hudi"; }),
+                "iceberg", sink("iceberg", ds -> { ds.host = ""; ds.uri = "/data/iceberg"; }),
+                "paimon", sink("paimon", ds -> { ds.port = 9083; ds.uri = "hdfs://nn:8020/paimon"; }),
+                "maxcompute", sink("maxcompute", ds -> {
+                    ds.host = ""; ds.uri = "https://service.cn-hangzhou.maxcompute.aliyun.com/api"; ds.databaseName = "proj";
+                }),
+                "oceanbase", sink("oceanbase", ds -> ds.port = 2881));
+        for (var entry : sinks.entrySet()) {
+            String yaml = PipelineYamlBuilder.buildYaml(source, entry.getValue(), task("APP.ORDERS"));
+            PipelineDef def = parse(yaml);
+            assertEquals(entry.getKey(), def.getSink().getType(), yaml);
+            assertDeclared(FactoryDiscoveryUtils.getFactoryByIdentifier(entry.getKey(), DataSinkFactory.class),
+                    def.getSink().getConfig(), yaml);
+            assertFalse(yaml.contains("sink-secret"), "masked YAML must not leak the sink secret: " + yaml);
+        }
+    }
+
+    @Test
+    void lakehouseCatalogFollowsMetastoreHost() {
+        var source = source("mysql");
+        var paimon = sink("paimon", ds -> { ds.host = ""; ds.uri = "/data/paimon"; });
+        String filesystem = PipelineYamlBuilder.buildYaml(source, paimon, task("APP.ORDERS"));
+        assertTrue(filesystem.contains("catalog.properties.metastore: filesystem"), filesystem);
+        assertFalse(filesystem.contains("thrift://"), filesystem);
+
+        paimon.host = "hms.example.test";
+        paimon.port = 9083;
+        String hive = PipelineYamlBuilder.buildYaml(source, paimon, task("APP.ORDERS"));
+        assertTrue(hive.contains("catalog.properties.metastore: hive"), hive);
+        assertTrue(hive.contains("catalog.properties.uri: \"thrift://hms.example.test:9083\""), hive);
+
+        var maxCompute = sink("maxcompute", ds -> {
+            ds.host = ""; ds.uri = "https://mc.example.test/api"; ds.databaseName = "proj";
+        });
+        String masked = PipelineYamlBuilder.buildYaml(source, maxCompute, task("APP.ORDERS"));
+        assertTrue(masked.contains("access-key: \"${SINK_PASSWORD}\""), masked);
+
+        var dlqTask = task("APP.ORDERS");
+        dlqTask.dlqEnabled = true;
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, paimon, dlqTask));
+        paimon.uri = "";
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, paimon, task("APP.ORDERS")));
+    }
+
+    @Test
+    void officialFlinkSourcesReceiveOnlyDeclaredOptions() throws Exception {
+        var sink = sink("mysql", ds -> ds.port = 3306);
+        var db2 = source("db2");
+        db2.port = 50000;
+        db2.databaseName = "TESTDB";
+        var vitess = source("vitess");
+        vitess.port = 15306;
+        vitess.databaseName = "commerce";
+        vitess.loadUrl = "vtgate.example.test:15991";
+        var tidb = source("tidb");
+        tidb.captureEngine = "tidb-cdc";
+        tidb.loadUrl = "pd1.example.test:2379, pd2.example.test:2379";
+
+        Map<String, Object[]> cases = Map.of(
+                "db2-cdc", new Object[]{db2, task("DB2INST1.ORDERS"), "initial"},
+                "vitess-cdc", new Object[]{vitess, task("commerce.orders"), "latest-offset"},
+                "tidb-cdc", new Object[]{tidb, task("app.orders"), "initial"});
+        for (var entry : cases.entrySet()) {
+            var task = (SyncTaskConfig) entry.getValue()[1];
+            task.startupMode = (String) entry.getValue()[2];
+            String yaml = PipelineYamlBuilder.buildYaml((DataSourceConfig) entry.getValue()[0], sink, task);
+            PipelineDef def = parse(yaml);
+            assertEquals(entry.getKey(), def.getSource().getType(), yaml);
+            assertDeclared(FactoryDiscoveryUtils.getFactoryByIdentifier(entry.getKey(), DataSourceFactory.class),
+                    def.getSource().getConfig(), yaml);
+        }
+        assertTrue(PipelineYamlBuilder.buildYaml(tidb, sink, task("app.orders"))
+                .contains("pd-addresses: \"pd1.example.test:2379,pd2.example.test:2379\""));
+    }
+
+    @Test
+    void sourceRestrictionsAreEnforcedBeforeSubmission() {
+        var sink = sink("mysql", ds -> ds.port = 3306);
+        var vitess = source("vitess");
+        vitess.databaseName = "commerce";
+        vitess.loadUrl = "vtgate.example.test:15991";
+        var initial = task("commerce.orders");
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(vitess, sink, initial));
+        var otherKeyspace = task("other.orders");
+        otherKeyspace.startupMode = "latest-offset";
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(vitess, sink, otherKeyspace));
+
+        var tidb = source("tidb");
+        tidb.captureEngine = "tidb-cdc";
+        tidb.loadUrl = "pd.example.test:2379";
+        var twoTables = task("app.orders");
+        twoTables.tables = List.of("app.orders", "app.users");
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(tidb, sink, twoTables));
+        tidb.loadUrl = "";
+        assertThrows(IllegalArgumentException.class, () -> DiagnosticService.validateDataSourceConfig(tidb));
+
+        var db2 = source("db2");
+        assertThrows(IllegalArgumentException.class, () -> DiagnosticService.validateDataSourceConfig(db2));
+    }
+
+    private static void assertDeclared(Factory factory, Configuration config, String yaml) {
+        Set<String> declared = new HashSet<>();
+        for (ConfigOption<?> option : factory.requiredOptions()) {
+            declared.add(option.key());
+            assertTrue(config.contains(option), "missing required " + option.key() + " in\n" + yaml);
+        }
+        factory.optionalOptions().forEach(option -> declared.add(option.key()));
+        for (String key : config.toMap().keySet()) {
+            assertTrue(declared.contains(key) || FORWARDED_PREFIXES.stream().anyMatch(key::startsWith),
+                    factory.identifier() + " does not declare " + key + " in\n" + yaml);
+        }
+    }
+
+    private static PipelineDef parse(String yaml) throws Exception {
+        return new YamlPipelineDefinitionParser().parse(yaml, new Configuration());
+    }
+
+    private static SyncTaskConfig task(String table) {
+        var task = new SyncTaskConfig();
+        task.tables = List.of(table);
+        task.tablePrimaryKeys = Map.of(table, List.of("ID"));
+        return task;
+    }
+
+    private static DataSourceConfig source(String type) {
+        var ds = new DataSourceConfig();
+        ds.type = type;
+        ds.host = "localhost";
+        ds.port = 4000;
+        ds.username = "reader";
+        ds.password = "source-secret";
+        return ds;
+    }
+
+    private static DataSourceConfig sink(String type, java.util.function.Consumer<DataSourceConfig> customizer) {
+        var ds = new DataSourceConfig();
+        ds.type = type;
+        ds.name = type + " target";
+        ds.host = "localhost";
+        ds.port = 1234;
+        ds.username = "writer";
+        ds.password = "sink-secret";
+        customizer.accept(ds);
+        return ds;
+    }
+}

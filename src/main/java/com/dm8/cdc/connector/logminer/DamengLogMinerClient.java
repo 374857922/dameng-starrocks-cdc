@@ -42,6 +42,7 @@ import java.util.Set;
  * 确保 Flink 重启后不会丢失跨窗口事务。
  * </ol>
  */
+@Deprecated
 public class DamengLogMinerClient {
 
     private static final Logger LOG = LoggerFactory.getLogger(DamengLogMinerClient.class);

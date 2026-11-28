@@ -25,9 +25,192 @@ class OperationsFeaturesTest {
     Path directory;
 
     @Test
+    void flinkStatesRemainDistinctFromCaptureProgress() {
+        assertEquals("STARTING", TaskRunnerService.platformStatus(org.apache.flink.api.common.JobStatus.INITIALIZING));
+        assertEquals("RUNNING", TaskRunnerService.platformStatus(org.apache.flink.api.common.JobStatus.RUNNING));
+        assertEquals("RESTARTING", TaskRunnerService.platformStatus(org.apache.flink.api.common.JobStatus.RESTARTING));
+        assertEquals("FAILING", TaskRunnerService.platformStatus(org.apache.flink.api.common.JobStatus.FAILING));
+        assertEquals("STOPPED", TaskRunnerService.platformStatus(org.apache.flink.api.common.JobStatus.CANCELED));
+    }
+
+    @Test
+    void damengCaptureEngineSelectsPipelineWithoutChangingTarget() {
+        var source = config("dameng");
+        var sink = config("mysql");
+        var task = new SyncTaskConfig();
+        task.tables = List.of("APP.ORDERS");
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, sink, task));
+        source.captureEngine = "logminer";
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, sink, task));
+        source.captureEngine = "debezium";
+        String yaml = PipelineYamlBuilder.buildYaml(source, sink, task);
+        assertTrue(yaml.contains("type: dameng-debezium\n"));
+        assertTrue(yaml.contains("type: jdbc\n"));
+        assertTrue(yaml.contains("${SOURCE_PASSWORD}"));
+        assertThrows(IllegalStateException.class, () -> SourceConnectorManager.validateInstalled(source));
+        source.captureEngine = "unknown";
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, sink, task));
+    }
+
+    @Test
+    void kingbaseUsesDebeziumAndASeparateReplicationSlot() {
+        var source = config("kingbase");
+        var sink = config("starrocks");
+        var task = new SyncTaskConfig();
+        task.id = "kingbase-orders";
+        task.tables = List.of("public.orders");
+        String yaml = PipelineYamlBuilder.buildYaml(source, sink, task);
+        assertTrue(yaml.contains("type: kingbase-debezium\n"));
+        assertTrue(yaml.contains("slot.name: \"dbz_kb_kingbase_orders\""));
+        assertTrue(yaml.contains("sink.properties.strict_mode: true"));
+        task.startupMode = "latest-offset";
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, sink, task));
+    }
+
+    @Test
+    void changingKafkaConfigurationInvalidatesPersistedTiDbConfirmation() throws Exception {
+        var store = new PlatformStore(directory.toFile());
+        var source = store.saveDataSource(config("tidb"));
+        var sink = store.saveDataSource(config("mysql"));
+        var kafka = store.saveDataSource(config("kafka"));
+        var task = new SyncTaskConfig();
+        task.sourceId = source.id;
+        task.sinkId = sink.id;
+        task.tables = List.of("app.orders");
+        store.saveTask(task);
+        var handoff = new com.dm8.cdc.tidb.TiDbHandoff.State("123", kafka.id, "cluster", "topic",
+                "topicId", 0, 1, 2, List.of());
+        store.saveTiDbHandoff(task, null, handoff, source, sink, kafka);
+
+        var replacement = config("kafka");
+        replacement.id = kafka.id;
+        replacement.port = 19092;
+        store.saveDataSource(replacement);
+
+        assertNull(store.findTask(task.id).tiDbHandoff);
+        assertNull(new PlatformStore(directory.toFile()).findTask(task.id).tiDbHandoff);
+        assertThrows(IllegalStateException.class,
+                () -> store.saveTiDbHandoff(task, null, handoff, source, sink, kafka));
+    }
+
+    @Test
+    void tiDbYamlUsesConfirmedHandoffAndSupportsBothTargets() throws Exception {
+        var source = config("tidb");
+        var kafka = config("kafka");
+        kafka.id = "broker";
+        kafka.port = 9092;
+        kafka.databaseName = "ti-cdc";
+        var task = new SyncTaskConfig();
+        task.tables = List.of("app.orders");
+        var column = new com.dm8.cdc.tidb.TiDbPipelineSourceFactory.ColumnSpec("id", "BIGINT", false, 0, 0, "bigint");
+        var table = new com.dm8.cdc.tidb.TiDbPipelineSourceFactory.TableSpec("app", "orders", List.of(column), List.of("id"));
+        assertThrows(IllegalArgumentException.class,
+                () -> PipelineYamlBuilder.buildYaml(source, config("mysql"), task, false, kafka));
+        task.tiDbHandoff = new com.dm8.cdc.tidb.TiDbHandoff.State("123", kafka.id, "cluster", "ti-cdc",
+                "topic", 0, 1, 2, List.of(table));
+        for (String target : List.of("mysql", "starrocks")) {
+            String yaml = PipelineYamlBuilder.buildYaml(source, config(target), task, true, kafka);
+            assertTrue(yaml.contains("type: tidb"));
+            assertTrue(yaml.contains("handoff.offset: 0"));
+            assertTrue(yaml.contains("handoff.schemas:"));
+            assertTrue(yaml.contains("${SINK_PASSWORD}"));
+            assertFalse(yaml.contains("${SOURCE_PASSWORD}"));
+            var pipeline = new YamlPipelineDefinitionParser().parse(yaml, new Configuration());
+            var factory = java.util.ServiceLoader.load(org.apache.flink.cdc.common.factories.Factory.class)
+                    .stream().map(java.util.ServiceLoader.Provider::get)
+                    .filter(item -> item.identifier().equals(pipeline.getSource().getType()))
+                    .map(org.apache.flink.cdc.common.factories.DataSourceFactory.class::cast)
+                    .findFirst().orElseThrow();
+            var context = new org.apache.flink.cdc.common.factories.FactoryHelper.DefaultContext(
+                    pipeline.getSource().getConfig(), pipeline.getConfig(), getClass().getClassLoader());
+            var sourceConnector = factory.createDataSource(context);
+            var tableId = org.apache.flink.cdc.common.event.TableId.tableId("app", "orders");
+            assertEquals(List.of("id"), sourceConnector.getMetadataAccessor().getTableSchema(tableId).primaryKeys());
+            assertInstanceOf(org.apache.flink.cdc.common.source.FlinkSourceProvider.class,
+                    sourceConnector.getEventSourceProvider());
+            if (target.equals("mysql")) assertTrue(yaml.contains("auto-create-table: false"));
+        }
+    }
+
+    @Test
+    void oceanBaseSourceUsesBinlogEndpointWhileTargetUsesOfficialSink() {
+        var source = config("oceanbase");
+        source.host = "sql.example.test";
+        source.port = 2881;
+        source.loadUrl = "cdc.example.test:2983";
+        var sink = config("oceanbase");
+        sink.port = 2881;
+        var task = new SyncTaskConfig();
+        task.tables = List.of("APP.ORDERS");
+        task.tablePrimaryKeys = Map.of("APP.ORDERS", List.of("ID"));
+
+        String yaml = PipelineYamlBuilder.buildYaml(source, sink, task);
+        assertTrue(yaml.contains("type: mysql"));
+        assertTrue(yaml.contains("cdc.example.test"));
+        assertTrue(yaml.contains("port: 2983"));
+        assertFalse(yaml.contains("sql.example.test"));
+        assertTrue(yaml.contains("sink:\n  type: oceanbase\n"));
+        assertTrue(yaml.contains("url: \"jdbc:mysql://localhost:2881/"));
+        task.dlqEnabled = true;
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, sink, task));
+        task.dlqEnabled = false;
+
+        task.tablePrimaryKeys = Map.of();
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, sink, task));
+    }
+
+    @Test
+    void mongoYamlUsesSelectedCollectionsAndMasksCredentials() {
+        var source = config("mongodb");
+        source.databaseName = "app";
+        source.port = 27017;
+        source.username = "reader";
+        source.password = "fixture-only-password";
+        var task = new SyncTaskConfig();
+        task.parallelism = 1;
+        task.tables = List.of("app.orders");
+        String yaml = PipelineYamlBuilder.buildYaml(source, config("mysql"), task);
+        assertTrue(yaml.contains("type: mongodb"));
+        assertTrue(yaml.contains("hosts:"));
+        assertTrue(yaml.contains("app.orders"));
+        assertTrue(yaml.contains("${SOURCE_PASSWORD}"));
+        assertFalse(yaml.contains("fixture-only-password"));
+        assertFalse(yaml.contains("hostname:"));
+
+        task.tables = List.of("other.orders");
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, config("mysql"), task));
+    }
+
+    @Test
+    void dorisYamlUsesOfficialSinkAndMasksCredentials() {
+        var source = config("dameng");
+        source.captureEngine = "debezium";
+        var sink = config("doris");
+        sink.port = 9030;
+        sink.loadUrl = "localhost:8030";
+        var task = new SyncTaskConfig();
+        task.tables = List.of("APP.ORDERS");
+        task.targetDatabase = "ods";
+        var yaml = PipelineYamlBuilder.buildYaml(source, sink, task);
+        assertTrue(yaml.contains("type: doris"));
+        assertTrue(yaml.contains("localhost:8030"));
+        assertTrue(yaml.contains("${SINK_PASSWORD}"));
+        assertTrue(yaml.contains("ods.orders"));
+        assertFalse(yaml.contains("dialect:"));
+
+        task.dlqEnabled = true;
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, sink, task));
+        task.dlqEnabled = false;
+        sink.loadUrl = "localhost:99999";
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, sink, task));
+    }
+
+    @Test
     void mappingAndSharedRouteSurviveRedactedBackupAndImport() throws Exception {
         var store = new PlatformStore(directory.toFile());
-        var source = store.saveDataSource(config("dameng"));
+        var dameng = config("dameng");
+        dameng.captureEngine = "debezium";
+        var source = store.saveDataSource(dameng);
         var sink = store.saveDataSource(config("mysql"));
         var task = new SyncTaskConfig();
         task.sourceId = source.id;
@@ -86,6 +269,27 @@ class OperationsFeaturesTest {
         var rows = new ObjectMapper().readTree(export.toFile());
         assertEquals(2, rows.size());
         assertEquals("/api/datasources/d", rows.get(1).get("resource").asText());
+    }
+
+    @Test
+    void storeLoadsLegacyLogMinerTaskWithoutFailing() throws Exception {
+        var legacy = config("dameng");
+        legacy.id = "ds-legacy";
+        var sink = config("mysql");
+        sink.id = "ds-sink";
+        var task = new SyncTaskConfig();
+        task.id = "task-legacy";
+        task.sourceId = legacy.id;
+        task.sinkId = sink.id;
+        task.tables = List.of("APP.ORDERS");
+        task.generatedYaml = "stored";
+        var state = new com.dm8.cdc.platform.model.PlatformModels.PlatformState();
+        state.dataSources = List.of(legacy, sink);
+        state.tasks = List.of(task);
+        new ObjectMapper().writeValue(directory.resolve("platform-store.json").toFile(), state);
+
+        var store = new PlatformStore(directory.toFile());
+        assertEquals("stored", store.findTask("task-legacy").generatedYaml);
     }
 
     private static DataSourceConfig config(String type) {

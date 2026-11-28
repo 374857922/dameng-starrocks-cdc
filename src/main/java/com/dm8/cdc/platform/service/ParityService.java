@@ -25,6 +25,13 @@ public final class ParityService {
     public record RepairResult(int inserted, int updated, int unchangedOrMissing) {}
 
     public List<String> columns(DataSourceConfig source, String name) throws SQLException {
+        if ("mongodb".equalsIgnoreCase(source.type)) {
+            String prefix = source.databaseName == null ? "" : source.databaseName.trim() + ".";
+            if (prefix.isEmpty() || !name.startsWith(prefix) || !name.substring(prefix.length()).matches("[A-Za-z0-9_-]+")) {
+                throw new IllegalArgumentException("集合不属于配置中的 MongoDB 数据库");
+            }
+            return List.of("_id", "document_json");
+        }
         try (var table = new Table(source, name)) {
             return table.columns();
         }
@@ -270,6 +277,12 @@ public final class ParityService {
         private final Timestamp to;
 
         Tables(DataSourceConfig src, DataSourceConfig dst, SyncTaskConfig task, Request request) throws SQLException {
+            if (ConnectorTypes.PARITY_UNSUPPORTED_SOURCES.contains(src.type) || ConnectorTypes.isTiDbCdc(src)) {
+                throw new IllegalArgumentException("该源连接器暂不支持数据库对账或补数");
+            }
+            if ("doris".equalsIgnoreCase(dst.type) || ConnectorTypes.NON_JDBC_SINKS.contains(dst.type)) {
+                throw new IllegalArgumentException("该目标连接器暂不支持数据库对账或补数");
+            }
             String table = request.table;
             if (table == null || task.tables == null || !task.tables.contains(table)) {
                 throw new IllegalArgumentException("请选择任务中明确配置的源表");

@@ -1,0 +1,91 @@
+package com.dm8.cdc.connector.debezium;
+
+import com.dm8.cdc.kingbase.KingbaseDataSourceFactory;
+import org.apache.flink.cdc.common.configuration.ConfigOption;
+import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.factories.DataSourceFactory;
+import org.apache.flink.cdc.common.factories.FactoryHelper;
+import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.source.DataSource;
+import org.apache.flink.cdc.common.source.FlinkSourceProvider;
+import org.apache.flink.cdc.common.source.MetadataAccessor;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.LinkedHashMap;
+import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
+
+import static com.dm8.cdc.kingbase.KingbaseDataSourceOptions.*;
+
+public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
+    public static final String IDENTIFIER = "kingbase-debezium";
+    private final KingbaseDataSourceFactory metadataFactory = new KingbaseDataSourceFactory();
+
+    @Override public String identifier() { return IDENTIFIER; }
+    @Override public Set<ConfigOption<?>> requiredOptions() { return metadataFactory.requiredOptions(); }
+    @Override public Set<ConfigOption<?>> optionalOptions() { return metadataFactory.optionalOptions(); }
+
+    public static Path requireInstalled() {
+        var launcher = Path.of("scripts/run-direct-kingbase-capture-worker.sh").toAbsolutePath().normalize();
+        var connector = Path.of("target/vendor/restcloud-debezium/debezium-connector-kingbase-1.9.7.Final-restcloud-compat.jar");
+        if (!Files.isRegularFile(launcher) || !Files.isRegularFile(connector)) {
+            throw new IllegalStateException("请先运行 bash scripts/prepare-restcloud-kingbase-connector.sh");
+        }
+        return launcher;
+    }
+
+    @Override
+    public DataSource createDataSource(Context context) {
+        FactoryHelper.createFactoryHelper(this, context).validate();
+        var launcher = requireInstalled();
+        var config = context.getFactoryConfiguration();
+        if (!"initial".equals(config.get(SCAN_STARTUP_MODE))) {
+            throw new IllegalArgumentException("Kingbase Debezium 首次接入仅支持 initial，后续通过 checkpoint 恢复");
+        }
+        String slot = config.get(SLOT_NAME);
+        if (!slot.matches("[a-z0-9_]{1,63}")) {
+            throw new IllegalArgumentException("Kingbase Debezium slot.name 只能使用小写字母、数字和下划线，长度 1–63");
+        }
+        String plugin = config.get(DECODING_PLUGIN_NAME);
+        if (!Set.of("test_decoding", "syslogical_output", "decoderbufs").contains(plugin)) {
+            throw new IllegalArgumentException("Kingbase Debezium 不支持此逻辑复制插件");
+        }
+
+        String database = config.get(DATABASE_NAME);
+        var metadata = metadataFactory.createDataSource(context).getMetadataAccessor();
+        var schemas = new LinkedHashMap<TableId, Schema>();
+        for (var table : metadata.listTables(database, null)) {
+            var schema = metadata.getTableSchema(table);
+            if (schema.primaryKeys().isEmpty()) throw new IllegalArgumentException("请选择带主键的 Kingbase 表: " + table);
+            schemas.put(table, schema);
+        }
+        if (schemas.isEmpty()) throw new IllegalArgumentException("Kingbase Debezium 未匹配到源表");
+
+        var settings = new LinkedHashMap<String, String>();
+        settings.put("capture.connector", "kingbase");
+        settings.put("name", "kingbase-" + slot);
+        settings.put("database.server.name", "kingbase-" + slot);
+        settings.put("database.hostname", config.get(HOSTNAME));
+        settings.put("database.port", String.valueOf(config.get(PORT)));
+        settings.put("database.user", config.get(USERNAME));
+        settings.put("database.password", config.get(PASSWORD));
+        settings.put("database.dbname", database);
+        settings.put("snapshot.mode", "initial");
+        settings.put("snapshot.fetch.size", String.valueOf(config.get(SNAPSHOT_FETCH_SIZE)));
+        settings.put("poll.interval.ms", String.valueOf(config.get(POLL_INTERVAL_MS)));
+        settings.put("slot.name", slot);
+        settings.put("slot.drop.on.stop", "false");
+        settings.put("plugin.name", plugin);
+        settings.put("table.include.list", schemas.keySet().stream()
+                .map(table -> Pattern.quote(table.getSchemaName() + "." + table.getTableName()))
+                .collect(Collectors.joining(",")));
+        var source = new DirectDamengSource(settings, schemas, launcher.toString());
+        return new DataSource() {
+            @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
+            @Override public MetadataAccessor getMetadataAccessor() { return metadata; }
+            @Override public boolean isParallelMetadataSource() { return false; }
+        };
+    }
+}

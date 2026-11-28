@@ -1,6 +1,6 @@
 # Copy this file to dameng-to-starrocks.yaml and fill in the connection values.
 source:
-  type: dameng
+  type: dameng-debezium
   name: dm8_source
   hostname: 127.0.0.1
   port: 5236
@@ -10,7 +10,6 @@ source:
   tables: "YOUR_SCHEMA.YOUR_TABLE"
   tables.exclude: ""
   scan.startup.mode: initial
-  logminer.poll-interval-ms: 1000
   schema-change.enabled: true
   server-time-zone: Asia/Shanghai
 

@@ -80,10 +80,8 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
     private final DamengSchemaResolver schemaResolver;
     private final DamengLogMinerClient logMinerClient;
 
-    private final BlockingQueue<Event> eventQueue = new ArrayBlockingQueue<>(EVENT_QUEUE_CAPACITY);
+    private final BlockingQueue<QueueEntry> eventQueue = new ArrayBlockingQueue<>(EVENT_QUEUE_CAPACITY);
     private final Object availabilityLock = new Object();
-    private final Object queueDrainLock = new Object();
-    private int pendingEventCount;
     private CompletableFuture<Void> availableFuture = new CompletableFuture<>();
 
     private final AtomicBoolean running = new AtomicBoolean(true);
@@ -92,7 +90,19 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
     private volatile String activeSplitId;
     private volatile boolean snapshotCompleted;
     private volatile long checkpointScn = -1L;
-    private final Set<String> completedSnapshotTables = Collections.synchronizedSet(new LinkedHashSet<>());
+    private volatile long scannedScnMetric = -1L;
+
+    // State updates travel behind the events they cover and run on the Flink reader thread.
+    private record QueueEntry(Event event, Runnable updateProgress) {
+        void deliver(ReaderOutput<Event> output) {
+            if (event != null) {
+                output.collect(event);
+            } else {
+                updateProgress.run();
+            }
+        }
+    }
+    private final Set<String> completedSnapshotTables = new LinkedHashSet<>();
     private volatile String inProgressTable;
     private volatile String lastChunkPkValue;
 
@@ -139,6 +149,10 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
 
     @Override
     public void start() {
+        var metrics = readerContext.metricGroup();
+        metrics.gauge("damengScannedScn", () -> scannedScnMetric);
+        metrics.gauge("damengDeliveredScn", () -> checkpointScn);
+        metrics.gauge("damengQueuedEntries", eventQueue::size);
         LOG.info(
                 "Starting DamengSourceReader subtask {} for {}:{}/{}",
                 readerContext.getIndexOfSubtask(),
@@ -157,18 +171,16 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
             throw new RuntimeException("Dameng CDC worker failed", err);
         }
 
-        Event event = eventQueue.poll();
+        QueueEntry event = eventQueue.poll();
         if (event != null) {
-            output.collect(event);
-            markEventDelivered();
+            event.deliver(output);
             return InputStatus.MORE_AVAILABLE;
         }
 
         synchronized (availabilityLock) {
-            Event retry = eventQueue.poll();
+            QueueEntry retry = eventQueue.poll();
             if (retry != null) {
-                output.collect(retry);
-                markEventDelivered();
+                retry.deliver(output);
                 return InputStatus.MORE_AVAILABLE;
             }
             if (workerError.get() != null) {
@@ -186,15 +198,11 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
         if (activeSplitId == null) {
             return Collections.emptyList();
         }
-        Set<String> completedCopy;
-        synchronized (completedSnapshotTables) {
-            completedCopy = new LinkedHashSet<>(completedSnapshotTables);
-        }
         DamengSplit state = new DamengSplit(
                 activeSplitId,
                 snapshotCompleted,
                 checkpointScn,
-                completedCopy,
+                new LinkedHashSet<>(completedSnapshotTables),
                 inProgressTable,
                 lastChunkPkValue);
         LOG.debug("Checkpoint {} captured state: {}", checkpointId, state);
@@ -239,9 +247,6 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
     @Override
     public void close() throws Exception {
         running.set(false);
-        synchronized (queueDrainLock) {
-            queueDrainLock.notifyAll();
-        }
         if (workerThread != null) {
             workerThread.interrupt();
             workerThread.join(5000);
@@ -250,40 +255,20 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
     }
 
     private void enqueue(Event event) throws InterruptedException {
-        synchronized (queueDrainLock) {
-            pendingEventCount++;
-        }
-        try {
-            eventQueue.put(event);
-        } catch (InterruptedException e) {
-            markEventDelivered();
-            throw e;
-        }
+        eventQueue.put(new QueueEntry(event, null));
         signalAvailable();
     }
 
-    private void markEventDelivered() {
-        synchronized (queueDrainLock) {
-            if (pendingEventCount > 0) {
-                pendingEventCount--;
-            }
-            queueDrainLock.notifyAll();
-        }
+    private void enqueueProgress(Runnable updateProgress) throws InterruptedException {
+        eventQueue.put(new QueueEntry(null, updateProgress));
+        signalAvailable();
     }
 
-    /**
-     * Wait until every event produced so far has been handed to Flink. A checkpoint
-     * position must never move past events that are still waiting in the reader queue.
-     */
-    private void awaitQueuedEventsDelivered() throws InterruptedException {
-        synchronized (queueDrainLock) {
-            while (pendingEventCount > 0 && running.get()) {
-                queueDrainLock.wait();
-            }
-            if (!running.get()) {
-                throw new InterruptedException("Dameng source reader is stopping");
-            }
-        }
+    private void enqueueStreamingStart(long startScn) throws InterruptedException {
+        enqueueProgress(() -> {
+            checkpointScn = startScn;
+            snapshotCompleted = true;
+        });
     }
 
     private void signalAvailable() {
@@ -312,13 +297,11 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
             long scannedScn;
             if (split.isSnapshotCompleted() && split.getLastCommittedScn() >= 0) {
                 scannedScn = split.getLastCommittedScn();
-                this.snapshotCompleted = true;
-                this.checkpointScn = scannedScn;
+                enqueueStreamingStart(scannedScn);
                 LOG.info("Resuming DM8 LogMiner streaming from checkpoint SCN {}", scannedScn);
             } else if (config.getStartupMode() == DamengSourceConfig.StartupMode.LATEST_OFFSET) {
                 scannedScn = logMinerClient.getCurrentScn(conn);
-                this.snapshotCompleted = true;
-                this.checkpointScn = scannedScn;
+                enqueueStreamingStart(scannedScn);
                 LOG.info("Startup mode=latest-offset: skipping snapshot, starting at SCN {}", scannedScn);
             } else if (config.getStartupMode() == DamengSourceConfig.StartupMode.SPECIFIC_OFFSET) {
                 scannedScn = config.getStartupSpecificScn();
@@ -326,46 +309,45 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
                     throw new IllegalArgumentException(
                             "scan.startup.specific-offset.scn must be >= 0 when startup mode is specific-offset");
                 }
-                this.snapshotCompleted = true;
-                this.checkpointScn = scannedScn;
+                enqueueStreamingStart(scannedScn);
                 LOG.info("Startup mode=specific-offset: starting LogMiner at SCN {}", scannedScn);
             } else {
                 // 一致性快照起点：若从快照中途的 Checkpoint 恢复则复用原 snapshotStartScn，否则记录最新 CUR_LSN
                 long snapshotStartScn = split.getLastCommittedScn() >= 0
                         ? split.getLastCommittedScn()
                         : logMinerClient.getCurrentScn(conn);
-                this.checkpointScn = snapshotStartScn;
+                enqueueProgress(() -> checkpointScn = snapshotStartScn);
                 LOG.info(
                         "Starting/resuming initial snapshot for {} tables at consistent SCN {} (completed={}, chunkSize={})",
                         matchedTables.size(),
                         snapshotStartScn,
-                        completedSnapshotTables.size(),
+                        split.getCompletedSnapshotTables().size(),
                         config.getSnapshotChunkSize());
                 for (TableId tableId : matchedTables) {
                     if (!running.get()) {
                         return;
                     }
                     String tableKey = tableId.getSchemaName() + "." + tableId.getTableName();
-                    if (completedSnapshotTables.contains(tableKey)) {
+                    if (split.getCompletedSnapshotTables().contains(tableKey)) {
                         LOG.info("Skipping already snapshotted table {} (restored from checkpoint)", tableKey);
                         continue;
                     }
-                    readTableSnapshot(conn, tableId, tableKey);
+                    String resumePk = tableKey.equals(split.getInProgressTable()) ? split.getLastChunkPkValue() : null;
+                    readTableSnapshot(conn, tableId, tableKey, resumePk);
                     if (running.get()) {
-                        completedSnapshotTables.add(tableKey);
-                        this.inProgressTable = null;
-                        this.lastChunkPkValue = null;
+                        enqueueProgress(() -> {
+                            completedSnapshotTables.add(tableKey);
+                            inProgressTable = null;
+                            lastChunkPkValue = null;
+                        });
                     }
                 }
-                awaitQueuedEventsDelivered();
                 scannedScn = snapshotStartScn;
-                this.snapshotCompleted = true;
-                this.checkpointScn = snapshotStartScn;
-                this.inProgressTable = null;
-                this.lastChunkPkValue = null;
+                enqueueStreamingStart(snapshotStartScn);
                 LOG.info("Initial snapshot completed; transitioning to DM8 LogMiner streaming from SCN {}", scannedScn);
             }
 
+            scannedScnMetric = scannedScn;
             // Step 3: Continuous DM8 LogMiner incremental streaming loop
             while (running.get()) {
                 try {
@@ -380,10 +362,13 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
                         }
                         processLogEntry(conn, entry);
                     }
-                    awaitQueuedEventsDelivered();
                     boolean advanced = result.scannedEndScn > scannedScn;
                     scannedScn = result.scannedEndScn;
-                    this.checkpointScn = result.safeCheckpointScn;
+                    scannedScnMetric = scannedScn;
+                    if (advanced || !result.committedEntries.isEmpty()) {
+                        long safeScn = result.safeCheckpointScn;
+                        enqueueProgress(() -> checkpointScn = safeScn);
+                    }
 
                     if (!advanced) {
                         Thread.sleep(config.getLogMinerPollIntervalMs());
@@ -392,10 +377,9 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
                     Thread.currentThread().interrupt();
                     break;
                 } catch (SQLException sqle) {
-                    LOG.warn("Transient DM8 JDBC/LogMiner error, reconnecting in 3s: {}", sqle.getMessage());
-                    closeQuietly(conn);
-                    conn = null;
-                    Thread.sleep(3000L);
+                    // Mining mutates cross-window transaction state. Restart from a Flink checkpoint
+                    // so a failed result set cannot discard an earlier transaction fragment.
+                    throw new SQLException("DM8 LogMiner batch failed at SCN " + scannedScn, sqle);
                 }
             }
         } catch (Throwable t) {
@@ -418,7 +402,7 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
      *   <li>对于联合主键或无主键表，自动降级为流式游标扫描（仍享受表级断点续传）。
      * </ul>
      */
-    private void readTableSnapshot(Connection conn, TableId tableId, String tableKey)
+    private void readTableSnapshot(Connection conn, TableId tableId, String tableKey, String resumePk)
             throws SQLException, InterruptedException {
         TableRuntimeState state = tableStates.get(tableId);
         List<Column> cols = state.columns;
@@ -434,7 +418,7 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
         int chunkSize = config.getSnapshotChunkSize();
         int pkColIndex = findSingleChunkablePkIndex(state.schema, cols);
         if (chunkSize > 0 && pkColIndex >= 0) {
-            readTableSnapshotChunked(conn, tableId, tableKey, state, selectCols.toString(), qualifiedTable, pkColIndex, chunkSize);
+            readTableSnapshotChunked(conn, tableId, tableKey, state, selectCols.toString(), qualifiedTable, pkColIndex, chunkSize, resumePk);
             return;
         }
 
@@ -456,7 +440,6 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
                 }
             }
         }
-        awaitQueuedEventsDelivered();
         LOG.info("Snapshot finished for {}: {} rows emitted (streaming mode)", tableId, count);
     }
 
@@ -468,20 +451,17 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
             String selectCols,
             String qualifiedTable,
             int pkColIndex,
-            int chunkSize)
+            int chunkSize,
+            String resumePk)
             throws SQLException, InterruptedException {
         List<Column> cols = state.columns;
         Column pkCol = cols.get(pkColIndex);
         String quotedPk = quoteIdent(pkCol.getName());
         DataType pkType = pkCol.getType();
 
-        String lastPkStr = null;
-        if (tableKey.equals(this.inProgressTable) && this.lastChunkPkValue != null) {
-            lastPkStr = this.lastChunkPkValue;
-            LOG.info("Resuming chunked snapshot for {} from PK > {}", tableKey, lastPkStr);
-        } else {
-            this.inProgressTable = tableKey;
-            this.lastChunkPkValue = null;
+        String lastPkStr = resumePk;
+        if (resumePk != null) {
+            LOG.info("Resuming chunked snapshot for {} from PK > {}", tableKey, resumePk);
         }
 
         long totalRows = 0;
@@ -521,12 +501,12 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
             }
 
             if (chunkRows > 0 && chunkLastPk != null) {
-                // Do not checkpoint a chunk cursor until all rows in that chunk have
-                // crossed the SourceReader output boundary. A crash before this point
-                // safely replays the chunk instead of skipping queued rows.
-                awaitQueuedEventsDelivered();
                 lastPkStr = chunkLastPk;
-                this.lastChunkPkValue = lastPkStr;
+                String deliveredPk = chunkLastPk;
+                enqueueProgress(() -> {
+                    inProgressTable = tableKey;
+                    lastChunkPkValue = deliveredPk;
+                });
                 LOG.info(
                         "Chunked snapshot {} chunk #{}: {} rows (total={}, lastPk={})",
                         tableKey, chunkNo, chunkRows, totalRows, lastPkStr);
@@ -539,7 +519,6 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
                 Thread.sleep(config.getSnapshotChunkSleepMs());
             }
         }
-        awaitQueuedEventsDelivered();
         LOG.info(
                 "Snapshot finished for {}: {} rows emitted across {} chunk(s) (chunkSize={})",
                 tableKey, totalRows, chunkNo, chunkSize);

@@ -13,17 +13,13 @@ import java.util.HashSet;
 import java.util.Set;
 
 /**
- * 达梦 8 (DM8) Flink CDC 3.7.0 Pipeline 数据源 SPI 工厂类。
+ * 达梦 8 (DM8) 连接选项与 JDBC 元数据入口；LogMiner 采集已作废。
  *
  * <p>
- * 运维说明：
- * <ul>
- * <li>通过
- * {@code META-INF/services/org.apache.flink.cdc.common.factories.Factory} 自动注册。
- * <li>在 Flink CDC 3.x YAML 配置中通过 {@code source.type: dameng} 触发加载。
- * <li>若需将连接器单独部署到外部 Flink 集群，只需将打包产物 {@code *-connector.jar} 放入
- * {@code flink-cdc/lib/}。
- * </ul>
+ * {@code source.type: dameng} 仍通过 SPI 注册，只为给旧配置返回明确的作废报错：该链路在
+ * {@code LOGMNR_PARSE_LOB=0} 时会把行外 CLOB 增量写成 {@code OUT_CLOB}，且不报错。
+ * 请改用 {@code source.type: dameng-debezium}。Debezium 适配器复用这里的选项定义与
+ * {@link #openMetadataSource(Context)}。
  */
 public class DamengDataSourceFactory implements DataSourceFactory {
 
@@ -65,6 +61,15 @@ public class DamengDataSourceFactory implements DataSourceFactory {
 
     @Override
     public DataSource createDataSource(Context context) {
+        throw new IllegalStateException(DEPRECATION_MESSAGE);
+    }
+
+    public static final String DEPRECATION_MESSAGE =
+            "达梦 LogMiner 采集（source.type: dameng）已作废：实时增量会把行外 CLOB 写成 OUT_CLOB。"
+                    + "请改用 source.type: dameng-debezium";
+
+    /** Builds the JDBC-backed source used only for table discovery and schemas. */
+    public DamengDataSource openMetadataSource(Context context) {
         FactoryHelper.createFactoryHelper(this, context).validate();
         Configuration cfg = context.getFactoryConfiguration();
 

@@ -1,5 +1,6 @@
 package com.dm8.cdc.platform.service;
 
+import com.dm8.cdc.connector.debezium.CaptureProgress;
 import com.dm8.cdc.platform.model.PlatformModels;
 import com.dm8.cdc.platform.store.PlatformStore;
 import org.apache.flink.api.common.JobStatus;
@@ -60,6 +61,7 @@ public class TaskRunnerService {
         public final String taskId;
         public volatile String status = "STARTING";
         public volatile String flinkJobId;
+        public volatile JobStatus flinkStatus;
         public volatile long startedAt;
         public volatile String errorMessage;
         public volatile JobClient jobClient;
@@ -149,8 +151,7 @@ public class TaskRunnerService {
             throw new IllegalArgumentException("任务不存在: " + taskId);
         }
         RunningTask existing = runningTasks.get(taskId);
-        if (existing != null && ("RUNNING".equals(existing.status) || "STARTING".equals(existing.status)
-                || "STOPPING".equals(existing.status))) {
+        if (existing != null && isActive(existing.status)) {
             throw new IllegalStateException("任务正在运行中");
         }
 
@@ -160,18 +161,63 @@ public class TaskRunnerService {
             throw new IllegalArgumentException("源或目标数据源配置不存在，请重新编辑任务");
         }
         if (task.tables == null || task.tables.isEmpty()) {
-            throw new IllegalArgumentException("请至少选择一张需要同步的达梦 8 表");
+            throw new IllegalArgumentException("请至少选择一张需要同步的源表");
         }
 
-        // Ensure target database/schema exists before starting pipeline
-        if (task.targetDatabase != null && !task.targetDatabase.isBlank()) {
+        boolean tiDbSource = "tidb".equalsIgnoreCase(src.type) && !ConnectorTypes.isTiDbCdc(src);
+        PlatformModels.DataSourceConfig handoffKafka = null;
+        if (tiDbSource) {
+            if (!"true".equalsIgnoreCase(System.getenv("CDC_ENABLE_TIDB"))) {
+                throw new IllegalStateException("TiDB 尚未启用，请在联调环境设置 CDC_ENABLE_TIDB=true");
+            }
+            var handoff = task.tiDbHandoff;
+            if (handoff == null || handoff.confirmedAt() <= 0) {
+                throw new IllegalStateException("请先确认 TiDB 全量导入");
+            }
+            handoffKafka = store.findDataSource(handoff.kafkaDataSourceId());
+            if (handoffKafka == null) throw new IllegalStateException("交接的 Kafka 数据源已删除");
+            com.dm8.cdc.tidb.TiDbHandoff.verifyStart(handoff, handoffKafka);
+            if (!handoff.schemas().equals(com.dm8.cdc.tidb.TiDbSchemaCapture.capture(src, task.tables))) {
+                throw new IllegalStateException("TiDB 表结构已经变化，请重新准备全量交接");
+            }
+        }
+        if ("doris".equalsIgnoreCase(sink.type)
+                && !"true".equalsIgnoreCase(System.getenv("CDC_ENABLE_DORIS"))) {
+            throw new IllegalArgumentException("Doris 尚未启用，请在联调环境设置 CDC_ENABLE_DORIS=true");
+        }
+
+        if ("mongodb".equalsIgnoreCase(src.type)
+                && !"true".equalsIgnoreCase(System.getenv("CDC_ENABLE_MONGODB"))) {
+            throw new IllegalArgumentException("MongoDB 尚未启用，请在联调环境设置 CDC_ENABLE_MONGODB=true");
+        }
+
+        if ("oceanbase".equalsIgnoreCase(src.type)
+                && !"true".equalsIgnoreCase(System.getenv("CDC_ENABLE_OCEANBASE"))) {
+            throw new IllegalArgumentException("OceanBase 源尚未启用，请在联调环境设置 CDC_ENABLE_OCEANBASE=true");
+        }
+
+        if ("debezium".equals(src.captureEngine) || "kingbase".equalsIgnoreCase(src.type)) {
+            if (task.parallelism != 1 || (task.remoteFlinkCluster != null && !task.remoteFlinkCluster.isBlank())) {
+                throw new IllegalArgumentException("Debezium 直连任务仅支持内置 Flink，且并行度须为 1");
+            }
+            if (java.util.Set.of("kafka", "doris").contains(sink.type)) {
+                throw new IllegalArgumentException("Debezium 直连任务仅支持 StarRocks 或 JDBC 目标");
+            }
+        }
+        SourceConnectorManager.validateInstalled(src);
+        String executionYaml = PipelineYamlBuilder.buildYaml(src, sink, task, false, handoffKafka);
+
+        // TiDB handoff requires preloaded target tables. Kafka has no JDBC namespace.
+        if (!tiDbSource && !ConnectorTypes.NON_JDBC_SINKS.contains(sink.type)
+                && task.targetDatabase != null && !task.targetDatabase.isBlank()) {
             diagnosticService.createTargetNamespace(sink, task.targetDatabase);
         }
 
-        // 落盘与对外展示使用脱敏 YAML；仅在内存中构造包含真实密码的运行 YAML 提交给 Flink
-        task.generatedYaml = PipelineYamlBuilder.buildYaml(src, sink, task, true);
-        store.saveTask(task);
-        String executionYaml = PipelineYamlBuilder.buildYaml(src, sink, task, false);
+        // Persist only the masked configuration. The execution YAML stays in memory.
+        if (!tiDbSource) {
+            task.generatedYaml = PipelineYamlBuilder.buildYaml(src, sink, task, true);
+            store.saveTask(task);
+        }
 
         RunningTask rt = new RunningTask(taskId);
         runningTasks.put(taskId, rt);
@@ -219,8 +265,8 @@ public class TaskRunnerService {
                             return;
                         }
                         JobClient client = composer.getEnv().executeAsync(task.name);
-                        rt.jobClient = client;
                         rt.flinkJobId = client.getJobID().toHexString();
+                        rt.jobClient = client;
                         if (rt.cancelRequested.get()) {
                             rt.appendLog("[INFO] 检测到启动期间的停止请求，立即取消作业 " + rt.flinkJobId);
                             rt.status = "STOPPING";
@@ -231,32 +277,13 @@ public class TaskRunnerService {
                             }
                             return;
                         }
-                        rt.status = "RUNNING";
-                        rt.appendLog("[INFO] 作业启动成功! Flink JobID = " + rt.flinkJobId);
+                        rt.appendLog("[INFO] 作业已提交，等待 Flink 启动。JobID = " + rt.flinkJobId);
                         LOG.info("Task {} started with Flink JobID {}", task.name, rt.flinkJobId);
 
                         // Monitor job completion/failure asynchronously
                         client.getJobExecutionResult()
                                 .whenComplete(
-                                        (res, err) -> {
-                                            if (err != null) {
-                                                String msg = err.getCause() != null ? err.getCause().getMessage()
-                                                        : err.getMessage();
-                                                if ("STOPPING".equals(rt.status)
-                                                        || (msg != null && msg.contains("CANCELED"))) {
-                                                    rt.status = "STOPPED";
-                                                    rt.appendLog("[INFO] 同步作业已安全停止");
-                                                } else {
-                                                    rt.status = "FAILED";
-                                                    rt.errorMessage = msg;
-                                                    rt.appendLog("[ERROR] 作业异常终止: " + msg);
-                                                    LOG.error("Task {} failed", task.name, err);
-                                                }
-                                            } else {
-                                                rt.status = "FINISHED";
-                                                rt.appendLog("[INFO] 作业运行完成");
-                                            }
-                                        });
+                                        (res, err) -> recordCompletion(rt, task.name, err));
                     } catch (Throwable e) {
                         rt.status = "FAILED";
                         rt.errorMessage = e.getMessage();
@@ -272,13 +299,40 @@ public class TaskRunnerService {
         return getRuntimeStatus(taskId);
     }
 
+    private static void recordCompletion(RunningTask rt, String taskName, Throwable error) {
+        synchronized (rt) {
+            if (error == null) {
+                rt.flinkStatus = JobStatus.FINISHED;
+                rt.status = "FINISHED";
+                rt.appendLog("[INFO] 作业运行完成");
+                return;
+            }
+            String message = error.getCause() != null ? error.getCause().getMessage() : error.getMessage();
+            if ("STOPPING".equals(rt.status) || rt.flinkStatus == JobStatus.CANCELED
+                    || (message != null && message.contains("CANCELED"))) {
+                rt.flinkStatus = JobStatus.CANCELED;
+                rt.status = "STOPPED";
+                rt.appendLog("[INFO] 同步作业已停止");
+                return;
+            }
+            rt.flinkStatus = JobStatus.FAILED;
+            rt.status = "FAILED";
+            rt.errorMessage = message;
+            rt.appendLog("[ERROR] 作业异常终止: " + message);
+            LOG.error("Task {} failed", taskName, error);
+        }
+    }
+
     public synchronized Map<String, Object> stopTask(String taskId) {
         RunningTask rt = runningTasks.get(taskId);
         if (rt == null) {
             return getRuntimeStatus(taskId);
         }
-        rt.cancelRequested.set(true);
-        rt.status = "STOPPING";
+        synchronized (rt) {
+            if (!isActive(rt.status)) return getRuntimeStatus(taskId);
+            rt.cancelRequested.set(true);
+            rt.status = "STOPPING";
+        }
         rt.appendLog("[INFO] 正在发送取消信号停止 Flink CDC 作业...");
         JobClient client = rt.jobClient;
         if (client != null) {
@@ -305,31 +359,58 @@ public class TaskRunnerService {
         runningTasks.remove(taskId);
     }
 
+    private static boolean isActive(String status) {
+        return switch (status) {
+            case "STARTING", "RUNNING", "RESTARTING", "STOPPING", "FAILING" -> true;
+            default -> false;
+        };
+    }
+
+    static String platformStatus(JobStatus status) {
+        return switch (status) {
+            case INITIALIZING, CREATED -> "STARTING";
+            case RUNNING -> "RUNNING";
+            case RESTARTING, RECONCILING -> "RESTARTING";
+            case FAILING -> "FAILING";
+            case CANCELLING -> "STOPPING";
+            case CANCELED, SUSPENDED -> "STOPPED";
+            case FAILED -> "FAILED";
+            case FINISHED -> "FINISHED";
+        };
+    }
+
     public Map<String, Object> getRuntimeStatus(String taskId) {
         RunningTask rt = runningTasks.get(taskId);
         Map<String, Object> m = new LinkedHashMap<>();
         if (rt == null) {
             m.put("status", "STOPPED");
             m.put("flinkJobId", null);
+            m.put("flinkStatus", null);
+            m.put("capturePhase", null);
+            m.put("captureCheckpointId", null);
             m.put("startedAt", null);
             m.put("errorMessage", null);
             m.put("logs", List.of());
             return m;
         }
-        // Live check Flink JobStatus if running
-        if (("RUNNING".equals(rt.status) || "STOPPING".equals(rt.status)) && rt.jobClient != null) {
+        if (isActive(rt.status) && rt.jobClient != null) {
             try {
-                JobStatus js = rt.jobClient.getJobStatus().get(2, TimeUnit.SECONDS);
-                if (js == JobStatus.FAILED) {
-                    rt.status = "FAILED";
-                } else if (js == JobStatus.CANCELED) {
-                    rt.status = "STOPPED";
-                } else if (js == JobStatus.FINISHED) {
-                    rt.status = "FINISHED";
+                JobStatus status = rt.jobClient.getJobStatus().get(2, TimeUnit.SECONDS);
+                synchronized (rt) {
+                    if (isActive(rt.status)) {
+                        rt.flinkStatus = status;
+                        String next = platformStatus(status);
+                        if (!rt.cancelRequested.get() || !isActive(next)) rt.status = next;
+                    }
                 }
             } catch (Exception ignored) {
+                // Keep the last known state if Flink cannot be queried.
             }
         }
+        var capture = "RUNNING".equals(rt.status) ? CaptureProgress.forJob(rt.flinkJobId) : null;
+        m.put("flinkStatus", rt.flinkStatus == null ? null : rt.flinkStatus.name());
+        m.put("capturePhase", capture == null ? null : capture.phase().name());
+        m.put("captureCheckpointId", capture == null ? null : capture.lastCheckpointId());
         m.put("status", rt.status);
         m.put("flinkJobId", rt.flinkJobId);
         m.put("startedAt", rt.startedAt);
@@ -341,7 +422,7 @@ public class TaskRunnerService {
     public int countRunningTasks() {
         int cnt = 0;
         for (RunningTask rt : runningTasks.values()) {
-            if ("RUNNING".equals(rt.status) || "STARTING".equals(rt.status)) {
+            if (isActive(rt.status) && !"STOPPING".equals(rt.status)) {
                 cnt++;
             }
         }

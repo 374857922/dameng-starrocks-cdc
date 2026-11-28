@@ -78,10 +78,17 @@ public class PlatformStore {
                     PlatformModels.DataSourceConfig src = findDataSource(t.sourceId);
                     PlatformModels.DataSourceConfig sink = findDataSource(t.sinkId);
                     if (src != null && sink != null && t.tables != null && !t.tables.isEmpty()) {
-                        String masked = PipelineYamlBuilder.buildYaml(src, sink, t, true);
-                        if (!masked.equals(t.generatedYaml)) {
-                            t.generatedYaml = masked;
-                            migrated = true;
+                        boolean tiDbHandoff = "tidb".equalsIgnoreCase(src.type) && !"tidb-cdc".equals(src.captureEngine);
+                        try {
+                            String masked = tiDbHandoff ? null : PipelineYamlBuilder.buildYaml(src, sink, t, true);
+                            if (!java.util.Objects.equals(masked, t.generatedYaml)) {
+                                t.generatedYaml = masked;
+                                migrated = true;
+                            }
+                        } catch (IllegalArgumentException e) {
+                            // Deprecated or invalid configurations must not block the console; starting
+                            // the task reports the same error to the operator.
+                            LOG.warn("Task {} keeps its stored YAML: {}", t.id, e.getMessage());
                         }
                     }
                 }
@@ -123,6 +130,7 @@ public class PlatformStore {
         dm.type = "dameng";
         dm.host = "127.0.0.1";
         dm.port = 5236;
+        dm.captureEngine = "debezium";
         dm.databaseName = "DAMENG";
         dm.username = "SYSDBA";
         dm.password = "CHANGE_ME";
@@ -179,9 +187,11 @@ public class PlatformStore {
             copy.id = ds.id;
             copy.name = ds.name;
             copy.type = ds.type;
+            copy.captureEngine = ds.captureEngine;
             copy.host = ds.host;
             copy.port = ds.port;
             copy.loadUrl = ds.loadUrl;
+            copy.uri = ds.uri;
             copy.databaseName = ds.databaseName;
             copy.username = ds.username;
             copy.password = crypto.encrypt(ds.password);
@@ -223,6 +233,7 @@ public class PlatformStore {
         for (var task : state.tasks) {
             var copy = mapper.convertValue(task, PlatformModels.SyncTaskConfig.class);
             copy.generatedYaml = null;
+            copy.tiDbHandoff = null;
             tasks.add(copy);
         }
         return new ConfigBackup(1, sources, tasks);
@@ -259,7 +270,9 @@ public class PlatformStore {
             task.sinkId = sink.id;
             task.createdAt = now;
             task.updatedAt = now;
-            task.generatedYaml = PipelineYamlBuilder.buildYaml(source, sink, task, true);
+            task.tiDbHandoff = null;
+            task.generatedYaml = "tidb".equalsIgnoreCase(source.type) ? null
+                    : PipelineYamlBuilder.buildYaml(source, sink, task, true);
             importedTasks.add(task);
         }
         var previous = state;
@@ -331,15 +344,29 @@ public class PlatformStore {
         ds.updatedAt = System.currentTimeMillis();
         state.dataSources.removeIf(x -> x.id.equals(ds.id));
         state.dataSources.add(ds);
+        invalidateTiDbHandoffs(ds.id);
         persist();
         return ds;
     }
 
     public synchronized boolean deleteDataSource(String id) {
         boolean removed = state.dataSources.removeIf(x -> x.id.equals(id));
-        if (removed)
+        if (removed) {
+            invalidateTiDbHandoffs(id);
             persist();
+        }
         return removed;
+    }
+
+    private void invalidateTiDbHandoffs(String dataSourceId) {
+        for (var task : state.tasks) {
+            var handoff = task.tiDbHandoff;
+            if (handoff != null && (dataSourceId.equals(task.sourceId) || dataSourceId.equals(task.sinkId)
+                    || dataSourceId.equals(handoff.kafkaDataSourceId()))) {
+                task.tiDbHandoff = null;
+                task.generatedYaml = null;
+            }
+        }
     }
 
     // ---- Tasks ----
@@ -352,6 +379,32 @@ public class PlatformStore {
         return state.tasks.stream().filter(t -> t.id.equals(id)).findFirst().orElse(null);
     }
 
+    public synchronized PlatformModels.SyncTaskConfig saveTiDbHandoff(
+            PlatformModels.SyncTaskConfig expected, com.dm8.cdc.tidb.TiDbHandoff.State previous,
+            com.dm8.cdc.tidb.TiDbHandoff.State handoff,
+            PlatformModels.DataSourceConfig source, PlatformModels.DataSourceConfig sink,
+            PlatformModels.DataSourceConfig kafka) {
+        var current = findTask(expected.id);
+        if (current != expected || current.tiDbHandoff != previous
+                || findDataSource(current.sourceId) != source || findDataSource(current.sinkId) != sink
+                || findDataSource(handoff.kafkaDataSourceId()) != kafka) {
+            throw new IllegalStateException("任务已变更，请刷新后重试");
+        }
+        if (state.tasks.stream().anyMatch(task -> task != current && task.tiDbHandoff != null
+                && task.tiDbHandoff.clusterId().equals(handoff.clusterId())
+                && task.tiDbHandoff.topicId().equals(handoff.topicId()))) {
+            throw new IllegalArgumentException("该 Topic 已用于其他 TiDB 交接任务");
+        }
+        current.tiDbHandoff = handoff;
+        try {
+            persist(true);
+        } catch (IllegalStateException e) {
+            current.tiDbHandoff = previous;
+            throw new IllegalStateException("无法保存 TiDB 全量交接状态", e);
+        }
+        return current;
+    }
+
     public synchronized PlatformModels.SyncTaskConfig saveTask(PlatformModels.SyncTaskConfig task) {
         long now = System.currentTimeMillis();
         if (task.id == null || task.id.isBlank()) {
@@ -362,11 +415,13 @@ public class PlatformStore {
             task.createdAt = existing != null ? existing.createdAt : now;
         }
         task.updatedAt = now;
+        task.tiDbHandoff = null;
 
         PlatformModels.DataSourceConfig src = findDataSource(task.sourceId);
         PlatformModels.DataSourceConfig sink = findDataSource(task.sinkId);
         if (src != null && sink != null && task.tables != null && !task.tables.isEmpty()) {
-            task.generatedYaml = PipelineYamlBuilder.buildYaml(src, sink, task, true);
+            task.generatedYaml = "tidb".equalsIgnoreCase(src.type) ? null
+                    : PipelineYamlBuilder.buildYaml(src, sink, task, true);
         }
         state.tasks.removeIf(x -> x.id.equals(task.id));
         state.tasks.add(task);

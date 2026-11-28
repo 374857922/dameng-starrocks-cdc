@@ -443,6 +443,43 @@ public class CdcWebServer {
                     sendJson(ex, 200, Map.of("deleted", store.deleteTask(taskId)));
                     return;
                 }
+                if (parts.length == 3 && "tidb-handoff".equals(parts[1]) && "POST".equals(method)) {
+                    requireAdmin(session);
+                    var task = store.findTask(taskId);
+                    if (task == null || !"tidb".equalsIgnoreCase(requireDataSource(task.sourceId).type)
+                            || task.tables == null || task.tables.isEmpty() || task.tablePrimaryKeys == null
+                            || task.tables.stream().anyMatch(table -> task.tablePrimaryKeys.getOrDefault(table, List.of()).isEmpty())) {
+                        throw new IllegalArgumentException("请选择有主键表的 TiDB 源任务");
+                    }
+                    var source = requireDataSource(task.sourceId);
+                    var sink = requireDataSource(task.sinkId);
+                    PlatformModels.DataSourceConfig kafka;
+                    var previousHandoff = task.tiDbHandoff;
+                    com.dm8.cdc.tidb.TiDbHandoff.State handoff;
+                    switch (parts[2]) {
+                        case "prepare" -> {
+                            var request = readJson(ex, com.dm8.cdc.tidb.TiDbHandoff.Preparation.class);
+                            kafka = requireDataSource(request.kafkaDataSourceId());
+                            handoff = com.dm8.cdc.tidb.TiDbHandoff.prepare(request, kafka,
+                                    com.dm8.cdc.tidb.TiDbSchemaCapture.capture(source, task.tables));
+                        }
+                        case "confirm" -> {
+                            if (previousHandoff == null) {
+                                throw new IllegalStateException("请先准备 TiDB 全量交接");
+                            }
+                            var request = readJson(ex, com.dm8.cdc.tidb.TiDbHandoff.Confirmation.class);
+                            if (!previousHandoff.schemas().equals(com.dm8.cdc.tidb.TiDbSchemaCapture.capture(
+                                    source, task.tables))) {
+                                throw new IllegalStateException("TiDB 表结构已变更或交接记录缺少表结构，请重新准备");
+                            }
+                            kafka = requireDataSource(previousHandoff.kafkaDataSourceId());
+                            handoff = com.dm8.cdc.tidb.TiDbHandoff.confirm(previousHandoff, request, kafka);
+                        }
+                        default -> throw new IllegalArgumentException("未知的 TiDB 交接操作");
+                    }
+                    sendJson(ex, 200, enrichTask(store.saveTiDbHandoff(task, previousHandoff, handoff, source, sink, kafka)));
+                    return;
+                }
                 if (parts.length == 2 && "start".equals(parts[1]) && "POST".equals(method)) {
                     sendJson(ex, 200, taskRunnerService.startTask(taskId));
                     return;
@@ -609,9 +646,11 @@ public class CdcWebServer {
         m.put("id", ds.id);
         m.put("name", ds.name);
         m.put("type", ds.type);
+        m.put("captureEngine", ds.captureEngine);
         m.put("host", ds.host);
         m.put("port", ds.port);
         m.put("loadUrl", ds.loadUrl);
+        m.put("uri", ds.uri);
         m.put("databaseName", ds.databaseName);
         m.put("username", ds.username);
         m.put("password", ds.password != null && !ds.password.isEmpty() ? "******" : "");

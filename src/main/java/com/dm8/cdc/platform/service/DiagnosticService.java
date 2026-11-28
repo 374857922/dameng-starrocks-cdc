@@ -104,10 +104,28 @@ public class DiagnosticService {
     public DiagnosticReport checkDataSource(PlatformModels.DataSourceConfig ds) {
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         switch (type) {
+            case "mongodb":
+                return checkMongo(ds);
+            case "oracle":
+            case "kafka":
+            case "doris":
+            case "oceanbase":
+            case "tidb":
+            case "db2":
+            case "vitess":
+                return checkConnectivity(ds, type);
+            case "elasticsearch":
+            case "fluss":
+            case "hudi":
+            case "iceberg":
+            case "paimon":
+            case "maxcompute":
+                return checkServiceEndpoints(ds, type);
             case "dameng":
                 return checkDameng(ds.host, ds.port, ds.username, ds.password);
             case "starrocks":
                 return checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password);
+            case "mariadb":
             case "mysql":
                 return checkMySql(ds.host, ds.port, ds.databaseName, ds.username, ds.password);
             case "postgres":
@@ -127,6 +145,171 @@ public class DiagnosticService {
         }
     }
 
+    private DiagnosticReport checkMongo(PlatformModels.DataSourceConfig ds) {
+        DiagnosticReport report = new DiagnosticReport();
+        report.type = "mongodb";
+        try (var client = openMongo(ds)) {
+            var hello = client.getDatabase("admin").runCommand(new org.bson.Document("hello", 1));
+            report.ok = true;
+            report.cdcReady = hello.getString("setName") != null;
+            report.summary = report.cdcReady
+                    ? "MongoDB 副本集可连接，Change Streams 权限需在联调作业中确认"
+                    : "MongoDB 可连接，但当前入口未识别为副本集成员";
+        } catch (com.mongodb.MongoException e) {
+            report.summary = "MongoDB 连接或认证失败 (" + e.getClass().getSimpleName() + ")";
+        }
+        return report;
+    }
+
+    private static com.mongodb.client.MongoClient openMongo(PlatformModels.DataSourceConfig ds) {
+        validateDataSourceConfig(ds);
+        var settings = com.mongodb.MongoClientSettings.builder()
+                .applyConnectionString(new com.mongodb.ConnectionString("mongodb://" + ds.host.trim() + ":" + ds.port))
+                .applyToClusterSettings(cluster -> cluster.serverSelectionTimeout(5, java.util.concurrent.TimeUnit.SECONDS))
+                .applyToSocketSettings(socket -> socket.readTimeout(5, java.util.concurrent.TimeUnit.SECONDS));
+        if (ds.username != null && !ds.username.isBlank()) {
+            settings.credential(com.mongodb.MongoCredential.createCredential(
+                    ds.username, "admin", (ds.password == null ? "" : ds.password).toCharArray()));
+        }
+        return com.mongodb.client.MongoClients.create(settings.build());
+    }
+
+    public record ReplicationEndpoint(String host, int port) {}
+
+    public static ReplicationEndpoint oceanBaseReplicationEndpoint(String address) {
+        return hostPortEndpoint(address, "OceanBase Binlog 接入地址须为 host:port");
+    }
+
+    public static ReplicationEndpoint hostPortEndpoint(String address, String message) {
+        if (address == null || !address.trim().matches("[A-Za-z0-9._-]+:[0-9]{1,5}")) {
+            throw new IllegalArgumentException(message);
+        }
+        String[] parts = address.trim().split(":");
+        int port = Integer.parseInt(parts[1]);
+        validateHostAndPort(parts[0], port);
+        return new ReplicationEndpoint(parts[0], port);
+    }
+
+    /** Normalizes a comma-separated TiKV PD address list. */
+    public static String tiDbPdAddresses(String addresses) {
+        if (addresses == null || addresses.isBlank()) {
+            throw new IllegalArgumentException("TiDB CDC 需要填写 PD 地址（host:port，多个用逗号分隔）");
+        }
+        List<String> normalized = new ArrayList<>();
+        for (String address : addresses.split(",", -1)) {
+            var endpoint = hostPortEndpoint(address, "PD 地址须为 host:port，多个用逗号分隔");
+            normalized.add(endpoint.host() + ":" + endpoint.port());
+        }
+        return String.join(",", normalized);
+    }
+
+    private static List<ReplicationEndpoint> auxiliaryEndpoints(PlatformModels.DataSourceConfig ds, String type) {
+        if ("vitess".equals(type)) {
+            return List.of(hostPortEndpoint(ds.loadUrl, "Vitess VTGate gRPC 地址须为 host:port"));
+        }
+        if (ConnectorTypes.isTiDbCdc(ds)) {
+            List<ReplicationEndpoint> endpoints = new ArrayList<>();
+            for (String address : tiDbPdAddresses(ds.loadUrl).split(",")) {
+                endpoints.add(hostPortEndpoint(address, "PD 地址须为 host:port"));
+            }
+            return endpoints;
+        }
+        return List.of();
+    }
+
+    private static String unreachable(List<ReplicationEndpoint> endpoints) {
+        for (var endpoint : endpoints) {
+            try (java.net.Socket socket = new java.net.Socket()) {
+                socket.connect(new java.net.InetSocketAddress(endpoint.host(), endpoint.port()), 3000);
+            } catch (java.io.IOException e) {
+                return endpoint.host() + ":" + endpoint.port();
+            }
+        }
+        return null;
+    }
+
+    /** Lakehouse, search and cloud targets have no JDBC endpoint; check reachable service ports only. */
+    private DiagnosticReport checkServiceEndpoints(PlatformModels.DataSourceConfig ds, String type) {
+        DiagnosticReport report = new DiagnosticReport();
+        report.type = type;
+        try {
+            validateDataSourceConfig(ds);
+            List<ReplicationEndpoint> endpoints = new ArrayList<>();
+            if ("maxcompute".equals(type)) {
+                var uri = java.net.URI.create(ds.uri.trim());
+                endpoints.add(new ReplicationEndpoint(uri.getHost(),
+                        uri.getPort() > 0 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80)));
+            } else if (ds.host != null && !ds.host.isBlank()) {
+                endpoints.add(new ReplicationEndpoint(ds.host.trim(), ds.port));
+            }
+            String failed = unreachable(endpoints);
+            report.ok = failed == null;
+            report.summary = failed != null ? "端口不可达: " + failed
+                    : endpoints.isEmpty() ? "配置格式有效（文件系统 Catalog），仓库路径与写入权限在作业运行时验证"
+                    : "服务端口可达，认证与写入权限在作业运行时验证";
+        } catch (Exception e) {
+            report.summary = "连接检查失败: " + e.getMessage();
+        }
+        return report;
+    }
+
+    private DiagnosticReport checkConnectivity(PlatformModels.DataSourceConfig ds, String type) {
+        DiagnosticReport report = new DiagnosticReport();
+        report.type = type;
+        try {
+            validateDataSourceConfig(ds);
+            if (!"kafka".equals(type)) {
+                try (Connection conn = DriverManager.getConnection(buildJdbcUrl(ds), ds.username, ds.password)) {
+                    report.ok = conn.isValid(5);
+                    report.summary = !report.ok ? "JDBC 连接验证失败"
+                            : "oracle".equals(type) ? "Oracle JDBC 可连接，尚未验证 LogMiner 权限"
+                            : "db2".equals(type) ? "Db2 JDBC 可连接，CDC 需要已启用 ASN 捕获程序的源表"
+                            : "目标库 JDBC 可连接";
+                }
+                String failed = report.ok ? unreachable(auxiliaryEndpoints(ds, type)) : null;
+                if (failed != null) {
+                    report.ok = false;
+                    report.summary = "SQL 端口可连接，但 CDC 端点不可达: " + failed;
+                    return report;
+                }
+                if (report.ok && ("vitess".equals(type) || ConnectorTypes.isTiDbCdc(ds))) {
+                    report.summary = "SQL 端口与 CDC 端点均可达，读取权限需通过联调作业确认";
+                }
+                if (report.ok && "oceanbase".equals(type) && ds.loadUrl != null && !ds.loadUrl.isBlank()) {
+                    var endpoint = oceanBaseReplicationEndpoint(ds.loadUrl);
+                    try (java.net.Socket socket = new java.net.Socket()) {
+                        socket.connect(new java.net.InetSocketAddress(endpoint.host(), endpoint.port()), 3000);
+                    } catch (java.io.IOException e) {
+                        report.ok = false;
+                        report.summary = "OceanBase SQL 可连接，但 Binlog 接入端口不可达";
+                        return report;
+                    }
+                    report.summary = "OceanBase SQL 可连接，Binlog 接入端口可达，复制权限需通过联调作业确认";
+                }
+                if (report.ok && "doris".equals(type)) {
+                    String[] fe = ds.loadUrl.trim().split(":");
+                    try (java.net.Socket socket = new java.net.Socket()) {
+                        socket.connect(new java.net.InetSocketAddress(fe[0], Integer.parseInt(fe[1])), 3000);
+                    } catch (java.io.IOException e) {
+                        report.ok = false;
+                        report.summary = "Doris JDBC 可连接，但 FE HTTP 端口不可达";
+                        return report;
+                    }
+                    report.summary = "Doris JDBC 可连接，FE HTTP 端口可达";
+                }
+            } else {
+                try (java.net.Socket socket = new java.net.Socket()) {
+                    socket.connect(new java.net.InetSocketAddress(ds.host.trim(), ds.port), 3000);
+                    report.ok = true;
+                    report.summary = "Kafka 端口可达，尚未验证协议及 Topic 权限";
+                }
+            }
+        } catch (Exception e) {
+            report.summary = "连接检查失败: " + e.getMessage();
+        }
+        return report;
+    }
+
     private static final java.util.regex.Pattern SAFE_HOST_PATTERN =
             java.util.regex.Pattern.compile("^[A-Za-z0-9._:\\[\\]-]{1,253}$");
     private static final java.util.regex.Pattern SAFE_DB_PATTERN =
@@ -139,12 +322,69 @@ public class DiagnosticService {
         if (ds == null) {
             throw new IllegalArgumentException("数据源配置不能为空");
         }
-        validateHostAndPort(ds.host, ds.port);
-        if (ds.databaseName != null && !ds.databaseName.isBlank()) {
+        SourceConnectorManager.validateSelection(ds);
+        String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
+        boolean uriSink = ConnectorTypes.URI_SINKS.contains(type);
+        if (!uriSink || (ds.host != null && !ds.host.isBlank())) {
+            validateHostAndPort(ds.host, ds.port);
+        }
+        if (uriSink) {
+            validateUri(ds.uri, type);
+        }
+        if (java.util.Set.of("db2", "vitess", "maxcompute").contains(type)
+                && (ds.databaseName == null || ds.databaseName.isBlank())) {
+            throw new IllegalArgumentException("vitess".equals(type) ? "请填写 Vitess Keyspace"
+                    : "maxcompute".equals(type) ? "请填写 MaxCompute 项目名" : "请填写 Db2 数据库名");
+        }
+        if ("maxcompute".equals(type) && (ds.username == null || ds.username.isBlank())) {
+            throw new IllegalArgumentException("请填写 MaxCompute AccessKey ID");
+        }
+        if ("elasticsearch".equals(type) && ds.databaseName != null && !ds.databaseName.isBlank()
+                && !java.util.Set.of("6", "7", "8").contains(ds.databaseName.trim())) {
+            throw new IllegalArgumentException("Elasticsearch 主版本须为 6、7 或 8");
+        }
+        if ("vitess".equals(type) || ConnectorTypes.isTiDbCdc(ds)) {
+            auxiliaryEndpoints(ds, type);
+        }
+        if ("mongodb".equalsIgnoreCase(ds.type)
+                && (ds.databaseName == null || !ds.databaseName.trim().matches("[A-Za-z0-9_-]+"))) {
+            throw new IllegalArgumentException("请填写 MongoDB 数据库名（字母、数字、下划线或连字符）");
+        }
+        if ("kafka".equalsIgnoreCase(ds.type)) {
+            String topic = ds.databaseName == null ? "" : ds.databaseName.trim();
+            if (!topic.matches("[A-Za-z0-9._-]{1,249}") || ".".equals(topic) || "..".equals(topic)) {
+                throw new IllegalArgumentException("请填写有效的 Kafka Topic");
+            }
+        } else if (ds.databaseName != null && !ds.databaseName.isBlank()) {
             validateDatabaseName(ds.databaseName.trim());
         }
-        if (ds.loadUrl != null && !ds.loadUrl.isBlank()) {
+        if ("oceanbase".equalsIgnoreCase(ds.type) && ds.loadUrl != null && !ds.loadUrl.isBlank()) {
+            oceanBaseReplicationEndpoint(ds.loadUrl);
+        }
+        if ("doris".equalsIgnoreCase(ds.type)
+                && (ds.loadUrl == null || !ds.loadUrl.trim().matches("[A-Za-z0-9._-]+:[0-9]{1,5}"))) {
+            throw new IllegalArgumentException("Doris FE HTTP 地址须为 host:port");
+        }
+        if ("doris".equalsIgnoreCase(ds.type)) {
+            String[] fe = ds.loadUrl.trim().split(":");
+            validateHostAndPort(fe[0], Integer.parseInt(fe[1]));
+        }
+        if (ds.loadUrl != null && !ds.loadUrl.isBlank() && !ConnectorTypes.isTiDbCdc(ds)) {
             validateLoadUrl(ds.loadUrl.trim());
+        }
+    }
+
+    private static final java.util.regex.Pattern SAFE_URI_PATTERN =
+            java.util.regex.Pattern.compile("^[A-Za-z0-9._~:/\\\\@%+=,-]{1,1024}$");
+
+    /** Warehouse paths and service endpoints are written verbatim into the pipeline definition. */
+    static void validateUri(String uri, String type) {
+        if (uri == null || !SAFE_URI_PATTERN.matcher(uri.trim()).matches()) {
+            throw new IllegalArgumentException("maxcompute".equals(type)
+                    ? "请填写 MaxCompute Endpoint（http(s):// 开头）" : "请填写仓库路径（本地路径或 hdfs://、s3://、oss:// 等 URI）");
+        }
+        if ("maxcompute".equals(type) && !uri.trim().matches("(?i)https?://.+")) {
+            throw new IllegalArgumentException("MaxCompute Endpoint 须以 http:// 或 https:// 开头");
         }
     }
 
@@ -175,12 +415,24 @@ public class DiagnosticService {
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         String db = ds.databaseName == null ? "" : ds.databaseName.trim();
         switch (type) {
+            case "oracle":
+                if (db.isEmpty()) {
+                    throw new IllegalArgumentException("请填写 Oracle 服务名");
+                }
+                return String.format("jdbc:oracle:thin:@//%s:%d/%s", host, ds.port, db);
             case "dameng":
                 return String.format("jdbc:dm://%s:%d?zeroDateTimeBehavior=convertToNull", host, ds.port);
+            case "db2":
+                return String.format("jdbc:db2://%s:%d/%s", host, ds.port, db);
+            case "vitess":
+            case "oceanbase":
+            case "tidb":
+            case "mariadb":
             case "mysql":
                 return String.format(
                         "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false&allowUrlInLocalInfile=false&autoDeserialize=false&rewriteBatchedStatements=true&serverTimezone=Asia/Shanghai&characterEncoding=utf8",
                         host, ds.port, db);
+            case "doris":
             case "starrocks":
                 return String.format(
                         "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false&autoDeserialize=false&serverTimezone=Asia/Shanghai",
@@ -779,8 +1031,32 @@ public class DiagnosticService {
     public List<Map<String, Object>> listTables(PlatformModels.DataSourceConfig ds) throws SQLException {
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         switch (type) {
+            case "mongodb":
+                try (var client = openMongo(ds)) {
+                    var db = client.getDatabase(ds.databaseName.trim());
+                    List<Map<String, Object>> collections = new ArrayList<>();
+                    for (var collection : db.listCollections()) {
+                        String name = collection.getString("name");
+                        if ("collection".equals(collection.getString("type"))
+                                && name != null && name.matches("[A-Za-z0-9_-]+")) {
+                            collections.add(buildTableItem(db.getName(), name, db.getName() + "." + name,
+                                    2, -1, List.of("_id")));
+                        }
+                    }
+                    return collections;
+                } catch (com.mongodb.MongoException e) {
+                    throw new SQLException("MongoDB 集合发现失败 (" + e.getClass().getSimpleName() + ")");
+                }
+            case "oracle":
+                return listOracleStyleTables(buildJdbcUrl(ds), ds.username, ds.password);
             case "dameng":
                 return listDamengTables(ds.host, ds.port, ds.username, ds.password);
+            case "db2":
+                return listDb2Tables(ds);
+            case "vitess":
+            case "tidb":
+            case "oceanbase":
+            case "mariadb":
             case "mysql":
                 return listMySqlTables(ds);
             case "postgres":
@@ -795,9 +1071,43 @@ public class DiagnosticService {
         }
     }
 
+    private List<Map<String, Object>> listDb2Tables(PlatformModels.DataSourceConfig ds) throws SQLException {
+        List<Map<String, Object>> tables = new ArrayList<>();
+        try (Connection conn = DriverManager.getConnection(buildJdbcUrl(ds), ds.username, ds.password);
+                Statement st = conn.createStatement()) {
+            String userSchemas = "NOT LIKE 'SYS%%' AND %s NOT IN ('ASN','NULLID','SQLJ')";
+            Map<String, List<String>> pkMap = new LinkedHashMap<>();
+            try (ResultSet rs = st.executeQuery("SELECT k.TABSCHEMA, k.TABNAME, k.COLNAME FROM SYSCAT.KEYCOLUSE k "
+                    + "JOIN SYSCAT.TABCONST c ON k.CONSTNAME = c.CONSTNAME AND k.TABSCHEMA = c.TABSCHEMA "
+                    + "AND k.TABNAME = c.TABNAME WHERE c.TYPE = 'P' AND k.TABSCHEMA "
+                    + String.format(userSchemas, "k.TABSCHEMA") + " ORDER BY k.TABSCHEMA, k.TABNAME, k.COLSEQ")) {
+                while (rs.next()) {
+                    pkMap.computeIfAbsent(rs.getString(1).trim() + "." + rs.getString(2).trim(),
+                            k -> new ArrayList<>()).add(rs.getString(3).trim());
+                }
+            }
+            try (ResultSet rs = st.executeQuery("SELECT TABSCHEMA, TABNAME, COLCOUNT, CARD FROM SYSCAT.TABLES "
+                    + "WHERE TYPE = 'T' AND TABSCHEMA " + String.format(userSchemas, "TABSCHEMA")
+                    + " ORDER BY TABSCHEMA, TABNAME")) {
+                while (rs.next()) {
+                    String schema = rs.getString(1).trim();
+                    String table = rs.getString(2).trim();
+                    String full = schema + "." + table;
+                    tables.add(buildTableItem(schema, table, full, rs.getInt(3), rs.getLong(4),
+                            pkMap.getOrDefault(full, List.of())));
+                }
+            }
+        }
+        return tables;
+    }
+
     public List<Map<String, Object>> listDamengTables(
             String host, int port, String username, String password) throws SQLException {
-        String jdbcUrl = String.format("jdbc:dm://%s:%d", host, port);
+        return listOracleStyleTables(String.format("jdbc:dm://%s:%d", host, port), username, password);
+    }
+
+    private List<Map<String, Object>> listOracleStyleTables(
+            String jdbcUrl, String username, String password) throws SQLException {
         List<Map<String, Object>> tables = new ArrayList<>();
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
                 Statement st = conn.createStatement()) {
@@ -1010,6 +1320,15 @@ public class DiagnosticService {
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         List<String> list = new ArrayList<>();
         int recommendedReplica = 1;
+        if ("kafka".equals(type)) {
+            validateDataSourceConfig(ds);
+            return Map.of("databases", List.of(ds.databaseName.trim()));
+        }
+        if (ConnectorTypes.NON_JDBC_SINKS.contains(type)) {
+            validateDataSourceConfig(ds);
+            return Map.of("databases", List.of("maxcompute".equals(type) ? "default" : "ods"),
+                    "recommendedReplicationNum", 1);
+        }
         if ("starrocks".equals(type)) {
             DiagnosticReport r = checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password);
             @SuppressWarnings("unchecked")
@@ -1020,7 +1339,7 @@ public class DiagnosticService {
             try (Connection conn = DriverManager.getConnection(buildJdbcUrl(ds), ds.username, ds.password);
                     Statement st = conn.createStatement()) {
                 String sql;
-                if ("mysql".equals(type)) {
+                if (java.util.Set.of("mysql", "mariadb", "tidb", "oceanbase", "doris").contains(type)) {
                     sql = "SHOW DATABASES";
                 } else if ("dameng".equals(type)) {
                     sql = "SELECT DISTINCT NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' AND NAME NOT IN ('SYS','SYSAUDITOR','SYSSSO','CTISYS') ORDER BY NAME";
@@ -1087,7 +1406,7 @@ public class DiagnosticService {
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         String qualified;
         String sampleSql;
-        if ("starrocks".equals(type) || "mysql".equals(type)) {
+        if ("starrocks".equals(type) || java.util.Set.of("mysql", "mariadb", "tidb", "oceanbase", "doris").contains(type)) {
             qualified = "`" + namespace + "`.`" + table + "`";
             sampleSql = "SELECT * FROM " + qualified + " LIMIT 20";
         } else if ("sqlserver".equals(type)) {

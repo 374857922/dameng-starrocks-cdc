@@ -1,3 +1,9 @@
 com.dm8.cdc.connector.factory.DamengDataSourceFactory
-com.dm8.cdc.kingbase.KingbaseDataSourceFactory
 com.dm8.cdc.sink.jdbc.JdbcDataSinkFactory
+com.dm8.cdc.mongodb.MongoPipelineSourceFactory
+com.dm8.cdc.tidb.TiDbPipelineSourceFactory
+com.dm8.cdc.connector.debezium.DamengDebeziumSourceFactory
+com.dm8.cdc.connector.debezium.KingbaseDebeziumSourceFactory
+com.dm8.cdc.flinksource.Db2CdcSourceFactory
+com.dm8.cdc.flinksource.VitessCdcSourceFactory
+com.dm8.cdc.flinksource.TiDbCdcSourceFactory

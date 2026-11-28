@@ -29,6 +29,9 @@
         <slf4j.version>1.7.36</slf4j.version>
         <log4j.version>2.24.3</log4j.version>
         <junit.version>5.11.4</junit.version>
+        <db2.jcc.version>11.5.9.0</db2.jcc.version>
+        <hadoop.version>3.3.6</hadoop.version>
+        <jackson.version>2.17.2</jackson.version>
     </properties>
 
     <dependencies>
@@ -48,11 +51,11 @@
             <artifactId>flink-cdc-runtime</artifactId>
             <version>${flink-cdc.version}</version>
         </dependency>
+        <!-- Compile scope: legacy SourceFunction API used by the Vitess/TiDB pipeline adapters -->
         <dependency>
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-cdc-flink2-compat</artifactId>
             <version>${flink-cdc.version}</version>
-            <scope>runtime</scope>
         </dependency>
         <dependency>
             <groupId>org.apache.flink</groupId>
@@ -82,6 +85,26 @@
             <version>${flink-cdc.version}</version>
         </dependency>
 
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-oracle</artifactId>
+            <version>${flink-cdc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-kafka</artifactId>
+            <version>${flink-cdc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-doris</artifactId>
+            <version>${flink-cdc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-sql-connector-mongodb-cdc</artifactId>
+            <version>${flink-cdc.version}</version>
+        </dependency>
         <!-- Apache Flink 2.2.0 Runtime (for standalone MiniCluster / remote execution) -->
         <dependency>
             <groupId>org.apache.flink</groupId>
@@ -143,7 +166,35 @@
         <dependency>
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
-            <version>2.17.2</version>
+            <version>${jackson.version}</version>
+        </dependency>
+        <!--
+            Jackson modules that the Db2/Vitess/Elasticsearch/Hudi fat jars bundled at 2.13. Those bundled copies are
+            stripped from target/runtime-libs (see strip-bundled-jackson), so the connectors run on this one version.
+        -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.datatype</groupId>
+            <artifactId>jackson-datatype-jsr310</artifactId>
+            <version>${jackson.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.datatype</groupId>
+            <artifactId>jackson-datatype-jdk8</artifactId>
+            <version>${jackson.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.module</groupId>
+            <artifactId>jackson-module-afterburner</artifactId>
+            <version>${jackson.version}</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.jaxrs</groupId>
+            <artifactId>jackson-jaxrs-json-provider</artifactId>
+            <version>${jackson.version}</version>
+            <scope>runtime</scope>
         </dependency>
 
         <!-- Logging -->
@@ -161,6 +212,187 @@
             <groupId>org.apache.logging.log4j</groupId>
             <artifactId>log4j-core</artifactId>
             <version>${log4j.version}</version>
+        </dependency>
+
+        <!--
+            Official Flink CDC source connectors adapted by com.dm8.cdc.flinksource. The flink-sql-connector-* fat jars
+            are used (not the thin flink-connector-* artifacts) because every other Flink CDC jar on this classpath
+            relocates Kafka Connect to org.apache.flink.cdc.connectors.shaded.*; the thin artifacts would put a second,
+            unshaded copy of org.apache.flink.cdc.debezium.* and io.debezium.* on the classpath.
+            Declared after jackson/log4j so the project's own versions win on the test classpath; the copies bundled in
+            these jars are removed from target/runtime-libs at package time.
+        -->
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-sql-connector-db2-cdc</artifactId>
+            <version>${flink-cdc.version}</version>
+            <exclusions>
+                <!-- Replaced by com.ibm.db2:jcc from Maven Central -->
+                <exclusion>
+                    <groupId>com.ibm.db2.jcc</groupId>
+                    <artifactId>db2jcc</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>com.ibm.db2</groupId>
+            <artifactId>jcc</artifactId>
+            <version>${db2.jcc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-sql-connector-vitess-cdc</artifactId>
+            <version>${flink-cdc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-sql-connector-tidb-cdc</artifactId>
+            <version>${flink-cdc.version}</version>
+        </dependency>
+
+        <!--
+            Official Flink CDC pipeline sinks. Their jars bundle (shade) everything they need; the published POMs still
+            list the bundled modules (Hudi, Hive metastore, Elasticsearch clients...) as compile dependencies, so all
+            transitive dependencies are excluded to avoid duplicate, unrelocated copies.
+        -->
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-elasticsearch</artifactId>
+            <version>${flink-cdc.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-fluss</artifactId>
+            <version>${flink-cdc.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-hudi</artifactId>
+            <version>${flink-cdc.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-iceberg</artifactId>
+            <version>${flink-cdc.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-maxcompute</artifactId>
+            <version>${flink-cdc.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-oceanbase</artifactId>
+            <version>${flink-cdc.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-cdc-pipeline-connector-paimon</artifactId>
+            <version>${flink-cdc.version}</version>
+            <exclusions>
+                <exclusion>
+                    <groupId>*</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+
+        <!--
+            Runtime pieces the connectors declare as "provided" (normally supplied by a Flink distribution):
+            connector-base for FLIP-27 sources (Db2, MongoDB, Paimon/Iceberg readers), table-runtime for the
+            Paimon/Iceberg/Hudi writers, parquet + hadoop-compatibility for Hudi, and a shaded Hadoop client for
+            Paimon/Iceberg/Hudi local or HDFS warehouses.
+        -->
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-connector-base</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-table-runtime</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-parquet</artifactId>
+            <version>${flink.version}</version>
+            <exclusions>
+                <!-- Hudi bundles its own parquet; protobuf 4.x would clash with protobuf-java 3.x used elsewhere -->
+                <exclusion>
+                    <groupId>org.apache.parquet</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.google.protobuf</groupId>
+                    <artifactId>protobuf-java</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.flink</groupId>
+            <artifactId>flink-hadoop-compatibility</artifactId>
+            <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-client-api</artifactId>
+            <version>${hadoop.version}</version>
+            <exclusions>
+                <!-- Keep the newer snappy-java already used by Flink -->
+                <exclusion>
+                    <groupId>org.xerial.snappy</groupId>
+                    <artifactId>snappy-java</artifactId>
+                </exclusion>
+            </exclusions>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.hadoop</groupId>
+            <artifactId>hadoop-client-runtime</artifactId>
+            <version>${hadoop.version}</version>
+            <scope>runtime</scope>
+            <exclusions>
+                <exclusion>
+                    <groupId>org.xerial.snappy</groupId>
+                    <artifactId>snappy-java</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <!-- Unit Tests -->
@@ -229,6 +461,44 @@
                                     <version>33.4.0-jre-20.0</version>
                                 </artifactItem>
                             </artifactItems>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
+            <!--
+                These fat jars bundle unrelocated Jackson 2.13. Remove it from their runtime-libs copies so the classpath
+                holds a single Jackson version regardless of jar order. A missing jar fails the build, flagging upgrades.
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-antrun-plugin</artifactId>
+                <version>3.1.0</version>
+                <executions>
+                    <execution>
+                        <id>strip-bundled-jackson</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>run</goal>
+                        </goals>
+                        <configuration>
+                            <target>
+                                <macrodef name="strip-jackson">
+                                    <attribute name="jar"/>
+                                    <sequential>
+                                        <property name="libs" location="${project.build.directory}/runtime-libs"/>
+                                        <zip destfile="${libs}/@{jar}.stripped">
+                                            <zipfileset src="${libs}/@{jar}"
+                                                        excludes="com/fasterxml/jackson/**,META-INF/versions/*/com/fasterxml/jackson/**,META-INF/maven/com.fasterxml.jackson.*/**"/>
+                                        </zip>
+                                        <move file="${libs}/@{jar}.stripped" tofile="${libs}/@{jar}" overwrite="true"/>
+                                    </sequential>
+                                </macrodef>
+                                <strip-jackson jar="flink-sql-connector-db2-cdc-${flink-cdc.version}.jar"/>
+                                <strip-jackson jar="flink-sql-connector-vitess-cdc-${flink-cdc.version}.jar"/>
+                                <strip-jackson jar="flink-cdc-pipeline-connector-elasticsearch-${flink-cdc.version}.jar"/>
+                                <strip-jackson jar="flink-cdc-pipeline-connector-hudi-${flink-cdc.version}.jar"/>
+                            </target>
                         </configuration>
                     </execution>
                 </executions>
