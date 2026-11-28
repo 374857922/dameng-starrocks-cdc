@@ -15,7 +15,7 @@ export AWS_DEFAULT_REGION=us-east-1
 export AWS_REGION=us-east-1
 docker run -d --name "$name" -p 127.0.0.1::9000 \
   -e MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" -e MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
-  minio/minio:RELEASE.2025-04-22T22-12-26Z server /data >/dev/null
+  "${DSP_MINIO_IMAGE:-quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z}" server /data >/dev/null
 port="$(docker port "$name" 9000/tcp | sed -n 's/^127\.0\.0\.1://p')"
 test -n "$port"
 endpoint="http://127.0.0.1:$port"

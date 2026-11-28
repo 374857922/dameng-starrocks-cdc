@@ -10,12 +10,18 @@ standalone=()
 cluster=()
 cleanup() {
   rc=$?
+  # Collect diagnostics before either Compose layout removes shared-project containers.
+  if [[ $rc -ne 0 ]]; then
+    docker ps -a --filter "label=com.docker.compose.project=$project" || true
+    for cid in $(docker ps -aq --filter "label=com.docker.compose.project=$project"); do
+      docker inspect -f '{{.Name}} {{.State.Status}} {{.State.ExitCode}} {{.State.Error}}' "$cid" || true
+      docker logs --tail=100 "$cid" || true
+    done
+  fi
   if [[ ${#cluster[@]} -gt 0 ]]; then
-    if [[ $rc -ne 0 ]]; then "${cluster[@]}" ps || true; "${cluster[@]}" logs --tail=80 || true; fi
     "${cluster[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
   if [[ ${#standalone[@]} -gt 0 ]]; then
-    if [[ $rc -ne 0 ]]; then "${standalone[@]}" ps || true; "${standalone[@]}" logs --tail=80 || true; fi
     "${standalone[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
   docker image rm "$image" >/dev/null 2>&1 || true
