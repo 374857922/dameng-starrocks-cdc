@@ -533,6 +533,37 @@ async function loadTasks(silent = false) {
     }
 }
 
+async function refreshWorkers(){
+    const nodes=await api('/api/workers');
+    const target=document.getElementById('workers-status');
+    target.replaceChildren();
+    if(!nodes.length){target.textContent='未配置独立 Worker';return;}
+    const size=v=>Number.isFinite(v)?(v/1073741824).toFixed(2)+' GiB':'未知';
+    const percent=v=>Number.isFinite(v)?(v*100).toFixed(1)+'%':'未知';
+    for(const n of nodes){
+        const block=document.createElement('div'), label=document.createElement('p');
+        const m=n.metrics||{};
+        label.textContent=n.id+' | '+n.status+(n.maintenance?' | 维护排空（禁止新启动）':'')+
+            ' | '+(n.status==='ONLINE'?n.active+'/'+n.capacity:'容量未知')+
+            ' | 最近成功 '+(n.lastSeenAt?new Date(n.lastSeenAt).toLocaleString():'无');
+        const details=document.createElement('p');
+        details.textContent='CPU '+percent(m.cpuLoad)+' / JVM CPU '+percent(m.processCpuLoad)+
+            ' | 内存剩余 '+size(m.memoryFree)+' / '+size(m.memoryTotal)+
+            ' | 堆 '+size(m.heapUsed)+' / '+size(m.heapMax)+' | 磁盘剩余 '+size(m.diskUsable);
+        block.append(label,details);
+        if(state.user?.role==='ADMIN'){
+            const button=document.createElement('button');button.className='btn btn-outline btn-sm';
+            button.textContent=n.maintenance?'恢复接单':'进入维护';
+            button.addEventListener('click',async()=>{
+                if(!confirm(n.maintenance?'允许此节点重新接单？':'禁止新启动及原任务重启，已有任务继续运行，需手动停止完成排空。继续？'))return;
+                button.disabled=true;
+                try{await api('/api/workers/'+encodeURIComponent(n.id)+'/maintenance',{method:'PUT',body:JSON.stringify({enabled:!n.maintenance})});
+                    await refreshWorkers();}catch(e){showToast(e.message);button.disabled=false;}
+            });block.append(button);
+        }
+        target.append(block);
+    }
+}
 async function openTaskModal(taskId) {
     const validSources = state.dataSources.filter(d => !SINK_ONLY_TYPES.includes(d.type) && (d.type !== 'oceanbase' || d.loadUrl));
     const validSinks = state.dataSources.filter(d => !SOURCE_ONLY_TYPES.includes(d.type));
@@ -576,7 +607,7 @@ async function openTaskModal(taskId) {
     const workerSelect=document.getElementById('task-worker-node');
     workerSelect.replaceChildren(new Option('控制台内置 / 远程 Flink',''),new Option('自动选择 Worker','AUTO'));
     const nodes=await api('/api/workers').catch(()=>[]);
-    for(const n of nodes)workerSelect.add(new Option(n.id+' / '+n.status+' / '+n.active+'/'+n.capacity,n.id));
+    for(const n of nodes)workerSelect.add(new Option(n.id+' / '+(n.maintenance?'维护中':n.status)+' / '+n.active+'/'+n.capacity,n.id));
     const selected=existing?.workerNode||'';
     if(selected&&!Array.from(workerSelect.options).some(o=>o.value===selected))workerSelect.add(new Option(selected+'（未配置）',selected));
     workerSelect.value=selected;
@@ -1332,13 +1363,7 @@ document.addEventListener('click', e => {
             break;
         case 'quality-save': saveQuality().catch(error => showToast(error.message)); break;
         case 'quality-refresh': loadQuality(false).catch(error => showToast(error.message)); break;
-        case 'refresh-workers':
-            api('/api/workers').then(nodes=>{
-                document.getElementById('workers-status').textContent=nodes.length?
-                    nodes.map(n=>n.id+' | '+n.status+' | '+(n.status==='ONLINE'?n.active+'/'+n.capacity:'容量未知')).join('\n'):
-                    '未配置独立 Worker；可使用控制台内置 Flink。';
-            }).catch(e=>showToast(e.message));
-            break;
+        case 'refresh-workers': refreshWorkers().catch(e=>showToast(e.message)); break;
         case 'confirm-remote-stopped':
             if(confirm('必须已在外部 Flink 集群核实旧作业实际终止（含提交结果未知的作业），确认后才允许重新启动。继续？'))
                 api('/api/tasks/'+encodeURIComponent(id)+'/confirm-remote-stopped',{method:'POST',body:JSON.stringify({confirmed:true})}).then(()=>loadTasks()).catch(e=>showToast(e.message));

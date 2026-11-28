@@ -19,6 +19,7 @@ public final class WorkerServer implements AutoCloseable {
     private final TaskRunnerService runner;
     private final String id,token;
     private final int capacity;
+    private final Path dataDir;
     private final HttpServer server;
     private final ExecutorService executor=Executors.newFixedThreadPool(8);
     private final ObjectMapper json=new ObjectMapper();
@@ -29,7 +30,7 @@ public final class WorkerServer implements AutoCloseable {
                 Integer.parseInt(System.getenv().getOrDefault("CDC_WORKER_CAPACITY","2")));
     }
     WorkerServer(Path dir,int port,String id,String token,int capacity) throws IOException {
-        this.id=id;this.token=token;this.capacity=capacity;
+        this.id=id;this.token=token;this.capacity=capacity;this.dataDir=dir;
         if(id==null||!id.matches("[A-Za-z0-9_-]{1,64}")||"AUTO".equalsIgnoreCase(id)
                 ||token==null||!token.matches("[A-Za-z0-9_-]{32,256}")||capacity<1||capacity>32)
             throw new IllegalArgumentException("Configure CDC_WORKER_ID, strong CDC_WORKER_TOKEN and CDC_WORKER_CAPACITY");
@@ -57,7 +58,7 @@ public final class WorkerServer implements AutoCloseable {
                 try(var in=ex.getRequestBody()){body=in.readNBytes(1024*1024+1);}
                 if(body.length>1024*1024)throw new IllegalArgumentException("Request too large");
                 String path=ex.getRequestURI().getPath();
-                if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions());
+                if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions(),"metrics",WorkerMetrics.snapshot(dataDir));
                 else if("/worker/start".equals(path))response=startTask(json.readValue(body,WorkerDispatch.StartRequest.class));
                 else {
                     var request=json.readValue(body,WorkerDispatch.TaskRequest.class);

@@ -17,13 +17,17 @@ import java.util.*;
 /** Trusted worker pool. A durable pin is never moved on heartbeat loss. */
 public final class WorkerDispatch implements AutoCloseable {
     public record NodeConfig(String id,String url,String tokenEnv,int capacity){}
-    public record NodeView(String id,String status,int active,int capacity){}
+    public record NodeView(String id,String status,int active,int capacity,boolean maintenance,long checkedAt,long lastSeenAt,Map<String,Object> metrics){}
     public record StartRequest(String taskId,String attempt,SyncTaskConfig task,DataSourceConfig source,DataSourceConfig sink){}
     public record TaskRequest(String taskId,String attempt){}
     private record Node(NodeConfig config,URI uri,String token){}
     private final Map<String,Node> nodes=new LinkedHashMap<>();
     private final NodeLedger ledger;
     private final ExecutorService probes=Executors.newFixedThreadPool(8,r->{var t=new Thread(r,"worker-health-probe");t.setDaemon(true);return t;});
+    private final ScheduledExecutorService heartbeat=Executors.newSingleThreadScheduledExecutor(r->{var t=new Thread(r,"worker-heartbeat");t.setDaemon(true);return t;});
+    private final Map<String,NodeView> observed=new ConcurrentHashMap<>();
+    private boolean heartbeatStarted;
+    private static final long STALE_MS=45000;
     private final ObjectMapper json=new ObjectMapper();
     private final HttpClient http=HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(3)).followRedirects(HttpClient.Redirect.NEVER).build();
 
@@ -67,6 +71,28 @@ public final class WorkerDispatch implements AutoCloseable {
     }
     public String pinnedNode(String task){var entry=ledger.get(task);return entry==null?null:entry.node();}
     public boolean enabled(){return !nodes.isEmpty();}
+    public synchronized void startHeartbeat(){
+        if(heartbeatStarted)return;
+        heartbeatStarted=true;
+        heartbeat.scheduleWithFixedDelay(()->{try{list();}catch(RuntimeException ignored){}},0,10,TimeUnit.SECONDS);
+    }
+    public List<NodeView> cachedNodes(){
+        long now=System.currentTimeMillis();
+        return nodes.values().stream().map(n->{
+            var v=observed.get(n.config.id);
+            boolean maintenance=maintenance(n.config.id);
+            if(v==null)return new NodeView(n.config.id,"UNKNOWN",0,n.config.capacity,maintenance,0,0,Map.of());
+            if(now-v.checkedAt>STALE_MS)return new NodeView(v.id,"UNKNOWN",0,v.capacity,maintenance,v.checkedAt,v.lastSeenAt,Map.of());
+            return new NodeView(v.id,v.status,v.active,v.capacity,maintenance,v.checkedAt,v.lastSeenAt,v.metrics);
+        }).toList();
+    }
+    boolean maintenance(String id){return ledger.get("maintenance:"+id)!=null;}
+    public synchronized void setMaintenance(String id,boolean enabled)throws IOException{
+        required(id);
+        if(enabled)ledger.put("maintenance:"+id,new NodeLedger.Entry(id,"DRAIN"));
+        else ledger.remove("maintenance:"+id);
+    }
+    // Synchronous fresh probe for admission; periodic cached views never authorize a start.
     public List<NodeView> list(){
         return nodes.values().stream().map(n->CompletableFuture.supplyAsync(()->probe(n),probes))
                 .toList().stream().map(CompletableFuture::join).toList();
@@ -77,8 +103,23 @@ public final class WorkerDispatch implements AutoCloseable {
             int active=((Number)health.get("active")).intValue();
             int capacity=Math.min(n.config.capacity,((Number)health.get("capacity")).intValue());
             if(active<0||capacity<1)throw new IOException("Worker identity mismatch");
-            return new NodeView(n.config.id,"ONLINE",active,capacity);
-        }catch(Exception e){return new NodeView(n.config.id,"OFFLINE",0,n.config.capacity);}
+            long now=System.currentTimeMillis();
+            var view=new NodeView(n.config.id,"ONLINE",active,capacity,maintenance(n.config.id),now,now,safeMetrics(health.get("metrics")));
+            observed.put(n.config.id,view);return view;
+        }catch(Exception e){
+            long now=System.currentTimeMillis();var old=observed.get(n.config.id);
+            var view=new NodeView(n.config.id,"OFFLINE",0,n.config.capacity,maintenance(n.config.id),now,old==null?0:old.lastSeenAt,Map.of());
+            observed.put(n.config.id,view);return view;
+        }
+    }
+    private static Map<String,Object> safeMetrics(Object input){
+        if(!(input instanceof Map<?,?> map))return Map.of();
+        var out=new LinkedHashMap<String,Object>();
+        for(String key:List.of("cpuLoad","processCpuLoad","processors","memoryTotal","memoryFree","heapUsed","heapMax","diskTotal","diskUsable","uptimeMs")){
+            if(map.get(key) instanceof Number n&&Double.isFinite(n.doubleValue())&&n.doubleValue()>=0
+                    &&(!key.endsWith("Load")||n.doubleValue()<=1))out.put(key,n);
+        }
+        return Map.copyOf(out);
     }
     private Node required(String id){
         var n=nodes.get(id);
@@ -94,8 +135,9 @@ public final class WorkerDispatch implements AutoCloseable {
             var status=status(task.id);
             if(!terminal(status))throw new IllegalStateException("Previous worker execution has not been confirmed terminal");
             n=required(previous.node());
+            if(maintenance(n.config.id))throw new IllegalStateException("Worker is draining; resume admission before restarting pinned tasks");
         }else{
-            var views=list().stream().filter(v->"ONLINE".equals(v.status)&&v.active<v.capacity
+            var views=list().stream().filter(v->"ONLINE".equals(v.status)&&!maintenance(v.id)&&v.active<v.capacity
                     &&("AUTO".equals(desired)||v.id.equals(desired))).sorted(Comparator
                     .comparingDouble((NodeView v)->(double)v.active/v.capacity).thenComparing(NodeView::id)).toList();
             if(views.isEmpty())throw new IllegalStateException("No available worker capacity");
@@ -169,5 +211,5 @@ public final class WorkerDispatch implements AutoCloseable {
         public void onError(Throwable e){body.completeExceptionally(e);}
         public void onComplete(){body.complete(bytes.toByteArray());}
     }
-    @Override public void close() throws IOException{probes.shutdownNow();ledger.close();}
+    @Override public void close() throws IOException{heartbeat.shutdownNow();probes.shutdownNow();ledger.close();}
 }

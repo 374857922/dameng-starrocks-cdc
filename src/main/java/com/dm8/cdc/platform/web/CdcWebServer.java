@@ -112,6 +112,7 @@ public class CdcWebServer {
 
         this.server.start();
         quality.start();
+        workers.startHeartbeat();
         LOG.info("======================================================================");
         LOG.info("  DataSyncPilot 多源异构实时数据同步平台已启动!");
         LOG.info("  HTTP 监听地址: {}:{}", bind, port);
@@ -447,7 +448,16 @@ public class CdcWebServer {
             }
 
             if ("GET".equals(method) && "/api/workers".equals(path)) {
-                sendJson(ex,200,workers==null?List.of():workers.list());return;
+                sendJson(ex,200,workers==null?List.of():workers.cachedNodes());return;
+            }
+
+            if("PUT".equals(method)&&path.startsWith("/api/workers/")&&path.endsWith("/maintenance")){
+                requireAdmin(session);
+                String id=path.substring("/api/workers/".length(),path.length()-"/maintenance".length());
+                Map<String,Boolean> body=readJson(ex,new TypeReference<>(){});
+                if(body==null||body.get("enabled")==null)throw new IllegalArgumentException("Missing maintenance state");
+                workers.setMaintenance(id,body.get("enabled"));
+                sendJson(ex,200,Map.of("id",id,"maintenance",body.get("enabled")));return;
             }
 
             // Tasks CRUD, YAML preview, Start/Stop/Logs
