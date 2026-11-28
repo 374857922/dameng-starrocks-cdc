@@ -30,6 +30,10 @@ class WorkerServerTest {
             var health=post(server,"health",TOKEN,java.util.Map.of());
             assertEquals(200,health.statusCode());
             assertEquals("test",JSON.readTree(health.body()).get("nodeId").asText());
+            var metrics=JSON.readTree(health.body()).get("metrics");
+            assertTrue(metrics.get("processors").asInt()>0);
+            assertTrue(metrics.get("heapUsed").asLong()>=0);
+            assertTrue(metrics.get("diskTotal").asLong()>0);
             var started=post(server,"start",TOKEN,req);
             assertEquals(200,started.statusCode());
             assertEquals("FAILED",JSON.readTree(started.body()).get("status").asText());

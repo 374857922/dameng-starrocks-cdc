@@ -83,6 +83,31 @@ class WorkerDispatchTest {
             }
         }
     }
+    @Test void drainingNodeIsExcludedAndMaintenanceSurvivesRestart() throws Exception{
+        try(var a=new FakeWorker("a",1);var b=new FakeWorker("b",0)){
+            Path config=dir.resolve("nodes.json");JSON.writeValue(config.toFile(),List.of(a.config(),b.config()));
+            var t=task();var source=new DataSourceConfig();var sink=new DataSourceConfig();
+            try(var d=dispatch(config)){
+                assertEquals("UNKNOWN",d.cachedNodes().get(0).status());
+                d.list();
+                assertTrue(d.cachedNodes().stream().allMatch(v->"ONLINE".equals(v.status())&&v.lastSeenAt()>0));
+                d.setMaintenance("b",true);
+                assertTrue(d.cachedNodes().stream().filter(v->v.id().equals("b")).findFirst().orElseThrow().maintenance());
+                assertEquals("RUNNING",d.start(t,source,sink).get("status"));
+                assertEquals("a",d.pinnedNode(t.id));assertEquals(0,b.starts.get());
+                d.setMaintenance("a",true);
+                assertEquals("STOPPED",d.stop(t.id).get("status"));
+                assertThrows(IllegalStateException.class,()->d.start(t,source,sink));
+            }
+            try(var d=dispatch(config)){
+                assertTrue(d.maintenance("a"));assertTrue(d.maintenance("b"));
+                assertThrows(IllegalStateException.class,()->d.start(t,source,sink));
+                d.setMaintenance("a",false);
+                assertEquals("RUNNING",d.start(t,source,sink).get("status"));
+                assertEquals("a",d.pinnedNode(t.id));
+            }
+        }
+    }
     @Test void remoteGuardAndExclusiveDirectoryPersist() throws Exception{
         try(var d=dispatch(null)){
             d.guardRemote("task-x","flink:8081","PENDING");

@@ -1,0 +1,16 @@
+# Build context: extracted datasyncpilot-runtime.zip/datasyncpilot (not repository root).
+ARG JAVA_IMAGE=eclipse-temurin:17-jre-jammy
+FROM ${JAVA_IMAGE}
+WORKDIR /opt/datasyncpilot
+RUN groupadd -g 10001 datasync && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin datasync \
+    && mkdir -p /var/lib/datasyncpilot /opt/datasyncpilot/vendor \
+    && chown 10001:10001 /var/lib/datasyncpilot
+COPY target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar target/
+COPY target/runtime-libs/ target/runtime-libs/
+COPY target/capture-worker/ target/capture-worker/
+COPY deploy/container-entrypoint.sh deploy/container-entrypoint.sh
+RUN chmod 0555 deploy/container-entrypoint.sh
+ENV CDC_CONNECTOR_DIR=/opt/datasyncpilot/vendor CDC_CAPTURE_WORKER_DIR=/opt/datasyncpilot/target/capture-worker
+USER 10001:10001
+ENTRYPOINT ["/opt/datasyncpilot/deploy/container-entrypoint.sh"]
+CMD ["master"]

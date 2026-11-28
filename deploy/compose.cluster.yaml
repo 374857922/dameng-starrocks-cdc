@@ -1,0 +1,46 @@
+# Use together with compose.master.yaml, in the same project.
+x-worker: &worker
+  image: ${DSP_IMAGE:-datasyncpilot:0.4.1}
+  command: ["worker"]
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 90s
+  security_opt: ["no-new-privileges:true"]
+x-proxy: &proxy
+  image: ${DSP_NGINX_IMAGE:-nginx:1.28-alpine}
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+services:
+  worker-a:
+    <<: *worker
+    env_file: "${DSP_WORKER_A_ENV:?set DSP_WORKER_A_ENV}"
+    environment:
+      CDC_WORKER_ID: worker-a
+    volumes:
+      - worker-a-state:/var/lib/datasyncpilot
+      - "${DSP_VENDOR_DIR:?set DSP_VENDOR_DIR}:/opt/datasyncpilot/vendor:ro"
+  worker-a-proxy:
+    <<: *proxy
+    network_mode: "service:worker-a"
+    depends_on: [worker-a]
+    volumes:
+      - ./worker-container-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - "${DSP_WORKER_A_TLS:?set DSP_WORKER_A_TLS}:/etc/datasyncpilot/tls:ro"
+  worker-b:
+    <<: *worker
+    env_file: "${DSP_WORKER_B_ENV:?set DSP_WORKER_B_ENV}"
+    environment:
+      CDC_WORKER_ID: worker-b
+    volumes:
+      - worker-b-state:/var/lib/datasyncpilot
+      - "${DSP_VENDOR_DIR:?set DSP_VENDOR_DIR}:/opt/datasyncpilot/vendor:ro"
+  worker-b-proxy:
+    <<: *proxy
+    network_mode: "service:worker-b"
+    depends_on: [worker-b]
+    volumes:
+      - ./worker-container-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - "${DSP_WORKER_B_TLS:?set DSP_WORKER_B_TLS}:/etc/datasyncpilot/tls:ro"
+volumes:
+  worker-a-state:
+  worker-b-state:

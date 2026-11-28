@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+umask 077
+case "${1:-master}" in
+  standalone|master) flag=--web; port=18080 ;;
+  worker) flag=--worker; port=18081 ;;
+  *) echo "Expected standalone, master or worker" >&2; exit 2 ;;
+esac
+# JVM does not need write access to application code. DLQ and logs belong in the volume.
+cd /var/lib/datasyncpilot
+export CDC_DLQ_DIR=/var/lib/datasyncpilot/dlq
+base=/opt/datasyncpilot/target
+exec java "-Xmx${CDC_JVM_HEAP:-2g}" -cp "$base/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar:$base/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar:$base/runtime-libs/*" \
+  com.dm8.cdc.app.DamengToStarRocksApp "$flag" --port "$port" --data-dir /var/lib/datasyncpilot
