@@ -51,7 +51,7 @@ from xml.etree import ElementTree as ET
 reports=list(Path("target/surefire-reports").glob("TEST-*SharedCheckpointRemoteTest.xml"))
 assert len(reports)==1, reports
 root=ET.parse(reports[0]).getroot()
-assert int(root.attrib["tests"])>=1
+assert int(root.attrib["tests"])>=2
 assert all(int(root.attrib.get(x,"0"))==0 for x in ("failures","errors","skipped")),root.attrib
 print("PASS: real MinIO adapter test")
 PY
