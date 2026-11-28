@@ -1,4 +1,4 @@
-# Apache Flink CDC 3.7.0 多源异构实时数据同步平台
+# DataSyncPilot · 多源异构实时数据同步平台
 
 基于最新 **Apache Flink CDC 3.7.0 (`3.7.0-2.2`)** + **Apache Flink 2.2.0** 构建的多源异构实时同步平台，支持 **达梦 8 (DM8)、MySQL、PostgreSQL、SQL Server、人大金仓 KingbaseES (V8/V9)** 互为源库与目标库，以及 **StarRocks** 实时数仓写入，兼具 **标准 SPI 连接器复用性** 与 **可视化 Web 控制台易用性**。
 
@@ -61,7 +61,7 @@ Doris 联调环境需设置 `CDC_ENABLE_DORIS=true` 后启动控制台，配置 
    - 全量一致快照、实时 `INSERT` / `UPDATE` / `DELETE`、自动建表、DDL 加删改列同步与 Checkpoint 断点续传。
    - 打包产物 `target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT-connector.jar` 注册了 `dameng-debezium`、`kingbase-debezium`、`jdbc` 等标准 Flink CDC 3.7.0 SPI 工厂。`dameng` 标识仅为旧配置返回作废报错。
 2. **可视化 Web 管理控制台（`http://localhost:18080`）**：
-   - **用户认证与安全**：PBKDF2 加盐密码哈希 + Bearer Token 鉴权、修改密码、多用户角色管理（默认管理员：`admin` / `Admin@2026`）。
+   - **用户认证与安全**：PBKDF2 加盐密码哈希 + Bearer Token 鉴权、修改密码、多用户角色管理（管理员 `admin`，首次启动必须设置 `CDC_ADMIN_INITIAL_PASSWORD`，至少 12 位）。
    - **登录防护**：同一账号在同一来源 IP 5 分钟内连续失败 5 次，锁定该账号在该 IP 的登录 5 分钟，其他 IP 仍可登录；同一 IP 5 分钟内累计失败 20 次（不区分账号）锁定该 IP 5 分钟。验证码按 IP 限制为每分钟 30 个、同时有效 5 个，全局有效验证码达到 2000 个时拒绝新请求，不会作废他人的验证码。被限流时接口返回 HTTP 429。来源 IP 取 TCP 直连地址，经反向代理部署时所有请求共用代理 IP 的配额。
    - **全库种 CDC/Binlog 参数体检**：一键体检达梦 `ARCH_MODE`/`RLOG_APPEND_LOGIC`/`DBMS_LOGMNR`、MySQL `log_bin`/`binlog_format=ROW`、PostgreSQL & 人大金仓 `wal_level=logical`/`max_replication_slots`、SQL Server `is_cdc_enabled`/Agent、StarRocks FE/BE 及 `8030 -> 127.0.0.1` 重定向陷阱，并给出精确修复 SQL。
    - **动态选表 & 任意源→目标配置**：在线拉取源库表与主键信息、自由选择目标库与 Schema、实时预览/导出标准 Flink CDC 3.7.0 YAML、一键启停与目标表实时数据核验。
@@ -73,16 +73,29 @@ Doris 联调环境需设置 `CDC_ENABLE_DORIS=true` 后启动控制台，配置 
 ```powershell
 # 1. 复制并填写示例连接配置，再编译打包
 if (!(Test-Path config\dameng-to-starrocks.yaml)) { Copy-Item config\dameng-to-starrocks.example.yaml config\dameng-to-starrocks.yaml }
-mvn -DskipTests package
+mvn -B -ntp clean verify
 
-# 2. 启动可视化 Web 管理控制台（默认 http://localhost:18080）
+# 2. 首次初始化：安全地提供独立强密码（不要将密码提交到 Git）
+$env:CDC_ADMIN_INITIAL_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '初始管理员密码' -AsSecureString)).Password
 .\start-web.bat
+# 启动后可从父 shell 清除初始化环境变量
+Remove-Item Env:CDC_ADMIN_INITIAL_PASSWORD -ErrorAction SilentlyContinue
 
 # 3. 命令行 YAML 模式启动（第二个参数可选，为检查点目录，默认 data\cli-checkpoints\<YAML 文件名>）
 .\run-yaml.bat config\dameng-to-starrocks.yaml
 ```
 
 本仓库忽略本机连接配置、Maven 私服设置、运行数据和构建输出。首次运行前请复制示例 YAML 并填写源库与目标库连接信息。
+
+## V0.2 部署与兼容性说明
+
+- 产品名为 DataSyncPilot；为兼容既有脚本与 Flink SPI，暂时保留 Maven artifactId、Java 包名和 connector type。
+- 新数据目录拒绝使用固定默认密码；已有用户及数据源凭据不重置。旧版默认密码仍在使用时，必须先通过本机控制台修改，再开放网络监听；反向代理也必须在密码修改后启用。
+- 默认监听 127.0.0.1。需要跨主机访问时显式设置 `CDC_WEB_BIND`，并在可信反向代理配置 HTTPS、访问控制及请求限制。
+- `CDC_CAPTURE_WORKER_HEAP_MB` 默认 1024，允许 256–32768；按 Worker 数量配置机器容量。Debezium 队列额外配置 64 MiB 字节预算，不能替代整进程 RSS 限制或大字段真实压测。
+- 保留检查点不因保存任务配置而删除；启动发现不兼容时拒绝恢复，用户必须还原配置，或由管理员明确重置位点。旧作业文件也不自动移除；监控磁盘容量，确认不再被任何恢复状态引用后再做离线清理。
+- JDBC 仍是至少一次/同序幂等语义，LOB 最新值回查不是历史一致性模式；尚未实现 SCN 精确回查和有序死信补偿。
+- CI 使用公开 Maven 依赖运行 Java 17 构建和单元测试；不把 RestCloud vendor JAR、数据库密码、私服配置上传为构建产物。真实 DM8/Kingbase 等数据库联调仍需授权测试环境。
 
 ## OceanBase 源联调
 
@@ -159,7 +172,7 @@ StarRocks 自动建表使用的 `VARCHAR(1048576)` 按 UTF-8 字节计量。控�
 
 ### Debezium 采集进程
 
-- 达梦采集进程连续输出批次，不等待检查点。每个检查点保存屏障之前最后一个完整批次的位点，恢复后从该位点重放，语义为至少一次。管道和读取队列（512 帧、16 MiB）满时采集进程阻塞，内存占用有上限。金仓要在检查点完成后确认复制槽，因此仍逐批等待检查点。每批最多 4096 条（`max.batch.size`）。
+- 达梦采集进程连续输出批次，不等待检查点。每个检查点保存屏障之前最后一个完整批次的位点，恢复后从该位点重放，语义为至少一次。管道和读取队列（512 帧、16 MiB）满时采集进程阻塞；采集 JVM 堆限制与 Debezium 队列字节限制独立生效。金仓要在检查点完成后确认复制槽，因此仍逐批等待检查点。每批最多 4096 条（`max.batch.size`）。
 - 采集进程读入 `connector.properties`（含数据库密码）和 `restore.json` 后立即删除这两个文件。控制台 JVM 退出时控制管道随之关闭，采集进程立即结束并断开源库连接。采集失败时进程以退出码 1 结束。停止任务时，平台结束采集进程及其子进程。读取器启动时，删除临时目录中存在超过 1 小时、且所属 JVM 已退出的 `dm8-capture-*` 目录。
 - 旧版启动脚本生成的 `target/vendor/dm-debezium/`、`target/vendor/restcloud-debezium/` 目录已不再使用，可以删除。
 - 表结构历史随每个检查点保存。每张表只保留最新的结构记录，重新快照产生的重复记录会被去掉。历史按检查点中实际占用的 UTF-8 字节计量，默认上限 2 MiB（2097152 字节），可用环境变量 `CDC_DM_DEBEZIUM_SCHEMA_HISTORY_MAX_BYTES` 调整，取值应低于 Flink 检查点存储的状态上限（JobManager 存储默认 5 MiB）。超过上限时任务报错，错误信息给出实际字节数和上限。
@@ -183,9 +196,9 @@ StarRocks 自动建表使用的 `VARCHAR(1048576)` 按 UTF-8 字节计量。控�
 
 ### 同步位点保存与恢复
 
-内置 Flink 任务的检查点写入数据目录下的 `checkpoints/<任务ID>`，每个任务保留最近 3 个。停止任务时，平台取消 Flink 作业。作业失败或控制台退出后，已完成的检查点不会删除。下次启动从编号最大的已完成检查点恢复，即 `chk-N/_metadata` 存在且非空的目录。进程被杀时残留的未完成目录会被跳过。恢复后连接器从检查点里的位点继续，启动模式不再生效。任务卡片显示下次启动从哪个检查点恢复及其完成时间，没有检查点时显示按哪种启动模式全新开始。
+内置 Flink 任务的检查点写入数据目录下的 `checkpoints/<任务ID>`，每个作业保留最近 3 个；历史作业目录不自动清理。停止任务时，平台取消 Flink 作业。作业失败或控制台退出后，已完成的检查点不会删除。下次启动按元数据完成时间优先（同时间按编号）选择已完成检查点恢复，即 `chk-N/_metadata` 存在且非空的目录。进程被杀时残留的未完成目录会被跳过。恢复后连接器从检查点里的位点继续，启动模式不再生效。任务卡片显示下次启动从哪个检查点恢复及其完成时间，没有检查点时显示按哪种启动模式全新开始。
 
-修改以下配置后，旧位点在保存时丢弃；任务运行中修改的，在下次启动时丢弃：源或目标数据源的连接地址、库名、类型，同步表，目标库、表名前缀与映射，字段与行过滤转换，主键，来源标识，启动模式，并行度，DDL 演进开关。删除任务也会一并删除位点。修改刷新间隔、批量大小或限速等调优参数时保留位点。管理员可以在已停止任务的卡片上点「重置同步位点」，确认后删除全部检查点，下次启动按启动模式重新开始。重置后，`initial` 会重新做全量快照，`latest-offset` 会跳过停止期间的变更。
+修改以下配置后，旧位点保留；下次启动时若指纹不匹配则拒绝恢复，须还原配置或由管理员明确重置：源或目标数据源的连接地址、库名、类型，同步表，目标库、表名前缀与映射，字段与行过滤转换，主键，来源标识，启动模式，并行度，DDL 演进开关。删除任务也会一并删除位点。修改刷新间隔、批量大小或限速等调优参数时保留位点。管理员可以在已停止任务的卡片上点「重置同步位点」，确认后删除全部检查点，下次启动按启动模式重新开始。重置后，`initial` 会重新做全量快照，`latest-offset` 会跳过停止期间的变更。
 
 作业采用指数退避重启，间隔从 2 秒增至最长 1 分钟，最多重启 10 次。作业稳定运行 1 小时后重启计数清零。超过次数后任务进入「失败」，卡片显示异常链最底层的根因。排除问题后再次启动，任务从最近完成的检查点重放失败批次。
 

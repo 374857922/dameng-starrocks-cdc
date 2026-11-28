@@ -73,7 +73,7 @@ public final class FlinkRecovery {
 
     /**
      * 让作业把检查点写入 {@code dir} 并在取消/失败后保留；若目录中已有完成的检查点，则从最新的一个恢复。
-     * 不属于所选检查点的旧作业目录会被清理，最多保留上一作业与本作业两份。
+     * 历史作业目录保留，防止增量状态引用的旧文件被删除。
      *
      * @return 本次启动将要恢复的检查点；为空表示全新启动
      */
@@ -94,7 +94,7 @@ public final class FlinkRecovery {
     }
 
     /**
-     * 返回 {@code dir} 下编号最大的完成检查点（{@code chk-N/_metadata} 存在且非空）。
+     * 返回 {@code dir} 下按完成时间优先选出的完成检查点（{@code chk-N/_metadata} 存在且非空）。
      * 扫描期间被 Flink 回收的检查点目录不计入结果。
      */
     public static Optional<RetainedCheckpoint> newestComplete(Path dir) throws IOException {

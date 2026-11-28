@@ -537,7 +537,7 @@ public class TaskRunnerService {
         return m;
     }
 
-    /** 任务卡片展示的下次启动位点：恢复的检查点编号与完成时间，或配置变化导致的待丢弃状态。 */
+    /** 任务卡片展示的下次启动位点：恢复的检查点编号与完成时间，或配置变化导致的待人工处理状态。 */
     private Map<String, Object> nextStartPosition(String taskId) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("positionManaged", false);
