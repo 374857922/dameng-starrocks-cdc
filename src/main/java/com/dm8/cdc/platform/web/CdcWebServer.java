@@ -5,6 +5,7 @@ import com.dm8.cdc.platform.service.AuditLog;
 import com.dm8.cdc.platform.service.AuthService;
 import com.dm8.cdc.platform.service.DiagnosticService;
 import com.dm8.cdc.platform.service.ParityService;
+import com.dm8.cdc.platform.service.QualityCenter;
 import com.dm8.cdc.platform.service.PipelineYamlBuilder;
 import com.dm8.cdc.platform.service.TaskRunnerService;
 import com.dm8.cdc.platform.store.PlatformStore;
@@ -54,6 +55,7 @@ public class CdcWebServer {
     private final AuditLog auditLog;
     private final ParityService parity = new ParityService();
     private final Semaphore paritySlots = new Semaphore(2);
+    private final QualityCenter quality;
     private final int port;
     private final PlatformStore store;
     private final AuthService authService;
@@ -66,6 +68,7 @@ public class CdcWebServer {
         this.port = port;
         this.store = new PlatformStore(dataDir);
         this.auditLog = new AuditLog(dataDir.toPath().resolve("audit.jsonl"));
+        this.quality = new QualityCenter(dataDir.toPath().resolve("quality.json"), store, parity, paritySlots);
         this.authService = new AuthService(store);
         this.diagnosticService = new DiagnosticService();
         this.taskRunnerService = new TaskRunnerService(store, diagnosticService, dataDir.toPath().resolve("checkpoints"));
@@ -92,12 +95,14 @@ public class CdcWebServer {
                         new Thread(
                                 () -> {
                                     LOG.info("Shutting down CDC Web Platform...");
+                                    quality.close();
                                     taskRunnerService.shutdownAll();
                                     if (server != null)
                                         server.stop(1);
                                 }));
 
         this.server.start();
+        quality.start();
         LOG.info("======================================================================");
         LOG.info("  DataSyncPilot 多源异构实时数据同步平台已启动!");
         LOG.info("  HTTP 监听地址: {}:{}", bind, port);
@@ -106,6 +111,7 @@ public class CdcWebServer {
     }
 
     public void stop() {
+        quality.close();
         taskRunnerService.shutdownAll();
         if (server != null) {
             server.stop(1);
@@ -539,47 +545,71 @@ public class CdcWebServer {
                     sendJson(ex, 200, enrichTask(task));
                     return;
                 }
-                if (parts.length == 2 && "POST".equals(method)
-                        && ("parity".equals(parts[1]) || "heal".equals(parts[1]))) {
-                    boolean heal = "heal".equals(parts[1]);
-                    if (heal) requireAdmin(session);
-                    var request = readJson(ex, ParityService.Request.class);
-                    if (request == null) throw new IllegalArgumentException("缺少对账参数");
-                    if (!paritySlots.tryAcquire()) {
-                        sendJson(ex, 429, Map.of("error", "已有对账请求正在处理，请稍后重试"));
-                        return;
+                if (parts.length == 2 && "quality-schedule".equals(parts[1])) {
+                    requireTask(taskId);
+                    if ("GET".equals(method)) {
+                        sendJson(ex, 200, quality.schedule(taskId)); return;
                     }
-                    try {
-                        if (heal) {
+                    if ("PUT".equals(method)) {
+                        requireAdmin(session);
+                        sendJson(ex, 200, quality.configure(taskId, readJson(ex, QualityCenter.ScheduleInput.class))); return;
+                    }
+                }
+                if (parts.length == 2 && "quality-reports".equals(parts[1]) && "GET".equals(method)) {
+                    requireTask(taskId); sendJson(ex, 200, quality.reports(taskId)); return;
+                }
+                if (parts.length == 2 && "repair-plans".equals(parts[1])) {
+                    requireTask(taskId);
+                    if ("GET".equals(method)) { sendJson(ex, 200, quality.plans(taskId)); return; }
+                    if ("POST".equals(method)) {
+                        sendJson(ex, 200, quality.createPlan(taskId, session.username, readJson(ex, ParityService.Request.class))); return;
+                    }
+                }
+                if (parts.length == 4 && "repair-plans".equals(parts[1]) && "POST".equals(method)) {
+                    requireAdmin(session);
+                    requireTask(taskId);
+                    String planId=parts[2];
+                    if ("approve".equals(parts[3]) || "reject".equals(parts[3])) {
+                        sendJson(ex, 200, quality.approve(taskId,planId,session.username,"approve".equals(parts[3])));return;
+                    }
+                    if ("execute".equals(parts[3])) {
+                        Map<String,Boolean> body=readJson(ex,new TypeReference<>() {});
+                        if (!paritySlots.tryAcquire()) { sendJson(ex,429,Map.of("error","对账繁忙"));return; }
+                        try {
                             Object result;
-                            synchronized (taskRunnerService) {
-                                var task = requireTask(taskId);
-                                var sink = requireDataSource(task.sinkId);
-                                for (var candidate : store.listTasks()) {
-                                    var candidateSink = store.findDataSource(candidate.sinkId);
-                                    var candidateSource = store.findDataSource(candidate.sourceId);
-                                    var source = requireDataSource(task.sourceId);
-                                    if (!task.sinkId.equals(candidate.sinkId) && !task.sourceId.equals(candidate.sourceId)
-                                            && !sameDatabaseEndpoint(sink, candidateSink)
-                                            && !sameDatabaseEndpoint(source, candidateSink)
-                                            && !sameDatabaseEndpoint(sink, candidateSource)) continue;
-                                    String status = String.valueOf(
-                                            taskRunnerService.getRuntimeStatus(candidate.id).get("status"));
-                                    if (TaskRunnerService.isActive(status)) {
-                                        throw new IllegalArgumentException("请先确认写入该目标数据源的同步作业已停止");
-                                    }
+                            synchronized(taskRunnerService) {
+                                var task=requireTask(taskId);
+                                var source=requireDataSource(task.sourceId);
+                                var sink=requireDataSource(task.sinkId);
+                                for(var candidate:store.listTasks()) {
+                                    var candidateSink=store.findDataSource(candidate.sinkId);
+                                    var candidateSource=store.findDataSource(candidate.sourceId);
+                                    if(!task.sinkId.equals(candidate.sinkId)&&!task.sourceId.equals(candidate.sourceId)
+                                            &&!sameDatabaseEndpoint(sink,candidateSink)&&!sameDatabaseEndpoint(source,candidateSink)
+                                            &&!sameDatabaseEndpoint(sink,candidateSource))continue;
+                                    String status=String.valueOf(taskRunnerService.getRuntimeStatus(candidate.id).get("status"));
+                                    if(TaskRunnerService.isActive(status))throw new IllegalStateException("请先停止相关同步作业");
                                 }
-                                result = parity.repair(requireDataSource(task.sourceId), sink, task, request);
+                                var request=quality.claimRepair(taskId,planId,body!=null&&Boolean.TRUE.equals(body.get("confirmQuiesced")));
+                                try { result=quality.finishRepair(taskId,planId,parity.repair(source,sink,task,request)); }
+                                catch(Exception e) {
+                                    quality.finishRepair(taskId,planId,null);
+                                    throw new IllegalStateException("补数未确认完成，禁止重复执行该计划；请重新对账检查目标数据",e);
+                                }
                             }
-                            sendJson(ex, 200, result);
-                        } else {
-                            var task = requireTask(taskId);
-                            sendJson(ex, 200, parity.check(requireDataSource(task.sourceId),
-                                    requireDataSource(task.sinkId), task, request));
-                        }
-                    } finally {
-                        paritySlots.release();
+                            sendJson(ex,200,result);return;
+                        }finally{paritySlots.release();}
                     }
+                }
+                if (parts.length == 2 && "heal".equals(parts[1]) && "POST".equals(method)) {
+                    sendJson(ex, 409, Map.of("error","直接补数已禁用，请使用审批计划")); return;
+                }
+                if (parts.length == 2 && "parity".equals(parts[1]) && "POST".equals(method)) {
+                    var request=readJson(ex,ParityService.Request.class);
+                    if(request==null)throw new IllegalArgumentException("缺少对账参数");
+                    if(!paritySlots.tryAcquire()){sendJson(ex,429,Map.of("error","已有对账请求正在处理，请稍后重试"));return;}
+                    try{sendJson(ex,200,quality.check(taskId,request,"MANUAL"));}
+                    finally{paritySlots.release();}
                     return;
                 }
                 if (parts.length == 2 && "logs".equals(parts[1]) && "GET".equals(method)) {

@@ -608,10 +608,26 @@
             </div>
             <p>支持数值、字符串和联合主键；每 10,000 个主键生成校验和。大字段流式读取。运行中对账可能反映同步延迟。补数必须停写并重新验证预览。</p>
             <pre class="code-box" id="parity-result" aria-live="polite"></pre>
+            <details>
+                <summary>定时对账与历史报告</summary>
+                <div class="form-row">
+                    <label>间隔（分钟）<input id="quality-interval" type="number" min="15" max="10080" value="60"></label>
+                    <label>回看（分钟，0 全表）<input id="quality-lookback" type="number" min="0" max="43200" value="0"></label>
+                    <label>延迟（分钟）<input id="quality-lag" type="number" min="0" max="1440" value="0"></label>
+                </div>
+                <label class="inline-check"><input id="quality-enabled" type="checkbox"> 启用当前选表定时对账（只读）</label>
+                <button class="btn btn-outline" data-action="quality-save" id="quality-save">保存定时配置</button>
+                <button class="btn btn-outline" data-action="quality-refresh">刷新历史与计划</button>
+                <pre class="code-box" id="quality-history"></pre>
+            </details>
+            <details open>
+                <summary>补数审批计划（申请与审批需不同账号）</summary>
+                <div id="quality-plans"></div>
+            </details>
             <div class="modal-footer">
                 <button class="btn btn-outline" data-action="export-parity" id="export-parity" disabled>导出对账报告</button>
                 <button class="btn btn-outline" data-action="check-parity" id="check-parity">开始对账</button>
-                <button class="btn btn-primary" data-action="heal-parity" id="heal-parity" disabled>补齐缺失及差异记录</button>
+                <button class="btn btn-primary" data-action="heal-parity" id="heal-parity" disabled>申请补数</button>
             </div>
         </div>
     </div>

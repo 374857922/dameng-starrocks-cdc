@@ -1101,7 +1101,11 @@ function openParity(id) {
     }
     document.getElementById('parity-result').textContent = '';
     document.getElementById('heal-parity').disabled = true;
-    document.getElementById('heal-parity').classList.toggle('hidden', state.user.role !== 'ADMIN');
+    document.getElementById('heal-parity').classList.remove('hidden');
+    document.getElementById('quality-save').disabled = state.user.role !== 'ADMIN';
+    document.getElementById('quality-history').textContent = '';
+    document.getElementById('quality-plans').replaceChildren();
+    loadQuality(true).catch(e=>showToast(e.message));
     document.getElementById('parity-modal').classList.remove('hidden');
 }
 
@@ -1124,9 +1128,7 @@ async function runParity(heal) {
         }
         payload.keys = state.parityRun.keys;
         payload.expected = state.parityRun.expected;
-        if (!confirm('确认源库及目标库相关写入（含其他平台和远程作业）均已停止？将重新核对预览并补齐 '
-                + payload.keys.length + ' 条记录，不删除目标独有行。StarRocks 失败时可能部分写入。')) return;
-        payload.confirmQuiesced = true;
+        if (!confirm('提交 ' + payload.keys.length + ' 条记录的补数申请？需由另一管理员审批，执行时仍须停写。')) return;
     }
     const checkButton = document.getElementById('check-parity');
     const healButton = document.getElementById('heal-parity');
@@ -1136,13 +1138,14 @@ async function runParity(heal) {
     state.parityRun = null;
     state.parityReport = null;
     document.getElementById('export-parity').disabled = true;
-    result.textContent = heal ? '正在补数…' : '正在对账…';
+    result.textContent = heal ? '正在提交审批…' : '正在对账…';
     try {
-        const data = await api('/api/tasks/' + encodeURIComponent(task) + (heal ? '/heal' : '/parity'),
+        const data = await api('/api/tasks/' + encodeURIComponent(task) + (heal ? '/repair-plans' : '/parity'),
             { method: 'POST', body: JSON.stringify(payload) });
         if (task !== state.parityTask) return;
         if (heal) {
-            result.textContent = `已补齐 ${data.inserted} 条，更新 ${data.updated} 条，跳过 ${data.unchangedOrMissing} 条，逐行校验 ${data.verified} 条。请重新全范围对账。`;
+            result.textContent = '补数申请已创建：' + data.id + '，等待另一管理员审批。';
+            await loadQuality(false);
             return;
         }
         const repairable = data.keys.filter(row => row.state !== 'TARGET_ONLY' && row.expected);
@@ -1153,6 +1156,7 @@ async function runParity(heal) {
         state.parityReport = { task, scope: payload, generatedAt: new Date().toISOString(),
             ...data, keys: data.keys.map(({key, state}) => ({key, state})) };
         document.getElementById('export-parity').disabled = false;
+        loadQuality(false).catch(e=>showToast(e.message));
         const labels = { TARGET_ONLY: '仅目标存在', MISSING_TARGET: '目标缺失', DIFFERENT: '内容差异' };
         const details = data.keys.map(row => `${row.key}  ${labels[row.state]}`);
         const checksums = data.segments.map(segment => `${segment.firstKey} ～ ${segment.lastKey}
@@ -1168,6 +1172,74 @@ async function runParity(heal) {
     } finally {
         checkButton.disabled = false;
     }
+}
+
+async function loadQuality(loadSettings) {
+    const task=state.parityTask;
+    if(!task)return;
+    const base='/api/tasks/'+encodeURIComponent(task);
+    const [schedule,reports,plans]=await Promise.all([
+        api(base+'/quality-schedule'),api(base+'/quality-reports'),api(base+'/repair-plans')]);
+    if(task!==state.parityTask)return;
+    if(loadSettings){
+        const cfg=schedule?.settings;
+        document.getElementById('quality-interval').value=cfg?.intervalMinutes??60;
+        document.getElementById('quality-lookback').value=cfg?.lookbackMinutes??0;
+        document.getElementById('quality-lag').value=cfg?.lagMinutes??0;
+        document.getElementById('quality-enabled').checked=!!cfg?.enabled;
+        if(cfg){
+            document.getElementById('parity-table').value=cfg.table;
+            document.getElementById('parity-time-column').value=cfg.timeColumn||'';
+        }
+    }
+    document.getElementById('quality-history').textContent=[
+        schedule?.settings?.enabled?'下次计划：'+new Date(schedule.nextAt).toLocaleString()+' / '+schedule.settings.table:'未启用定时对账',
+        ...reports.map(r=>new Date(r.startedAt).toLocaleString()+' '+r.origin+' '+r.table+' '+r.status+
+            ' 源 '+r.sourceRows+' 目标 '+r.targetRows+' 缺失 '+r.missing+' 多余 '+r.extra+' 差异 '+r.changed+
+            (r.from?' ['+r.from+' ~ '+r.to+']':'')+(r.error?' '+r.error:''))].join('\n');
+    const list=document.getElementById('quality-plans');
+    list.replaceChildren();
+    for(const p of plans){
+        const box=document.createElement('div');
+        const label=document.createElement('p');
+        label.textContent=p.state+' | '+p.table+' | '+p.keys.length+' 条 | 申请 '+p.requester+
+            (p.approver?' / 审批 '+p.approver:'')+' | 到期 '+new Date(p.expiresAt).toLocaleString()+
+            (p.from?' | 范围 '+p.from+' ~ '+p.to:'')+(p.result?' | 已验证 '+p.result.verified+' 条':'');
+        const detail=document.createElement('details');
+        const summary=document.createElement('summary');summary.textContent='查看主键';
+        const pre=document.createElement('pre');pre.textContent=p.keys.join('\n');
+        detail.append(summary,pre);box.append(label,detail);
+        if(state.user.role==='ADMIN'){
+            const actions=p.state==='PENDING'&&p.requester.toLowerCase()!==state.user.username.toLowerCase()?['approve','reject']:
+                p.state==='APPROVED'?['execute']:[];
+            for(const action of actions){
+                const btn=document.createElement('button');btn.className='btn btn-outline btn-sm';
+                btn.textContent={approve:'批准',reject:'拒绝',execute:'执行补数'}[action];
+                btn.addEventListener('click',async()=>{
+                    if(task!==state.parityTask)return;
+                    if(!confirm(action==='execute'?'确认所有相关任务和外部写入已停止？StarRocks 可能部分提交，不会自动重试。':'确认'+btn.textContent+'此计划？'))return;
+                    btn.disabled=true;
+                    try{
+                        await api(base+'/repair-plans/'+encodeURIComponent(p.id)+'/'+action,{method:'POST',
+                            body:JSON.stringify({confirmQuiesced:action==='execute'})});
+                    }catch(e){showToast(e.message);}
+                    finally{await loadQuality(false).catch(e=>showToast(e.message));btn.disabled=false;}
+                });box.append(btn);
+            }
+        }
+        list.append(box);
+    }
+}
+async function saveQuality(){
+    const task=state.parityTask;
+    const payload=parityPayload();
+    const settings={table:payload.table,timeColumn:payload.timeColumn,
+        intervalMinutes:Number(document.getElementById('quality-interval').value),
+        lookbackMinutes:Number(document.getElementById('quality-lookback').value),
+        lagMinutes:Number(document.getElementById('quality-lag').value),
+        enabled:document.getElementById('quality-enabled').checked};
+    await api('/api/tasks/'+encodeURIComponent(task)+'/quality-schedule',{method:'PUT',body:JSON.stringify(settings)});
+    await loadQuality(false);
 }
 
 function downloadJson(name, value) {
@@ -1244,6 +1316,8 @@ document.addEventListener('click', e => {
         case 'export-parity':
             if (state.parityReport) downloadJson('datasyncpilot-parity-' + Date.now() + '.json', state.parityReport);
             break;
+        case 'quality-save': saveQuality().catch(error => showToast(error.message)); break;
+        case 'quality-refresh': loadQuality(false).catch(error => showToast(error.message)); break;
         case 'check-parity': runParity(false).catch(error => showToast(error.message)); break;
         case 'heal-parity': runParity(true).catch(error => showToast(error.message)); break;
         case 'query-audit': queryAudit(false).catch(error => showToast(error.message)); break;
