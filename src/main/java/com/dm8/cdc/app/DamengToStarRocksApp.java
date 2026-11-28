@@ -35,6 +35,13 @@ public class DamengToStarRocksApp {
     private static final Logger LOG = LoggerFactory.getLogger(DamengToStarRocksApp.class);
 
     public static void main(String[] args) throws Exception {
+        if(hasFlag(args,"--worker")){
+            int port=Integer.parseInt(getArgValue(args,"--port","18081"));
+            var worker=new com.dm8.cdc.platform.service.WorkerServer(
+                    java.nio.file.Path.of(getArgValue(args,"--data-dir","worker-data")),port);
+            worker.start();
+            return;
+        }
         if (args.length == 0 || hasFlag(args, "--web")) {
             int port = Integer.parseInt(getArgValue(args, "--port", "18080"));
             String dataDir = getArgValue(args, "--data-dir", "data");

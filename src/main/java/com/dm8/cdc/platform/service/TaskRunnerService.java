@@ -74,6 +74,9 @@ public class TaskRunnerService {
     private final PlatformStore store;
     private final DiagnosticService diagnosticService;
     private final Path checkpointRoot;
+    private WorkerDispatch workers;
+    public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
+    public boolean workerPinned(String taskId){return workers!=null&&workers.pinned(taskId);}
     private final Map<String, RunningTask> runningTasks = new ConcurrentHashMap<>();
     private final Deque<String> globalLogs = new ArrayDeque<>(MAX_GLOBAL_LOGS);
 
@@ -182,6 +185,16 @@ public class TaskRunnerService {
         }
         if (task.tables == null || task.tables.isEmpty()) {
             throw new IllegalArgumentException("请至少选择一张需要同步的源表");
+        }
+
+        if (workerPinned(taskId) || task.workerNode != null && !task.workerNode.isBlank()) {
+            if (workers==null || task.workerNode==null || task.workerNode.isBlank() || remoteCluster(task)!=null)
+                throw new IllegalStateException("Worker assignment cannot be changed to local/remote mode; retain checkpoint ownership");
+            if (!workerPinned(taskId) && Files.exists(checkpointDirectory(taskId).resolve(FINGERPRINT_FILE)))
+                throw new IllegalStateException("Local checkpoint history exists; migration requires explicit reset and reconciliation");
+            if ("tidb".equalsIgnoreCase(src.type) && !ConnectorTypes.isTiDbCdc(src))
+                throw new IllegalArgumentException("TiDB handoff is not yet supported on independent workers");
+            return workers.start(task,src,sink);
         }
 
         boolean tiDbSource = "tidb".equalsIgnoreCase(src.type) && !ConnectorTypes.isTiDbCdc(src);
@@ -382,6 +395,7 @@ public class TaskRunnerService {
     }
 
     public synchronized Map<String, Object> stopTask(String taskId) {
+        if(workerPinned(taskId))return workers.stop(taskId);
         RunningTask rt = runningTasks.get(taskId);
         if (rt == null) {
             return getRuntimeStatus(taskId);
@@ -409,7 +423,7 @@ public class TaskRunnerService {
     /** 停止任务并从内存运行态注册表中彻底移除（任务删除时调用，避免内存泄漏）。 */
     public synchronized void removeTask(String taskId) {
         String status = String.valueOf(stopTask(taskId).get("status"));
-        if ("STOPPING".equals(status)) {
+        if (isActive(status)) {
             throw new IllegalStateException("请等待作业停止后再删除任务");
         }
         runningTasks.remove(taskId);
@@ -421,7 +435,7 @@ public class TaskRunnerService {
             return false;
         }
         return switch (status) {
-            case "STARTING", "RUNNING", "RESTARTING", "STOPPING", "FAILING" -> true;
+            case "STARTING", "RUNNING", "RESTARTING", "STOPPING", "FAILING", "UNKNOWN" -> true;
             default -> false;
         };
     }
@@ -451,10 +465,21 @@ public class TaskRunnerService {
         }
         incoming.remoteFlinkCluster = requested;
         remoteCluster(incoming);
+        String node=incoming.workerNode==null?"":incoming.workerNode.trim();
+        String old=existing==null||existing.workerNode==null?"":existing.workerNode.trim();
+        if(!node.equals(old)&&!"ADMIN".equalsIgnoreCase(role))throw new SecurityException("仅管理员可配置执行节点");
+        if(!node.isEmpty()&&(!node.matches("[A-Za-z0-9_-]{1,64}")||!requested.isEmpty()))
+            throw new IllegalArgumentException("Worker ID 非法，或同时设置了远程 Flink");
+        incoming.workerNode=node;
     }
 
     /** 管理员重置同步位点：删除任务的全部保留检查点，下次启动按启动模式重新开始。 */
     public synchronized void discardPosition(String taskId) throws IOException {
+        if(workerPinned(taskId)){
+            if(!WorkerDispatch.terminal(workers.status(taskId)))throw new IllegalStateException("Worker stop not confirmed");
+            if(!WorkerDispatch.terminal(workers.reset(taskId)))throw new IllegalStateException("Worker reset not confirmed");
+            return;
+        }
         RunningTask rt = runningTasks.get(taskId);
         if (rt != null && isActive(rt.status)) {
             throw new IllegalStateException("请先停止任务再重置同步位点");
@@ -587,6 +612,7 @@ public class TaskRunnerService {
     }
 
     public Map<String, Object> getRuntimeStatus(String taskId) {
+        if(workerPinned(taskId))return workers.status(taskId);
         RunningTask rt = runningTasks.get(taskId);
         Map<String, Object> m = new LinkedHashMap<>();
         if (rt == null) {
@@ -635,6 +661,7 @@ public class TaskRunnerService {
                 cnt++;
             }
         }
+        if(workers!=null)for(var task:store.listTasks())if(workerPinned(task.id)&&isActive(String.valueOf(workers.status(task.id).get("status"))))cnt++;
         return cnt;
     }
 

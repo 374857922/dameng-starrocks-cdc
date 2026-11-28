@@ -82,6 +82,7 @@ public final class PlatformModels {
         /** 选表时采集的源表主键映射（SCHEMA.TABLE -> 主键列清单），用于自动生成联合主键 */
         public Map<String, List<String>> tablePrimaryKeys = new LinkedHashMap<>();
         public String remoteFlinkCluster = ""; // blank = built-in MiniCluster
+        public String workerNode = ""; // blank = local/direct remote; AUTO or configured worker ID
         public com.dm8.cdc.tidb.TiDbHandoff.State tiDbHandoff;
         public String generatedYaml;
         public long createdAt;
