@@ -72,12 +72,12 @@ class DomesticCdcRecoveryIT {
             task.flushIntervalMs = 1000L;
             task.sinkBatchSize = 10;
             task.parallelism = 1;
-            writePrivate(yaml, PipelineYamlBuilder.buildYaml(source, target, task, false));
             System.out.println("E2E fixture token=" + token + "; source=" + src.namespace + "." + src.leaf
                     + "; target=" + dst.namespace + "." + dst.leaf + "; diagnostics=" + work);
             if ("kingbase".equals(source.type)) System.out.println("Test-only replication slot: dbz_kb_" + token);
 
             try {
+                writePrivate(yaml, PipelineYamlBuilder.buildYaml(source, target, task, false));
                 src.insert(1, LARGE, "12.3400");
                 src.insert(2, "will delete while offline", "1.0000");
                 src.insert(3, null, null);
@@ -90,13 +90,16 @@ class DomesticCdcRecoveryIT {
                 long committedObservedAt = System.currentTimeMillis();
                 var checkpoint = awaitCheckpoint(process, checkpoints, committedObservedAt, null);
                 stop(process); process = null;
+                // A final checkpoint may have completed between observation and process death.
+                checkpoint = FlinkRecovery.newestComplete(checkpoints).orElseThrow();
+                assertTrue(checkpoint.completedAt() >= committedObservedAt);
                 System.out.println("Killed first JVM after checkpoint #" + checkpoint.id());
 
                 src.delete(2); // fresh snapshot alone must not hide an offline delete in a pre-existing target
                 src.update(1, LARGE + "offline", "999.0001");
                 src.insert(5, "offline insert", null);
                 src.rollbackInsert(98);
-                assertNotEquals(src.read(), dst.read(), "Offline changes must not have reached stopped target");
+                assertFalse(src.read().equals(dst.read()), "Offline changes must not have reached stopped target");
                 long restartAt = System.currentTimeMillis();
                 process = launch(yaml, checkpoints, secondLog);
                 awaitParity(process, src, dst, "restore including offline delete/update/insert");
@@ -106,7 +109,7 @@ class DomesticCdcRecoveryIT {
                 awaitParity(process, src, dst, "post-recovery streaming");
                 var recovered = awaitCheckpoint(process, checkpoints, restartAt, checkpoint.directory().getParent());
                 System.out.println("New job completed checkpoint #" + recovered.id());
-                assertEquals(src.read(), dst.read());
+                assertTrue(src.read().equals(dst.read()), "Final source/target parity failed");
             } finally {
                 try { if (process != null) stop(process); }
                 finally { Files.deleteIfExists(yaml); }
@@ -118,7 +121,7 @@ class DomesticCdcRecoveryIT {
         var ds = new DataSourceConfig();
         ds.type = required(prefix + "_TYPE");
         if (!allowed.contains(ds.type)) throw new IllegalArgumentException("Unsupported " + prefix + " dialect");
-        ds.captureEngine = "debezium";
+        if ("SOURCE".equals(prefix)) ds.captureEngine = "debezium";
         ds.host = required(prefix + "_HOST");
         ds.port = Integer.parseInt(required(prefix + "_PORT"));
         ds.databaseName = required(prefix + "_DATABASE");
@@ -156,11 +159,11 @@ class DomesticCdcRecoveryIT {
         Path jar = root.resolve("target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar");
         Path runtime = libs.resolve("flink-cdc-runtime-3.7.0-2.2.jar");
         assertTrue(Files.isRegularFile(jar) && Files.isRegularFile(runtime), "Run the packaged verify lifecycle");
-        String java = Path.of(System.getProperty("java.home"), "bin",
+        String javaExecutable = Path.of(System.getProperty("java.home"), "bin",
                 System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win") ? "java.exe" : "java").toString();
         String cp = String.join(File.pathSeparator, jar.toString(), runtime.toString(), libs.resolve("*").toString());
         writePrivate(log, "");
-        var builder = new ProcessBuilder(java, "-Xmx2g", "-cp", cp, "com.dm8.cdc.app.DamengToStarRocksApp",
+        var builder = new ProcessBuilder(javaExecutable, "-Xmx2g", "-Dfile.encoding=UTF-8", "-cp", cp, "com.dm8.cdc.app.DamengToStarRocksApp",
                 "--yaml", yaml.toString(), "--checkpoint-dir", checkpoints.toString());
         builder.directory(root.toFile()).redirectErrorStream(true).redirectOutput(log.toFile());
         // Do not pass the test credential environment to capture children; the private YAML contains the required credentials.
