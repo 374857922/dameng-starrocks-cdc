@@ -4,7 +4,7 @@ V0.2 stabilization — initial work: bootstrap credentials, loopback listener, c
 
 ## Remaining acceptance gates
 - LOB: STRICT default and opt-in experimental SCN_LOOKUP implemented. Verify vendor event commit SCN, historical flashback, literal markers, repeated updates in one transaction, concurrent deletes, multibyte LOB and BLOB in real DM8.
-- JDBC: keyless schemas rejected by default; explicit YAML/UI opt-in implemented. Verify physical target key constraints, duplicate/reorder recovery and configuration migration.
+- JDBC: keyless schemas rejected by default; explicit YAML/UI opt-in implemented. Physical target primary-key check added at CreateTableEvent; verify driver metadata compatibility, duplicate/reorder recovery and configuration migration.
 - Dead letters: fail-stop quarantine v2 and read-only inspection implemented; direct replay blocked. Stable source ordering/version-aware automated repair remains open (legacy v1 cannot prove ordering). Test checkpoint recovery and source reconciliation with no competing writers.
 - Checkpoints: validate actual metadata and referenced state on restore; test previous valid checkpoint fallback; implement explicit versioned lifecycle and disk retention without moving absolute state handles.
 - Kingbase: investigate multi-batch durable acknowledgements without advancing replication slot ahead of completed checkpoints.

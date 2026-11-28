@@ -87,13 +87,15 @@ public class JdbcMetadataApplier implements MetadataApplier {
                 config.getUrl(), config.getUsername(), config.getPassword())) {
             conn.setAutoCommit(true);
             if (event instanceof CreateTableEvent) {
-                if (!config.isAutoCreateTable()) {
-                    LOG.info("auto-create-table=false, skipping CreateTableEvent for {}", event.tableId());
-                    return;
-                }
                 CreateTableEvent cte = (CreateTableEvent) event;
-                dialect.createTableIfNotExists(conn, cte.tableId(), cte.getSchema());
-                LOG.info("[JDBC Sink:{}] Created/verified table {}", dialect.name(), cte.tableId());
+                if (config.isAutoCreateTable()) {
+                    dialect.createTableIfNotExists(conn, cte.tableId(), cte.getSchema());
+                }
+                // CREATE IF NOT EXISTS cannot establish that a pre-existing table actually has the intended key.
+                if (!cte.getSchema().primaryKeys().isEmpty()) {
+                    JdbcPrimaryKeyGuard.verify(conn, dialect, cte.tableId(), cte.getSchema().primaryKeys());
+                }
+                LOG.info("[JDBC Sink:{}] Verified target table {}", dialect.name(), cte.tableId());
             } else if (event instanceof AddColumnEvent) {
                 AddColumnEvent ace = (AddColumnEvent) event;
                 try (Statement st = conn.createStatement()) {

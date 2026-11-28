@@ -230,7 +230,7 @@ Kingbase/DM 的厂商 1.9.7 插件与同版本运行库一起隔离。官方 3.7
 - **操作审计**：管理员在系统设置按操作人和时间查询或导出 JSON。日志写入平台数据目录下的 `audit.jsonl`，记录请求时间、操作人、直连 IP、操作对象和 HTTP 结果。查询和导出会跳过无法解析的行（例如进程中断留下的半行），跳过行数写在响应头 `X-Audit-Skipped-Lines` 并记入控制台日志。部署时可由集中日志服务归档和管理保留期。
 - **配置迁移**：管理员在系统设置导出脱敏配置或导入为新配置。文件包含数据源模板和任务，导入时为两者分配新 ID 并保留相互引用。迁移后重新填写目标环境的数据源密码，再启动任务。仍使用已作废 LogMiner 采集（或未填写采集方式）的达梦数据源照常导入，其任务不生成 YAML，启动时提示改用 Debezium；导入结果中的 `deprecatedDataSources` 为这类数据源的个数。TiCDC 全量交接任务导入后需重新准备交接，`tidb-cdc` 直连任务导入后直接生成 YAML。
 - **平台配置与主密钥文件**：`data/platform-store.json` 存在但无法解析时，控制台拒绝启动并保留原文件，请从备份恢复后重启。配置写入先同步到临时文件再原子替换；文件系统不支持原子改名时保存会报错，不会退化为直接覆盖。`data/.master.key` 不是 32 字节的 Base64 密钥时同样拒绝启动且不替换该文件，否则已加密的数据源密码将无法解密。
-- **JDBC Sink 交付语义**：通用 JDBC Sink 直接提交目标库事务，没有参与 Flink checkpoint 的两阶段提交。带主键的 UPSERT 在相同事件顺序下可幂等重放；无主键表的 UPDATE 在同一事务内先按前镜像全部列删除旧行（`NULL` 列按 `IS NULL` 匹配）再插入后镜像，完全相同的重复行会被一并删除；无主键表在故障恢复后可能出现重复行。默认拒绝无主键 schema；只有手动启用任务选项或 YAML `sink.allow-keyless: true` 才接受风险（仍须验证目标物理主键）。Flink checkpoint 的 `EXACTLY_ONCE` 设置本身不等于 JDBC 端到端 exactly-once。
+- **JDBC Sink 交付语义**：通用 JDBC Sink 直接提交目标库事务，没有参与 Flink checkpoint 的两阶段提交。带主键的 UPSERT 在相同事件顺序下可幂等重放；无主键表的 UPDATE 在同一事务内先按前镜像全部列删除旧行（`NULL` 列按 `IS NULL` 匹配）再插入后镜像，完全相同的重复行会被一并删除；无主键表在故障恢复后可能出现重复行。默认拒绝无主键 schema；只有手动启用任务选项或 YAML `sink.allow-keyless: true` 才接受风险。对于声明了主键的表，元数据执行器同时检查目标物理主键列是否完全匹配；目标表必须可查询元数据。国产驱动实际兼容性仍须验证。Flink checkpoint 的 `EXACTLY_ONCE` 设置本身不等于 JDBC 端到端 exactly-once。
 
 ### PowerShell 死信只读检查示例
 
