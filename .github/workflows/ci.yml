@@ -47,6 +47,13 @@ jobs:
           bash -n deploy/start.sh
           python deploy/smoke-test.py
 
+      - name: Build image and smoke test Docker Compose deployment
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          python deploy/package-runtime.py
+          bash deploy/docker-smoke-test.sh
+
       - name: Check packaged outputs and test reports
         shell: pwsh
         run: |

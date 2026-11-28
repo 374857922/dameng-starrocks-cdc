@@ -6,6 +6,7 @@ Build the verified application first: `mvn -B -ntp clean verify`, then `python d
 
 ```sh
 docker build -f deploy/Dockerfile -t datasyncpilot:0.4.1 .
+docker pull nginx:1.28-alpine
 docker image save datasyncpilot:0.4.1 nginx:1.28-alpine -o datasyncpilot-images.tar
 ```
 
@@ -44,3 +45,5 @@ GET /api/workers returns cached observations (requires normal login). PUT /api/w
 ## Limits and next steps
 
 Static trusted registry, no unauthenticated registration, no multi-controller consensus, no storage-level fencing. Shared checkpoint relocation (MinIO/HDFS) and automatic failover require actual state-compatibility and sink fencing tests; do not edit assignment files or start duplicates on another node. Docker deployment templates require real source/target integration validation. See DEPLOYMENT.md for non-container modes.
+
+Linux CI builds the runtime image, launches standalone and a controller with two TLS Worker sidecars, probes the authenticated worker APIs and checks volume persistence/restart. The smoke test uses ephemeral secrets and certificates and removes its own isolated project volumes. This is deployment verification, not real CDC workload validation.

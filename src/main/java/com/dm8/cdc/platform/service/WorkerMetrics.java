@@ -18,8 +18,9 @@ final class WorkerMetrics {
         out.put("uptimeMs",ManagementFactory.getRuntimeMXBean().getUptime());
         try{
             if(ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.OperatingSystemMXBean os){
-                if(os.getCpuLoad()>=0)out.put("cpuLoad",os.getCpuLoad());
-                if(os.getProcessCpuLoad()>=0)out.put("processCpuLoad",os.getProcessCpuLoad());
+                double cpu=os.getCpuLoad(), process=os.getProcessCpuLoad();
+                if(Double.isFinite(cpu)&&cpu>=0&&cpu<=1)out.put("cpuLoad",cpu);
+                if(Double.isFinite(process)&&process>=0&&process<=1)out.put("processCpuLoad",process);
                 if(os.getTotalMemorySize()>0)out.put("memoryTotal",os.getTotalMemorySize());
                 if(os.getFreeMemorySize()>=0)out.put("memoryFree",os.getFreeMemorySize());
             }
