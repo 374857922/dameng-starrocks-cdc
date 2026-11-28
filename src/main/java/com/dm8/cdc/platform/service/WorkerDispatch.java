@@ -18,7 +18,11 @@ import java.util.*;
 public final class WorkerDispatch implements AutoCloseable {
     public record NodeConfig(String id,String url,String tokenEnv,int capacity){}
     public record NodeView(String id,String status,int active,int capacity,boolean maintenance,long checkedAt,long lastSeenAt,Map<String,Object> metrics){}
-    public record StartRequest(String taskId,String attempt,SyncTaskConfig task,DataSourceConfig source,DataSourceConfig sink){}
+    public record StartRequest(String taskId,String attempt,SyncTaskConfig task,DataSourceConfig source,DataSourceConfig sink,String previousAttempt){
+        public StartRequest(String taskId,String attempt,SyncTaskConfig task,DataSourceConfig source,DataSourceConfig sink){this(taskId,attempt,task,source,sink,null);}
+    }
+    public record SealRequest(String taskId,String attempt,String fingerprint){}
+    public record AdoptRequest(String taskId,String attempt,String fingerprint,SharedCheckpointStorage.TransferProof proof){}
     public record TaskRequest(String taskId,String attempt){}
     private record Node(NodeConfig config,URI uri,String token){}
     private volatile Map<String,Node> nodes=Map.of();
@@ -69,7 +73,7 @@ public final class WorkerDispatch implements AutoCloseable {
             additions.put("node:"+n.config.id,identity);
         }
         for(var entry:oldEntries.entrySet()){
-            if(entry.getKey().contains(":"))continue;
+            if(entry.getKey().contains(":")&&!entry.getKey().startsWith("migration:"))continue;
             if(!next.containsKey(entry.getValue().node()))
                 throw new IllegalStateException("Cannot remove a worker with retained task assignment: "+entry.getValue().node());
         }
@@ -155,6 +159,7 @@ public final class WorkerDispatch implements AutoCloseable {
         return n;
     }
     public synchronized Map<String,Object> start(SyncTaskConfig task,DataSourceConfig src,DataSourceConfig sink) throws IOException{
+        if(ledger.get("migration:"+task.id)!=null)throw new IllegalStateException("Task migration pending; retry migration first");
         var previous=ledger.get(task.id);
         String desired=task.workerNode==null||task.workerNode.isBlank()?"AUTO":task.workerNode;
         Node n;
@@ -172,26 +177,58 @@ public final class WorkerDispatch implements AutoCloseable {
             n=required(views.get(0).id);
         }
         String attempt=UUID.randomUUID().toString();
-        var request=new StartRequest(task.id,attempt,task,src,sink);
+        var request=new StartRequest(task.id,attempt,task,src,sink,previous==null?null:previous.attempt());
         if(json.writeValueAsBytes(request).length>1024*1024)throw new IllegalArgumentException("Worker request exceeds 1 MiB");
         ledger.put(task.id,new NodeLedger.Entry(n.config.id,attempt));
         // An ambiguous network result is UNKNOWN, never a retry on a different node.
         try{return annotate(call(n,"start",request),n.config.id);}
         catch(Exception e){return unknown(n.config.id);}
     }
+    public synchronized Map<String,Object> migrate(String task,String destination,String fingerprint)throws IOException{
+        var source=ledger.get(task);
+        if(source==null||destination==null||source.node().equals(destination)||!fingerprint.matches("[0-9a-f]{64}"))
+            throw new IllegalArgumentException("Invalid migration destination or task");
+        var target=required(destination);
+        if(maintenance(destination))throw new IllegalStateException("Destination worker is draining");
+        var intent=ledger.get("migration:"+task);
+        if(intent==null){
+            if(!terminal(status(task)))throw new IllegalStateException("Source execution must be confirmed terminal");
+            if(!"ONLINE".equals(probe(target).status))throw new IllegalStateException("Destination worker is offline");
+            intent=new NodeLedger.Entry(destination,UUID.randomUUID().toString());
+            ledger.put("migration:"+task,intent);
+        }else if(!destination.equals(intent.node()))throw new IllegalStateException("Pending migration destination is immutable");
+        try{
+            var sealed=call(required(source.node()),"seal",new SealRequest(task,source.attempt(),fingerprint));
+            if(!Boolean.TRUE.equals(sealed.get("sealed")))throw new IOException("Source seal not confirmed");
+            var proof=json.convertValue(sealed.get("proof"),SharedCheckpointStorage.TransferProof.class);
+            if(proof==null||!fingerprint.equals(proof.fingerprint()))throw new IOException("Source checkpoint proof missing");
+            var adopted=call(target,"adopt",new AdoptRequest(task,intent.attempt(),fingerprint,proof));
+            if(!Boolean.TRUE.equals(adopted.get("adopted")))throw new IOException("Destination adoption not confirmed");
+            ledger.replace(Map.of(task,intent,"migration-done:"+task,new NodeLedger.Entry(source.node(),source.attempt())),Set.of("migration:"+task));
+            return status(task);
+        }catch(Exception e){return pendingMigration(source,intent);}
+    }
+    private static Map<String,Object> pendingMigration(NodeLedger.Entry source,NodeLedger.Entry intent){
+        var m=new LinkedHashMap<>(unknown(source.node()));m.put("migrationTarget",intent.node());m.put("migrationState","PENDING");
+        m.put("errorMessage","Migration not confirmed; retry same destination. Do not start either node.");return m;
+    }
     public Map<String,Object> status(String task){
         var e=ledger.get(task);
+        var intent=ledger.get("migration:"+task);
+        if(intent!=null&&e!=null)return pendingMigration(e,intent);
         if(e==null)return null;
         try{return annotate(call(required(e.node()),"status",new TaskRequest(task,e.attempt())),e.node());}
         catch(Exception ex){return unknown(e.node());}
     }
     public synchronized Map<String,Object> stop(String task){
+        if(ledger.get("migration:"+task)!=null)return status(task);
         var e=ledger.get(task);
         if(e==null)return null;
         try{return annotate(call(required(e.node()),"stop",new TaskRequest(task,e.attempt())),e.node());}
         catch(Exception ex){return unknown(e.node());}
     }
     public synchronized Map<String,Object> reset(String task){
+        if(ledger.get("migration:"+task)!=null)throw new IllegalStateException("Migration pending");
         var e=ledger.get(task);
         if(e==null)throw new IllegalStateException("Task has no worker assignment");
         try{return annotate(call(required(e.node()),"reset",new TaskRequest(task,e.attempt())),e.node());}
@@ -207,13 +244,14 @@ public final class WorkerDispatch implements AutoCloseable {
         return Map.of("status","UNKNOWN","workerNode",node,"executionMode","WORKER","positionManaged",true,
                 "errorMessage","Worker execution not confirmed; no automatic migration or duplicate start","logs",List.of());
     }
+    private static boolean longOperation(String action){return Set.of("start","stop","seal","adopt").contains(action);}
     private Map<String,Object> call(Node n,String action,Object body) throws IOException,InterruptedException{
-        var req=HttpRequest.newBuilder(n.uri.resolve("worker/"+action)).timeout(Duration.ofSeconds(action.equals("start")||action.equals("stop")?40:5))
+        var req=HttpRequest.newBuilder(n.uri.resolve("worker/"+action)).timeout(Duration.ofSeconds(longOperation(action)?40:5))
                 .header("Authorization","Bearer "+n.token).header("Content-Type","application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body))).build();
         var pending=http.sendAsync(req,info->new BoundedBody());
         try{
-            var resp=pending.get(action.equals("start")||action.equals("stop")?40:5,TimeUnit.SECONDS);
+            var resp=pending.get(longOperation(action)?40:5,TimeUnit.SECONDS);
             if(resp.statusCode()!=200)throw new IOException("Worker rejected request");
             Map<String,Object> result=json.readValue(resp.body(),new TypeReference<Map<String,Object>>(){});
             if(!n.config.id.equals(result.get("nodeId")))throw new IOException("Worker identity mismatch");

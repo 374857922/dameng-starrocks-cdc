@@ -19,6 +19,9 @@ final class SharedCheckpointStorage {
     static final String ROOT_MARKER=".datasyncpilot-store-id";
     static final String BINDING="shared-position.binding";
     static final String FINGERPRINT="position.fingerprint";
+    private static final String TRANSFER_FLOOR="transfer-floor.json";
+    public record TransferProof(String storage,String fingerprint,String directory,long completedAt,long checkpointId,String metadataSha256){}
+    private static final com.fasterxml.jackson.databind.ObjectMapper JSON=new com.fasterxml.jackson.databind.ObjectMapper();
     private final Path root;
     private final String storeId;
     private final Configuration fsOptions;
@@ -104,6 +107,56 @@ final class SharedCheckpointStorage {
             Files.move(tmp,p,StandardCopyOption.ATOMIC_MOVE);
         }finally{Files.deleteIfExists(tmp);}
     }
+    TransferProof exportTransfer(String taskId,java.nio.file.Path local,String fingerprint)throws IOException{
+        var cp=inspect(taskId,local,fingerprint).orElseThrow(()->new IOException("No shared checkpoint binding"));
+        return proof(verified(),cp,fingerprint);
+    }
+    private TransferProof proof(FileSystem fs,Checkpoint cp,String fingerprint)throws IOException{
+        try(var in=fs.open(new Path(new Path(cp.directory),"_metadata"))){
+            var digest=java.security.MessageDigest.getInstance("SHA-256");
+            byte[] buf=new byte[65536];long total=0;int n;
+            while((n=in.read(buf))!=-1){
+                total+=n;if(total>64L*1024*1024)throw new IOException("Checkpoint metadata exceeds transfer verification budget");
+                digest.update(buf,0,n);
+            }
+            if(total==0)throw new IOException("Empty checkpoint metadata");
+            return new TransferProof(binding(),fingerprint,cp.directory,cp.completedAt,cp.id,HexFormat.of().formatHex(digest.digest()));
+        }catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}
+    }
+    /** Called only after a durable destination reservation, never creates a new remote namespace. */
+    void adoptTransfer(String taskId,java.nio.file.Path local,String fingerprint,TransferProof expected)throws IOException{
+        if(expected==null||!binding().equals(expected.storage)||!fingerprint.equals(expected.fingerprint))
+            throw new IOException("Transfer storage or task fingerprint differs");
+        verifyBinding(local);
+        if(Files.exists(local.resolve(FINGERPRINT))||FlinkRecovery.newestComplete(local).isPresent())
+            throw new IOException("Destination has local checkpoint history");
+        var fs=verified();var dir=taskPath(taskId);
+        if(!fingerprint.equals(readSmall(fs,new Path(dir,FINGERPRINT))))throw new IOException("Shared fingerprint mismatch");
+        var cp=scan(fs,dir).orElseThrow(()->new IOException("No completed shared checkpoint"));
+        if(!expected.equals(proof(fs,cp,fingerprint)))throw new IOException("Destination checkpoint proof differs");
+        persistBinding(local);
+        var floor=local.resolve(TRANSFER_FLOOR);
+        if(Files.exists(floor)){
+            if(!expected.equals(JSON.readValue(floor.toFile(),TransferProof.class)))throw new IOException("Transfer floor differs");
+        }else{
+            var tmp=Files.createTempFile(local,"transfer-floor-",".tmp");
+            try{
+                JSON.writeValue(tmp.toFile(),expected);
+                try(var ch=java.nio.channels.FileChannel.open(tmp,java.nio.file.StandardOpenOption.WRITE)){ch.force(true);}
+                Files.move(tmp,floor,StandardCopyOption.ATOMIC_MOVE);
+            }finally{Files.deleteIfExists(tmp);}
+        }
+    }
+    private void requireTransferFloor(FileSystem fs,java.nio.file.Path local,Optional<Checkpoint> newest,String fingerprint)throws IOException{
+        var file=local.resolve(TRANSFER_FLOOR);
+        if(!Files.exists(file))return;
+        if(Files.size(file)>65536)throw new IOException("Invalid transfer floor");
+        var floor=JSON.readValue(file.toFile(),TransferProof.class);
+        var cp=newest.orElseThrow(()->new IOException("Transferred checkpoint unavailable"));
+        if(!binding().equals(floor.storage)||!fingerprint.equals(floor.fingerprint)||cp.completedAt<floor.completedAt
+                ||cp.completedAt==floor.completedAt&&!floor.equals(proof(fs,cp,fingerprint)))
+            throw new IOException("Checkpoint precedes or differs from transferred state; refusing rollback");
+    }
     Optional<Checkpoint> prepare(Configuration cfg,String taskId,java.nio.file.Path local,String fingerprint)throws IOException{
         verifyBinding(local);
         if(Files.exists(local.resolve(FINGERPRINT))||FlinkRecovery.newestComplete(local).isPresent())
@@ -121,6 +174,7 @@ final class SharedCheckpointStorage {
             writeNew(fs,marker,fingerprint);
         }
         var newest=scan(fs,dir);
+        requireTransferFloor(fs,local,newest,fingerprint);
         if(previouslyBound&&newest.isEmpty())
             throw new IOException("No completed shared checkpoint found for existing assignment; manual recovery required");
         cfg.addAll(fsOptions);
@@ -137,6 +191,7 @@ final class SharedCheckpointStorage {
         FileSystem fs=verified();Path dir=taskPath(taskId);
         if(!fingerprint.equals(readSmall(fs,new Path(dir,FINGERPRINT))))throw new IOException("Shared checkpoint fingerprint differs");
         var result=scan(fs,dir);
+        requireTransferFloor(fs,local,result,fingerprint);
         if(result.isEmpty())throw new IOException("No completed shared checkpoint; cannot safely resume");
         return result;
     }

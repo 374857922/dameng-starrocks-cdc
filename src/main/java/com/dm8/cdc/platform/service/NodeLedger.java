@@ -42,6 +42,9 @@ final class NodeLedger implements AutoCloseable {
     synchronized void putAll(Map<String,Entry> additions) throws IOException{
         var next=new LinkedHashMap<>(entries);next.putAll(additions);if(!next.equals(entries))persist(next);
     }
+    synchronized void replace(Map<String,Entry> additions,Set<String> removals)throws IOException{
+        var next=new LinkedHashMap<>(entries);removals.forEach(next::remove);next.putAll(additions);persist(next);
+    }
     synchronized void remove(String task) throws IOException{
         var next=new LinkedHashMap<>(entries);next.remove(task);persist(next);
     }
@@ -53,6 +56,7 @@ final class NodeLedger implements AutoCloseable {
                 Files.createTempFile(parent,"execution-",".tmp");
         try{
             json.writeValue(tmp.toFile(),next);
+            if(Files.size(tmp)>8*1024*1024)throw new IOException("Execution ledger exceeds durable size limit");
             try(var out=FileChannel.open(tmp,StandardOpenOption.WRITE)){out.force(true);}
             Files.move(tmp,path,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
             entries=next;

@@ -79,6 +79,25 @@ public class TaskRunnerService {
     private volatile boolean closing;
     public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
     public boolean workerPinned(String taskId){return workers!=null&&workers.pinned(taskId);}
+    synchronized SharedCheckpointStorage.TransferProof exportTransfer(String taskId,String fingerprint)throws IOException{
+        if(sharedCheckpoints==null||!transferStopped(taskId))throw new IllegalStateException("Source must be stopped with shared checkpoints");
+        var task=store.findTask(taskId);
+        if(task==null||!task.postgresFencing)throw new IllegalStateException("Only fenced PostgreSQL tasks can transfer");
+        var src=store.findDataSource(task.sourceId);var sink=store.findDataSource(task.sinkId);
+        if(src==null||sink==null||!fingerprint.equals(positionFingerprint(task,src,sink)))throw new IllegalStateException("Task fingerprint changed");
+        return sharedCheckpoints.exportTransfer(taskId,checkpointDirectory(taskId),fingerprint);
+    }
+    synchronized void adoptTransfer(String taskId,String fingerprint,SharedCheckpointStorage.TransferProof proof)throws IOException{
+        if(sharedCheckpoints==null||!transferStopped(taskId))throw new IllegalStateException("Destination must be stopped with shared storage");
+        sharedCheckpoints.adoptTransfer(taskId,checkpointDirectory(taskId),fingerprint,proof);
+    }
+    private boolean transferStopped(String id){
+        var rt=runningTasks.get(id);
+        if(rt==null)return true;
+        getRuntimeStatus(id);
+        return rt.launcherFinished&&!isActive(rt.status)&&(rt.jobClient==null||rt.flinkStatus!=null&&rt.flinkStatus.isGloballyTerminalState())
+                &&(rt.lease==null||!"HELD".equals(rt.lease.state()));
+    }
     public boolean sharedPositionBound(String taskId){return Files.exists(checkpointDirectory(taskId).resolve(SharedCheckpointStorage.BINDING));}
     public synchronized void requirePlacementChangeAllowed(PlatformModels.SyncTaskConfig task){
         if(task.id==null||task.id.isBlank())return;
@@ -181,6 +200,15 @@ public class TaskRunnerService {
         }
     }
 
+    public synchronized Map<String,Object> migrateTask(String taskId,String destination)throws IOException{
+        if(closing||workers==null||!workerPinned(taskId))throw new IllegalStateException("Task is not on a managed worker");
+        var task=store.findTask(taskId);
+        if(task==null||!task.postgresFencing||!"AUTO".equals(task.workerNode)||remoteCluster(task)!=null)
+            throw new IllegalStateException("Migration requires fenced PostgreSQL task with AUTO worker placement");
+        var src=store.findDataSource(task.sourceId);var sink=store.findDataSource(task.sinkId);
+        if(src==null||sink==null||!"postgres".equalsIgnoreCase(sink.type))throw new IllegalStateException("Missing PostgreSQL task endpoints");
+        return workers.migrate(taskId,destination,positionFingerprint(task,src,sink));
+    }
     public synchronized Map<String, Object> startTask(String taskId) throws Exception {
         if(closing)throw new IllegalStateException("Runtime is shutting down");
         checkpointDirectory(taskId);

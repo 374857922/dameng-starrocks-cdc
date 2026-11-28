@@ -60,6 +60,8 @@ public final class WorkerServer implements AutoCloseable {
                 String path=ex.getRequestURI().getPath();
                 if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions(),"metrics",WorkerMetrics.snapshot(dataDir));
                 else if("/worker/start".equals(path))response=startTask(json.readValue(body,WorkerDispatch.StartRequest.class));
+                else if("/worker/seal".equals(path))response=seal(json.readValue(body,WorkerDispatch.SealRequest.class));
+                else if("/worker/adopt".equals(path))response=adopt(json.readValue(body,WorkerDispatch.AdoptRequest.class));
                 else {
                     var request=json.readValue(body,WorkerDispatch.TaskRequest.class);
                     response=taskAction(path,request);
@@ -86,7 +88,11 @@ public final class WorkerServer implements AutoCloseable {
         if(req==null)throw new IllegalArgumentException("Missing start");
         validate(req.taskId(),req.attempt());
         var prior=ledger.get(req.taskId());
+        if(ledger.get("sealed:"+req.taskId())!=null)throw new IllegalStateException("Source task permanently sealed");
+        if(ledger.get("incoming:"+req.taskId())!=null&&ledger.get("adopt-ready:"+req.taskId())==null)
+            throw new IllegalStateException("Destination adoption incomplete");
         if(prior!=null&&prior.attempt().equals(req.attempt()))return status(req.taskId());
+        if(!Objects.equals(prior==null?null:prior.attempt(),req.previousAttempt()))throw new IllegalStateException("Stale start predecessor");
         if(prior!=null&&!WorkerDispatch.terminal(status(req.taskId())))throw new IllegalStateException("Prior execution active");
         ledger.put(req.taskId(),new NodeLedger.Entry(id,req.attempt()));
         try {
@@ -112,6 +118,31 @@ public final class WorkerServer implements AutoCloseable {
             return failed;
         }
     }
+    private synchronized Map<String,Object> seal(WorkerDispatch.SealRequest req)throws IOException{
+        validate(req.taskId(),req.attempt());
+        var entry=ledger.get(req.taskId());
+        if(entry==null||!entry.attempt().equals(req.attempt())||req.fingerprint()==null||!req.fingerprint().matches("[0-9a-f]{64}"))
+            throw new IllegalStateException("Invalid source execution");
+        var proof=runner.exportTransfer(req.taskId(),req.fingerprint());
+        ledger.put("sealed:"+req.taskId(),entry);
+        return Map.of("sealed",true,"proof",proof);
+    }
+    private synchronized Map<String,Object> adopt(WorkerDispatch.AdoptRequest req)throws IOException{
+        validate(req.taskId(),req.attempt());
+        if(req.fingerprint()==null||!req.fingerprint().matches("[0-9a-f]{64}")||req.proof()==null
+                ||ledger.get("sealed:"+req.taskId())!=null)throw new IllegalStateException("Invalid destination");
+        var reservation=new NodeLedger.Entry(id,req.attempt());
+        var incoming=ledger.get("incoming:"+req.taskId());
+        var prior=ledger.get(req.taskId());
+        if(incoming==null){
+            if(prior!=null||store.findTask(req.taskId())!=null||runner.sharedPositionBound(req.taskId()))
+                throw new IllegalStateException("Destination already has task history");
+            ledger.putAll(Map.of(req.taskId(),reservation,"incoming:"+req.taskId(),reservation));
+        }else if(!reservation.equals(incoming)||!reservation.equals(prior))throw new IllegalStateException("Conflicting destination reservation");
+        runner.adoptTransfer(req.taskId(),req.fingerprint(),req.proof());
+        ledger.put("adopt-ready:"+req.taskId(),reservation);
+        return Map.of("adopted",true);
+    }
     private Map<String,Object> status(String task){
         var actual=new LinkedHashMap<>(runner.getRuntimeStatus(task));
         // Raw SQL/driver logs can contain row data; do not transport them through the worker API.
@@ -128,6 +159,7 @@ public final class WorkerServer implements AutoCloseable {
             case "/worker/status":return status(req.taskId());
             case "/worker/stop":runner.stopTask(req.taskId());return status(req.taskId());
             case "/worker/reset":
+                if(ledger.get("sealed:"+req.taskId())!=null||ledger.get("incoming:"+req.taskId())!=null)throw new IllegalStateException("Transferred checkpoint history is protected");
                 if(!WorkerDispatch.terminal(status(req.taskId())))throw new IllegalStateException("Execution active");
                 runner.discardPosition(req.taskId());return status(req.taskId());
             default:throw new IllegalArgumentException("Unknown action");

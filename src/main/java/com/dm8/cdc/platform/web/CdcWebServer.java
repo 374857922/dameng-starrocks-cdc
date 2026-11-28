@@ -564,6 +564,12 @@ public class CdcWebServer {
                     sendJson(ex, 200, enrichTask(savedHandoff));
                     return;
                 }
+                if(parts.length==2&&"migrate".equals(parts[1])&&"POST".equals(method)){
+                    requireAdmin(session);
+                    Map<String,String> body=readJson(ex,new TypeReference<>(){});
+                    if(body==null||!"YES".equals(body.get("confirm")))throw new IllegalArgumentException("Explicit migration confirmation required");
+                    sendJson(ex,200,taskRunnerService.migrateTask(taskId,body.get("destination")));return;
+                }
                 if (parts.length == 2 && "start".equals(parts[1]) && "POST".equals(method)) {
                     var task = requireTask(taskId);
                     if (TaskRunnerService.remoteCluster(task) != null || task.workerNode!=null&&!task.workerNode.isBlank()) {
