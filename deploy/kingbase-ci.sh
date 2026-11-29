@@ -51,6 +51,17 @@ if ! ksql test -Atc 'SELECT 1' | grep -qx 1; then
 fi
 ksql test -Atc 'SELECT version()'
 ksql test -Atc 'SHOW wal_level' | grep -qx logical
-ksql test -v ON_ERROR_STOP=1 -Atc "SELECT slot_name FROM sys_create_logical_replication_slot('dsp_ci_probe','syslogical_output')" | grep -qx dsp_ci_probe
-ksql test -v ON_ERROR_STOP=1 -c "SELECT sys_drop_replication_slot('dsp_ci_probe')"
+# PG compatibility mode may expose pg_* names instead of sys_*.
+# Discover the matching pair rather than swallowing a real plugin/permission failure.
+functions="$(ksql test -v ON_ERROR_STOP=1 -Atc "SELECT DISTINCT proname FROM pg_proc WHERE proname IN ('pg_create_logical_replication_slot','pg_drop_replication_slot','sys_create_logical_replication_slot','sys_drop_replication_slot')")"
+if grep -qx pg_create_logical_replication_slot <<<"$functions" && grep -qx pg_drop_replication_slot <<<"$functions"; then
+  create=pg_create_logical_replication_slot; drop=pg_drop_replication_slot
+elif grep -qx sys_create_logical_replication_slot <<<"$functions" && grep -qx sys_drop_replication_slot <<<"$functions"; then
+  create=sys_create_logical_replication_slot; drop=sys_drop_replication_slot
+else
+  echo 'No supported logical replication slot function pair'; exit 1
+fi
+echo "Using $create / $drop"
+ksql test -v ON_ERROR_STOP=1 -Atc "SELECT slot_name FROM $create('dsp_ci_probe','syslogical_output')" | grep -qx dsp_ci_probe
+ksql test -v ON_ERROR_STOP=1 -c "SELECT $drop('dsp_ci_probe')"
 echo 'Kingbase actual server and syslogical_output slot preflight passed'
