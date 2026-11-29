@@ -75,8 +75,22 @@ jobs:
           docker run -d --name "$name" -e CDC_ADMIN_INITIAL_PASSWORD -e CDC_WEB_BIND=0.0.0.0 \
             -p 127.0.0.1::18080 "$IMAGE@$DIGEST" standalone
           address="$(docker port "$name" 18080/tcp)"
-          curl --fail --silent --show-error --retry 20 --retry-connrefused \
-            --retry-delay 1 --max-time 3 "http://$address/api/health"
+          ready=false
+          for attempt in {1..30}; do
+            if curl --fail --silent --max-time 3 "http://$address/api/health" |
+              jq -e '.status == "UP"' >/dev/null; then
+              ready=true
+              break
+            fi
+            if [[ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]]; then
+              break
+            fi
+            sleep 2
+          done
+          if [[ "$ready" != true ]]; then
+            docker logs "$name"
+            exit 1
+          fi
           mkdir -p target/image-digests
           printf '%s\n' "$DIGEST" > "target/image-digests/${{ matrix.arch }}.txt"
       - uses: actions/upload-artifact@v4
