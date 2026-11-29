@@ -139,10 +139,10 @@ public final class ParityService {
                 // Preflight the entire preview before the first write. Do not accumulate LOB payloads.
                 for (Key key : keys) pair.requirePreview(key, request.expected.get(key.token()), false);
                 for (Key key : keys) {
-                    Row src = pair.requirePreview(key, request.expected.get(key.token()), true);
-                    Row dst = pair.find(false, key, false);
-                    if (!pair.proof(key,src,dst).equals(request.expected.get(key.token())))
-                        throw new IllegalStateException("补数前目标数据已变化，请重新对账");
+                    Row dst = pair.find(false, key, false, !starrocks);
+                    Row src = pair.find(true, key, true);
+                    if (src == null || !pair.proof(key, src, dst).equals(request.expected.get(key.token())))
+                        throw new IllegalStateException("补数前源或目标数据已变化，请重新对账");
                     if (dst == null) {
                         pair.insert(List.of(src)); inserted++;
                     } else if (!Arrays.equals(src.hash, dst.hash)) {
@@ -150,7 +150,7 @@ public final class ParityService {
                         else pair.update(src);
                         updated++;
                     }
-                    Row actual = pair.find(false, key, false);
+                    Row actual = pair.find(false, key, false, !starrocks);
                     if (actual == null || !Arrays.equals(src.hash, actual.hash)) {
                         throw new SQLException("补数后校验失败，请重新对账");
                     }
@@ -594,11 +594,15 @@ public final class ParityService {
         Cursor scan(boolean left) throws SQLException {
             Table table=left ? source : target;
             table.beginRead();
-            return query(left,null,false);
+            return query(left, null, false, false);
         }
 
         Row find(boolean left, Key key, boolean retain) throws SQLException {
-            try (Cursor cursor=query(left,key,retain)) {
+            return find(left, key, retain, false);
+        }
+
+        Row find(boolean left, Key key, boolean retain, boolean lock) throws SQLException {
+            try (Cursor cursor=query(left,key,retain,lock)) {
                 Row row=cursor.next();
                 if (row!=null && (row.key.compareTo(key)!=0 || cursor.next()!=null))
                     throw new IllegalArgumentException("主键查询结果不精确（可能存在排序规则或大小写差异）");
@@ -606,11 +610,13 @@ public final class ParityService {
             }
         }
 
-        Cursor query(boolean left, Key key, boolean retain) throws SQLException {
+        Cursor query(boolean left, Key key, boolean retain, boolean lock) throws SQLException {
             Table table=left ? source : target;
             List<String> columns=left ? sourceColumns : targetColumns;
             List<String> pk=columns.subList(0,keyKinds.size());
             String sql="SELECT "+columnSql(table,columns)+" FROM "+table.name;
+            boolean sqlServerLock = lock && table.dialect instanceof JdbcDialect.SqlServerDialect;
+            if (sqlServerLock) sql += " WITH (UPDLOCK, HOLDLOCK)";
             List<String> conditions=new ArrayList<>();
             if(key!=null) for(String col:pk) conditions.add(table.quote(col)+" = ?");
             boolean scoped=timeColumn!=null && (key==null || left);
@@ -631,6 +637,7 @@ public final class ParityService {
                 order.add(col);
             }
             sql+=" ORDER BY "+String.join(", ",order);
+            if (lock && !sqlServerLock) sql += " FOR UPDATE";
             var statement=table.connection.prepareStatement(sql);
             try {
                 statement.setQueryTimeout(120);

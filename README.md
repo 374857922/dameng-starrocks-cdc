@@ -70,6 +70,8 @@ Doris 联调环境需设置 `CDC_ENABLE_DORIS=true` 后启动控制台，配置 
 
 ## 快速启动
 
+控制台和 Worker 启动无需单独部署元数据库。首次启动需要初始化管理员密码，并提供可写的数据目录。同步任务运行、测试连接、读取表结构和对账时会连接相应的源库或目标库。达梦 → StarRocks 等链路无需额外部署 PostgreSQL。只有在 PostgreSQL 目标任务上启用可选的 `postgresFencing` 时，才需要在该目标库预建租约表。
+
 ```powershell
 # 1. 复制并填写示例连接配置，再编译打包
 if (!(Test-Path config\dameng-to-starrocks.yaml)) { Copy-Item config\dameng-to-starrocks.example.yaml config\dameng-to-starrocks.yaml }
@@ -172,7 +174,7 @@ StarRocks 自动建表使用的 `VARCHAR(1048576)` 按 UTF-8 字节计量。控�
 
 ### Debezium 采集进程
 
-- 达梦采集进程连续输出批次，不等待检查点。每个检查点保存屏障之前最后一个完整批次的位点，恢复后从该位点重放，语义为至少一次。管道和读取队列（512 帧、16 MiB）满时采集进程阻塞；采集 JVM 堆限制与 Debezium 队列字节限制独立生效。金仓要在检查点完成后确认复制槽，因此仍逐批等待检查点。每批最多 4096 条（`max.batch.size`）。
+- 达梦采集进程连续输出批次，不等待检查点。每个检查点保存屏障之前最后一个完整批次的位点，恢复后从该位点重放，语义为至少一次。管道和读取队列（512 帧、16 MiB）满时采集进程阻塞；采集 JVM 堆限制与 Debezium 队列字节限制独立生效。金仓增量批次使用有界待确认窗口，可在窗口容量内继续采集。Flink 完成检查点后才累计确认已包含的批次，窗口满时等待确认。每批最多 4096 条（`max.batch.size`）。
 - 采集进程读入 `connector.properties`（含数据库密码）和 `restore.json` 后立即删除这两个文件。控制台 JVM 退出时控制管道随之关闭，采集进程立即结束并断开源库连接。采集失败时进程以退出码 1 结束。停止任务时，平台结束采集进程及其子进程。读取器启动时，删除临时目录中存在超过 1 小时、且所属 JVM 已退出的 `dm8-capture-*` 目录。
 - 旧版启动脚本生成的 `target/vendor/dm-debezium/`、`target/vendor/restcloud-debezium/` 目录已不再使用，可以删除。
 - 表结构历史随每个检查点保存。每张表只保留最新的结构记录，重新快照产生的重复记录会被去掉。历史按检查点中实际占用的 UTF-8 字节计量，默认上限 2 MiB（2097152 字节），可用环境变量 `CDC_DM_DEBEZIUM_SCHEMA_HISTORY_MAX_BYTES` 调整，取值应低于 Flink 检查点存储的状态上限（JobManager 存储默认 5 MiB）。超过上限时任务报错，错误信息给出实际字节数和上限。
@@ -214,6 +216,10 @@ TiDB 旧包为 RestCloud 发行包中的 `debezium-connector-tidb-1.9.7.Final.ja
 
 Kingbase/DM 的厂商 1.9.7 插件与同版本运行库一起隔离。官方 3.7.x 的连接器按单独运行时评估，不混用旧版插件的依赖或 checkpoint。[Debezium 3.7 兼容矩阵](https://debezium.io/releases/) · [TiDB 连接器发布说明](https://debezium.io/blog/2026/09/29/debezium-3-7-final-released/)
 
+金仓默认使用嵌套 JSON 采集帧，并通过批次数、记录数和估算字节数限制待确认窗口。默认上限为 16 批、32,768 条和估算 128 MiB，字节数用于流量控制，实际 JVM 堆用量需单独观测。压测配置覆盖持续写入、千万行初始快照和中断恢复，压测配置与验收结果分别记录。见 [金仓性能与压测](docs/KINGBASE_PERFORMANCE_PHASE3.md) 和 [有界压力测试](docs/KINGBASE_BOUNDED_STRESS.md)。
+
+金仓任务停机后保留原复制槽，供同一任务从匹配的检查点续跑。废弃任务的槽目前需人工核查。合成心跳仅用于唤醒待确认批次处理，非采集表持续写入时仍可能出现 WAL 积压，可通过 [压测监控脚本](deploy/kingbase-stress-monitor.py) 观测槽状态与位点。
+
 ## 达梦 CDC 位点观测
 
 - `damengScannedScn`：读取线程已扫描到的日志位置。
@@ -224,7 +230,7 @@ Kingbase/DM 的厂商 1.9.7 插件与同版本运行库一起隔离。官方 3.7
 
 ## 对账、死信与配置运维
 
-- **对账与补数**：支持一对一路由、显式字段映射、1–4 列数值/字符串物理主键；按统一数值/UTF-8 二进制顺序流式比对，每 10,000 个主键生成 SHA-256 分段校验和，报告缺失、多余、内容差异及前 500 个主键。CLOB/TEXT/BLOB/二进制使用流式字段哈希。MySQL/PostgreSQL 显式二进制字符串排序；其他数据库若实际排序与统一顺序不一致会拒绝，不产生错误报告。管理员确认停写后，提交预览凭据，补数前逐项验证源/目标内容及配置未变化，插入或更新后重读验证；不删除目标多余行。跨库读视图不保证同一时刻，StarRocks 补数可能部分提交，须在独立停写窗口验证。详见 [对账与补数](docs/RECONCILIATION.md)。
+- **对账与补数**：支持一对一路由、显式字段映射、1–4 列数值/字符串物理主键；按统一数值/UTF-8 二进制顺序流式比对，每 10,000 个主键生成 SHA-256 分段校验和，报告缺失、多余、内容差异及前 500 个主键。CLOB/TEXT/BLOB/二进制使用流式字段哈希。MySQL/PostgreSQL 显式二进制字符串排序；其他数据库若实际排序与统一顺序不一致会拒绝，不产生错误报告。管理员确认停写后，提交预览凭据，补数前逐项验证源/目标内容及配置未变化，插入或更新后重读验证；不删除目标多余行。事务型 JDBC 目标在锁定目标记录后重新核对预览凭据，再在同一事务中写入并验证。跨库读视图不保证同一时刻，StarRocks 补数可能部分提交，须在独立停写窗口验证。详见 [对账与补数](docs/RECONCILIATION.md)。
 - **数据质量中心 V0.3.1**：在对账窗口设置 15 分钟至 7 天的定时只读检查，可选择全表或按业务时间字段滚动回看窗口。历史摘要持久化至 `data/quality.json`，默认最多 100 条。补数必须提交审批计划，由另一管理员审批，30 分钟内确认停写执行；旧直接补数接口禁用。详情见 [QUALITY_CENTER.md](docs/QUALITY_CENTER.md)。
 - **字段映射与合并路由**：在任务编辑器选择源表并加载字段。取消勾选可剔除字段，填写目标字段名可重命名。源主键必须保留。把多张分表的目标表设为同一个名称即可生成合并路由。汇聚前应保证各分表的目标字段兼容、目标主键全局唯一。
 - **JDBC 死信隔离**：启用 `sink.dlq-enabled: true` 后，确认批次回滚才逐条定位 SQLSTATE 22 数据异常。首个失败事件写入 `CDC_DLQ_DIR`（默认 `data/dlq`）并使作业失败，不跳过该事件。新版 JSON v2 保存事故编号、目标及表结构指纹、主键和前后镜像（敏感数据，应保护目录）；不再保存驱动原始报错。修复数据/目标结构后从有效 checkpoint 恢复；仅改源库当前值未必能修复历史事件，无法恢复时需制定受控重新初始化与对账方案。旧版 v1 已跳过的事件不得直接重放，先停掉相关写入任务，使用当前源数据对账补数；现有补数支持一对一路由的数值/字符串联合主键且不删除目标多余行，其他情况人工核验。
@@ -245,6 +251,17 @@ java -cp "target/classes;target/runtime-libs/flink-core-api-2.2.0.jar;target/run
 
 默认仍为单机内置 Flink；也可在同一服务器启动多个独立 Worker JVM，或由中心管理多台服务器上的 Worker，按容量首次分配并固定检查点归属。保留直接远程 Flink 模式。Linux/Windows 启动脚本、systemd 示例、HTTPS 反向代理、离线部署及故障处理见 [部署说明](docs/DEPLOYMENT.md)。未知状态不自动迁移。
 
+多节点采用单 Master 管理多个独立 Worker。Master 从 `CDC_WORKER_NODES_FILE` 读取节点 ID 和地址，Worker 通过 `CDC_WORKER_ID` 声明身份。节点在线状态、运行任务数和资源指标由 Master 探测 Worker 健康接口并缓存在内存，Master 重启后重新探测。
+
+| 数据 | 持久化位置或来源 |
+|---|---|
+| 平台配置、数据源和同步任务 | Master 数据目录的 `platform-store.json` |
+| 任务归属、执行尝试 ID 和维护状态 | Master 数据目录的 `worker-assignments.json` |
+| Worker 执行记录 | 各 Worker 数据目录的 `worker-executions.json` |
+| 任务运行状态与恢复进度 | 向实际执行节点或远程 Flink 查询状态，通过本地或可选共享 checkpoint 恢复 |
+
+`CDC_SHARED_CHECKPOINT_ID` 用来校验执行节点访问的共享 checkpoint 存储身份。Master 失联时，独立 Worker 上已启动的作业可以继续运行。恢复管理需要保留 Master 的数据目录和节点清单。
+
 V0.4.1 支持 Docker Compose 单机、多 Worker、跨服务器 Worker 部署模板；周期节点探测及 JVM/CPU/内存/磁盘指标，管理员可切换维护模式阻止新任务和重启，现有任务须手工停机排空。详见 [容器部署](docs/DOCKER_DEPLOYMENT.md)。
 
 V0.4.2 新增可选共享检查点 URI 和可信节点文件热重载。默认本地存储不变；MinIO/HDFS 需要匹配 Flink 文件系统插件及真实环境验收，不允许自动跨节点迁移。详见 [共享检查点配置](docs/SHARED_CHECKPOINTS.md)。
@@ -254,3 +271,5 @@ V0.4.4 实验性 PostgreSQL 事务写入隔离：管理员可对预建主键表�
 V0.4.5 实验性受控任务迁移：仅限已停止的 PostgreSQL 隔离任务、AUTO Worker、同一共享存储。双端预检、源端封存、目标校验与持久化归属切换，失败只能重试原目标。见 [迁移说明](docs/WORKER_MIGRATION.md)。
 
 V0.4.6 大数据量稳定性：JDBC 按行数/字节数/时间多重刷写、单事件上限、写入指标；实库并发压力、宽字段、断线恢复、持续更新测试及可配置百万/千万级验收。见 [压力测试与容量规划](docs/STRESS_TESTING.md)。
+
+Docker 镜像发布、容器部署和从源码运行见 [部署手册](docs/DOCKER_QUICKSTART.md)。

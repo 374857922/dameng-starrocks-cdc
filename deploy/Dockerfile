@@ -1,5 +1,5 @@
 # Build context: extracted datasyncpilot-runtime.zip/datasyncpilot (not repository root).
-ARG JAVA_IMAGE=eclipse-temurin:17-jre-jammy
+ARG JAVA_IMAGE=eclipse-temurin:21-jdk-noble
 FROM ${JAVA_IMAGE}
 WORKDIR /opt/datasyncpilot
 RUN groupadd -g 10001 datasync && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin datasync \

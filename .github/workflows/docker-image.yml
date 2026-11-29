@@ -1,0 +1,117 @@
+name: Publish container image
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 3 * * 1'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            capture-worker/pom.xml
+      - name: Build verified runtime
+        run: |
+          mvn -B -ntp clean verify
+          python3 deploy/package-runtime.py
+          unzip -q target/dist/datasyncpilot-runtime.zip -d target/docker-context
+      - name: Resolve image name
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - id: image
+        uses: docker/build-push-action@v6
+        with:
+          context: target/docker-context/datasyncpilot
+          file: target/docker-context/datasyncpilot/deploy/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          pull: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Smoke test published architecture by digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          name="dsp-image-smoke"
+          trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
+          export CDC_ADMIN_INITIAL_PASSWORD="$(openssl rand -hex 24)"
+          docker run -d --name "$name" -e CDC_ADMIN_INITIAL_PASSWORD -e CDC_WEB_BIND=0.0.0.0 \
+            -p 127.0.0.1::18080 "$IMAGE@$DIGEST" standalone
+          address="$(docker port "$name" 18080/tcp)"
+          curl --fail --silent --show-error --retry 20 --retry-connrefused \
+            --retry-delay 1 --max-time 3 "http://$address/api/health"
+          mkdir -p target/image-digests
+          printf '%s\n' "$DIGEST" > "target/image-digests/${{ matrix.arch }}.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: target/image-digests/*.txt
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: digest-*
+          merge-multiple: true
+          path: digests
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/setup-buildx-action@v3
+      - name: Publish and verify multi-architecture manifest
+        run: |
+          set -euo pipefail
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          amd64="$(cat digests/amd64.txt)"
+          arm64="$(cat digests/arm64.txt)"
+          tags=(-t "$image:sha-$GITHUB_SHA")
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+            tags+=(-t "$image:main")
+          else
+            tags+=(-t "$image:$GITHUB_REF_NAME")
+          fi
+          docker buildx imagetools create "${tags[@]}" "$image@$amd64" "$image@$arm64"
+          docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --raw |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]'
+          docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
