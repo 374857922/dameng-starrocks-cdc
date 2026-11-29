@@ -83,6 +83,27 @@ class DirectCaptureWorkerTest {
     }
 
     @Test
+    void kingbaseHeartbeatCannotReplaceRealRecoveryOffsetOrEnterCommitWindow() {
+        var partition = java.util.Map.of("server","kb");
+        var heartbeatSchema = org.apache.kafka.connect.data.SchemaBuilder.struct()
+                .name("io.debezium.connector.common.Heartbeat")
+                .field("ts_ms", org.apache.kafka.connect.data.Schema.INT64_SCHEMA).build();
+        var heartbeat = new org.apache.kafka.connect.source.SourceRecord(partition,
+                java.util.Map.of("lsn", 200L, "lsn_commit", 200L), "__debezium-heartbeat.kb",
+                heartbeatSchema, new org.apache.kafka.connect.data.Struct(heartbeatSchema).put("ts_ms", 1L));
+        var real = new org.apache.kafka.connect.source.SourceRecord(partition,
+                java.util.Map.of("lsn", 100L), "kb.public.orders",
+                org.apache.kafka.connect.data.Schema.STRING_SCHEMA, "row");
+        io.debezium.engine.RecordChangeEvent<org.apache.kafka.connect.source.SourceRecord> h = () -> heartbeat;
+        io.debezium.engine.RecordChangeEvent<org.apache.kafka.connect.source.SourceRecord> r = () -> real;
+        assertEquals(List.of(), DirectCaptureWorker.kingbaseDataEvents(List.of(h,h)));
+        assertEquals(List.of(r), DirectCaptureWorker.kingbaseDataEvents(List.of(h,r,h)));
+        assertEquals(100L, DirectCaptureWorker.kingbaseDataEvents(List.of(r,h)).get(0).record().sourceOffset().get("lsn"));
+        var unchanged = List.of(r);
+        assertSame(unchanged, DirectCaptureWorker.kingbaseDataEvents(unchanged));
+    }
+
+    @Test
     void failedWorkerExitsAndDeletesItsCredentials() throws Exception {
         Path config = Files.writeString(work.resolve("connector.properties"), """
                 name=test

@@ -101,8 +101,8 @@ public class DirectCaptureWorker {
         properties.setProperty("offset.flush.interval.ms", "0");
         properties.setProperty("tombstones.on.delete", "false");
         properties.setProperty("decimal.handling.mode", "string");
-        // Kingbase waits for one checkpoint per batch, so larger batches raise its throughput; the queue stays
-        // at Debezium's default 8192 records, and the stdout pipe applies backpressure from the Flink queue.
+        // Bounded Debezium input queue and independent checkpoint window apply backpressure.
+        if (!dameng) properties.setProperty("heartbeat.interval.ms", "1000");
         properties.setProperty("max.batch.size", "4096");
         properties.setProperty("max.queue.size", "8192");
         // Debezium queue byte accounting is an additional guard, not a hard JVM RSS bound.
@@ -115,10 +115,19 @@ public class DirectCaptureWorker {
         // The RestCloud connector loads child-first from its own JAR with the task patched in memory.
         var connectorLoader = RestCloudConnectorLoader.open(connectorJar, connector, DirectCaptureWorker.class.getClassLoader());
         Thread.currentThread().setContextClassLoader(connectorLoader);
-        PrintStream protocol = new PrintStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), false, StandardCharsets.UTF_8);
+        PrintStream protocol = new PrintStream(new java.io.BufferedOutputStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), 64 * 1024), false, StandardCharsets.UTF_8);
         System.setOut(System.err);
-        // Only Kingbase is acknowledged; at most one checkpoint reply is outstanding per blocked batch.
-        BlockingQueue<String> replies = dameng ? null : new ArrayBlockingQueue<>(16);
+        // Only Kingbase receives cumulative ACKs. The engine thread alone marks offsets processed.
+        BlockingQueue<String> replies = dameng ? null : new ArrayBlockingQueue<>(64);
+        int maxBatches = dameng ? 16 : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_BATCHES"),16,1,128,"CDC_KB_ACK_MAX_BATCHES");
+        int maxRecords = dameng ? 32768 : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_RECORDS"),32768,4096,131072,"CDC_KB_ACK_MAX_RECORDS");
+        int maxMiB = dameng ? 128 : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_MIB"),128,16,512,"CDC_KB_ACK_MAX_MIB");
+        var window = new CheckpointWindow<RecordChangeEvent<SourceRecord>>(maxBatches,maxRecords,maxMiB*1024L*1024);
+        // Kingbase uses nested JSON instead of JSON-escaped JSON strings; DM keeps its LOB path.
+        boolean rawJson = !dameng && !"false".equalsIgnoreCase(System.getenv("CDC_KB_RAW_JSON"));
+        var windowStats = new WindowStats();
+        if (!dameng) System.err.println("Kingbase window config batches="+maxBatches+" records="+maxRecords
+                +" estimatedMiB="+maxMiB+" rawJson="+rawJson);
         var peer = new Thread(() -> {
             String reason = drainControl(new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)), replies);
             System.err.println("Direct Debezium capture worker stopping: " + reason);
@@ -134,25 +143,55 @@ public class DirectCaptureWorker {
         var nextBatch = new AtomicLong();
         var sentHistory = new AtomicReference<String>();
         var failure = new AtomicReference<Throwable>();
-        DebeziumEngine.ChangeConsumer<RecordChangeEvent<SourceRecord>> capture = (events, committer) -> {
-            if (events.isEmpty()) return;
-            long id = nextBatch.incrementAndGet();
+        DebeziumEngine.ChangeConsumer<RecordChangeEvent<SourceRecord>> capture = (polled, committer) -> {
+            if (polled.isEmpty()) return;
+            // RestCloud Kingbase 1.9.7 may resume incorrectly from a synthetic heartbeat's
+            // commit-only LSN. Heartbeats wake the engine to drain ACKs, but do not participate
+            // in BatchEnd, markProcessed or slot confirmation. The last real record is the
+            // recovery boundary (including when a poll contains rows followed by a heartbeat).
+            var events = dameng ? polled : kingbaseDataEvents(polled);
+            long id = 0;
             try {
+                if (events.isEmpty()) {
+                    drainAcknowledgements(replies, window, committer);
+                    while (!window.isEmpty()) commitAcknowledgement(replies.take(), window, committer);
+                    return;
+                }
+                id = nextBatch.incrementAndGet();
                 var offset = events.get(events.size() - 1).record().sourceOffset();
                 boolean requiresAck = !dameng && (offset == null || !Boolean.TRUE.equals(offset.get("snapshot")));
-                writeBatch(protocol, json, converter, dameng ? lob : null, id, events, sentHistory, requiresAck);
-                // DM offsets live only in this process and every restart seeds them from the Flink checkpoint,
-                // whose position is the last BatchEnd delivered before the barrier, so DM needs no wait here.
-                // Kingbase's connector ignores LSN flush requests until initial snapshot catch-up is complete.
-                // Snapshot offsets can therefore flow continuously; once the final snapshot record transitions
-                // to streaming, every batch still waits for the checkpoint that contains its position.
-                if (requiresAck) requireCheckpointReply(replies, id);
+                if (!dameng) drainAcknowledgements(replies, window, committer);
+                // Never let a snapshot-marked batch commit past a pending streaming batch.
+                if (!requiresAck && !dameng) {
+                    while (!window.isEmpty()) commitAcknowledgement(replies.take(), window, committer);
+                }
+                if (requiresAck) {
+                    // Reserve the window BEFORE publishing BatchEnd, so an immediate checkpoint reply
+                    // cannot race registration. The size estimate is conservative for the wire format,
+                    // not a JVM object-size guarantee. A single oversized batch is allowed alone.
+                    long estimatedBytes = estimateBatchBytes(events);
+                    while (!window.fits(events.size(), estimatedBytes)) {
+                        awaitWindowAck(replies, window, committer, windowStats);
+                    }
+                    window.add(id, events, estimatedBytes);
+                    windowStats.observe(window);
+                    writeBatch(protocol, json, converter, null, id, events, sentHistory, true, rawJson);
+                    drainAcknowledgements(replies, window, committer);
+                    windowStats.report();
+                    // A short batch is not evidence that capture is idle: continue polling until
+                    // the bounded window fills. Heartbeat-only polls still drain the idle prefix.
+                    while (!window.isEmpty() && window.full()) {
+                        awaitWindowAck(replies, window, committer, windowStats);
+                    }
+                } else {
+                    writeBatch(protocol, json, converter, dameng ? lob : null, id, events, sentHistory, false, rawJson);
+                    for (var event : events) committer.markProcessed(event);
+                    committer.markBatchFinished();
+                }
             } catch (IOException e) {
                 failure.compareAndSet(null, e);
                 throw new InterruptedException("Capture peer disconnected or rejected batch " + id);
             }
-            for (var event : events) committer.markProcessed(event);
-            committer.markBatchFinished();
         };
         var metricsPoller = Executors.newSingleThreadScheduledExecutor(runnable -> {
             var thread = new Thread(runnable, "debezium-capture-phase");
@@ -173,6 +212,99 @@ public class DirectCaptureWorker {
             metricsPoller.shutdownNow();
         }
         if (failure.get() != null) throw new IOException(connector + " Debezium capture failed", failure.get());
+    }
+
+    static boolean isHeartbeat(SourceRecord record) {
+        return record.valueSchema() != null
+                && "io.debezium.connector.common.Heartbeat".equals(record.valueSchema().name());
+    }
+
+    static List<RecordChangeEvent<SourceRecord>> kingbaseDataEvents(List<RecordChangeEvent<SourceRecord>> events) {
+        if (events.stream().noneMatch(event -> isHeartbeat(event.record()))) return events;
+        return events.stream().filter(event -> !isHeartbeat(event.record())).toList();
+    }
+
+    /**
+     * Conservative estimate for retained event payloads without serializing twice. Include value and key
+     * text, bytes, nested Struct fields and maps; schemas are shared. Limit by count as well as bytes.
+     */
+    private static long estimateBatchBytes(List<RecordChangeEvent<SourceRecord>> events) {
+        long total = 0;
+        for (var event : events) {
+            var record = event.record();
+            total += 1024 + estimateValue(record.key(), 0) + estimateValue(record.value(), 0);
+        }
+        return total;
+    }
+
+    private static long estimateValue(Object value, int depth) {
+        if (value == null) return 16;
+        if (depth > 32) return 128L * 1024 * 1024;
+        if (value instanceof CharSequence chars) return 64L + 3L * chars.length();
+        if (value instanceof byte[] bytes) return 64L + bytes.length;
+        if (value instanceof ByteBuffer bytes) return 64L + bytes.remaining();
+        long total = 64;
+        if (value instanceof org.apache.kafka.connect.data.Struct struct) {
+            for (var field : struct.schema().fields()) total += estimateValue(struct.get(field), depth + 1);
+        } else if (value instanceof Map<?,?> map) {
+            for (var entry : map.entrySet()) total += estimateValue(entry.getKey(), depth + 1) + estimateValue(entry.getValue(), depth + 1);
+        } else if (value instanceof Iterable<?> values) {
+            for (var item : values) total += estimateValue(item, depth + 1);
+        }
+        return total;
+    }
+
+    /** Engine-thread-only window counters. Never expose row values or credentials. */
+    private static final class WindowStats {
+        long waits, waitNanos, peakRecords, peakBytes, peakBatches, lastLog;
+        void observe(CheckpointWindow<?> window) {
+            peakRecords = Math.max(peakRecords,window.records());
+            peakBytes = Math.max(peakBytes,window.bytes());
+            peakBatches = Math.max(peakBatches,window.batches());
+        }
+        void report() {
+            long now = System.nanoTime();
+            if (lastLog != 0 && now-lastLog < TimeUnit.SECONDS.toNanos(5)) return;
+            lastLog = now;
+            System.err.println("KINGBASE_WINDOW waits="+waits+" waitMs="+TimeUnit.NANOSECONDS.toMillis(waitNanos)
+                    +" peakBatches="+peakBatches+" peakRecords="+peakRecords+" peakEstimatedBytes="+peakBytes);
+        }
+    }
+
+    private static void awaitWindowAck(BlockingQueue<String> replies,
+            CheckpointWindow<RecordChangeEvent<SourceRecord>> window,
+            DebeziumEngine.RecordCommitter<RecordChangeEvent<SourceRecord>> committer, WindowStats stats)
+            throws IOException, InterruptedException {
+        long start = System.nanoTime();
+        String reply = replies.take();
+        stats.waits++;
+        stats.waitNanos += System.nanoTime()-start;
+        commitAcknowledgement(reply,window,committer);
+        stats.report();
+    }
+
+    private static void drainAcknowledgements(BlockingQueue<String> replies,
+            CheckpointWindow<RecordChangeEvent<SourceRecord>> window,
+            DebeziumEngine.RecordCommitter<RecordChangeEvent<SourceRecord>> committer)
+            throws IOException, InterruptedException {
+        String reply;
+        while ((reply = replies.poll()) != null) commitAcknowledgement(reply, window, committer);
+    }
+
+    private static void commitAcknowledgement(String reply, CheckpointWindow<RecordChangeEvent<SourceRecord>> window,
+            DebeziumEngine.RecordCommitter<RecordChangeEvent<SourceRecord>> committer)
+            throws IOException, InterruptedException {
+        var batches = window.acknowledge(reply);
+        long records = 0;
+        for (var batch : batches) {
+            for (var event : batch.records()) committer.markProcessed(event);
+            records += batch.records().size();
+        }
+        // Upstream 1.9.7 calls SourceTask.commit only after offset flush. No unacknowledged
+        // record is marked processed, including on the engine's final flush during shutdown.
+        committer.markBatchFinished();
+        System.err.println("Kingbase checkpoint ACK batch=" + batches.get(batches.size()-1).id()
+                + " batches=" + batches.size() + " records=" + records);
     }
 
     /**
@@ -228,6 +360,7 @@ public class DirectCaptureWorker {
             // Lifecycle frames are informational and never participate in offset acknowledgement.
             if (phase != null && !phase.equals(lastPhase.getAndSet(phase))) {
                 protocol.println("{\"type\":\"phase\",\"phase\":\"" + phase + "\"}");
+                protocol.flush();
             }
         } catch (JMException e) {
             // An MBean may disappear between the query and attribute read during shutdown.
@@ -241,7 +374,7 @@ public class DirectCaptureWorker {
      */
     private static void writeBatch(PrintStream stream, ObjectMapper json, JsonConverter converter,
                                    DamengLobLookup lob, long id, List<RecordChangeEvent<SourceRecord>> events,
-                                   AtomicReference<String> sentHistory, boolean requiresAck) throws IOException {
+                                   AtomicReference<String> sentHistory, boolean requiresAck, boolean rawJson) throws IOException {
         SourceRecord last = events.get(events.size() - 1).record();
         if (last.sourcePartition() == null || last.sourcePartition().isEmpty()
                 || last.sourceOffset() == null || last.sourceOffset().isEmpty()) {
@@ -252,17 +385,22 @@ public class DirectCaptureWorker {
             if (!last.sourcePartition().equals(record.sourcePartition())) {
                 throw new IOException("DM8 capture batch contains multiple source partitions");
             }
+            if (lob == null && isHeartbeat(record))
+                throw new IOException("Kingbase heartbeat escaped the wakeup-only filter");
             String value = asJson(converter, record.topic(), record.valueSchema(), record.value());
             if (value != null && lob != null) {
                 value = lob.resolve(record, value);
                 if (value == null) continue;
             }
             var row = new LinkedHashMap<String, Object>();
-            row.put("type", "event");
+            row.put("type", rawJson ? "event-json" : "event");
             row.put("batch", id);
             row.put("destination", record.topic());
-            row.put("key", asJson(converter, record.topic(), record.keySchema(), record.key()));
-            row.put("value", value);
+            String key = asJson(converter, record.topic(), record.keySchema(), record.key());
+            // JsonConverter generates compact, valid JSON. RawValue embeds it without an extra
+            // escaping pass; user strings remain escaped by JsonConverter.
+            row.put("key", rawJson && key != null ? new com.fasterxml.jackson.databind.util.RawValue(key) : key);
+            row.put("value", rawJson && value != null ? new com.fasterxml.jackson.databind.util.RawValue(value) : value);
             stream.println(json.writeValueAsString(row));
         }
         String history = lob == null ? "no-schema-history" : CheckpointHistory.snapshot(last);

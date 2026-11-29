@@ -1,0 +1,3 @@
+# Bounded incremental throughput test
+
+Two isolated 1M-row real Kingbase-to-StarRocks tests run 60 seconds of rate-limited UPDATE+marker transactions at 2,000 and 5,000 events/s, with the existing full snapshot, CRUD rollback, forced process kill, offline changes and full digest recovery. Each phase has a 20-minute limit; job cap 70 minutes. The runner stops the source load if available disk drops below 4 GiB, rather than deliberately writing until full. The observed producer rate and final marker visibility rate are separate metrics, not proof every intermediate repeated update became externally visible. The previous unrestricted 10M workflow is not included in this branch; rerun it only after performance and recovery gates are understood.

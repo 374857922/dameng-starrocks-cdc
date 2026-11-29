@@ -45,13 +45,13 @@ public final class FlinkRecovery {
     public record RetainedCheckpoint(long id, Path directory, long completedAt) {}
 
     /**
-     * 控制台与命令行作业共用的 Flink 配置：10s EXACTLY_ONCE 检查点、parent-first 类加载、
+     * 控制台与命令行作业共用的 Flink 配置：默认 10s（CDC_CHECKPOINT_INTERVAL_MS 可配置）EXACTLY_ONCE 检查点、parent-first 类加载、
      * 指数退避且最多 {@value #MAX_RESTART_ATTEMPTS} 次的重启策略（稳定运行 1 小时后计数清零）。
      * 超过次数后作业进入 FAILED，异常根因由调用方展示。
      */
     public static Configuration jobConfiguration() {
         Configuration cfg = new Configuration();
-        cfg.set(CheckpointingOptions.CHECKPOINTING_INTERVAL, Duration.ofSeconds(10));
+        cfg.set(CheckpointingOptions.CHECKPOINTING_INTERVAL, checkpointInterval(System.getenv("CDC_CHECKPOINT_INTERVAL_MS")));
         cfg.set(CheckpointingOptions.CHECKPOINTING_CONSISTENCY_MODE, CheckpointingMode.EXACTLY_ONCE);
         cfg.setString("classloader.resolve-order", "parent-first");
         cfg.set(RestartStrategyOptions.RESTART_STRATEGY, "exponential-delay");
@@ -60,6 +60,18 @@ public final class FlinkRecovery {
         cfg.set(RestartStrategyOptions.RESTART_STRATEGY_EXPONENTIAL_DELAY_RESET_BACKOFF_THRESHOLD, Duration.ofHours(1));
         cfg.set(RestartStrategyOptions.RESTART_STRATEGY_EXPONENTIAL_DELAY_ATTEMPTS, MAX_RESTART_ATTEMPTS);
         return cfg;
+    }
+
+    /** Embedded jobs only; remote clusters retain their own checkpoint configuration. */
+    static Duration checkpointInterval(String value) {
+        if (value == null || value.isBlank()) return Duration.ofSeconds(10);
+        try {
+            long ms = Long.parseLong(value.trim());
+            if (ms >= 1000 && ms <= 300000) return Duration.ofMillis(ms);
+        } catch (NumberFormatException ignored) {
+            // Reject invalid values instead of silently disabling or changing checkpoints.
+        }
+        throw new IllegalArgumentException("CDC_CHECKPOINT_INTERVAL_MS must be between 1000 and 300000");
     }
 
     /**

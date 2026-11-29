@@ -26,7 +26,7 @@ final class DirectCaptureSession implements AutoCloseable {
     private IOException failure;
     private boolean closed;
 
-    /** {@code acknowledgeCheckpoints}: the worker blocks after each batch until its checkpoint completes (Kingbase). */
+    /** {@code acknowledgeCheckpoints}: cumulative completed-checkpoint ACKs release the bounded Kingbase window. */
     DirectCaptureSession(Process worker, boolean acknowledgeCheckpoints, int frameLimit, int byteLimit) {
         if (frameLimit <= 0 || byteLimit <= 0) throw new IllegalArgumentException("Capture limits must be positive");
         this.worker = worker;

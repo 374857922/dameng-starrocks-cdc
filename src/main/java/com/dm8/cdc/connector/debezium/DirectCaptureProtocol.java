@@ -17,11 +17,12 @@ import java.util.TreeMap;
  * replays at least everything after it. DM does not wait for checkpoints: its worker keeps offsets only
  * in memory and always restarts from the Flink checkpoint. Kingbase snapshot batches can flow without
  * waiting because its connector suppresses replication-slot LSN flushes until snapshot catch-up completes.
- * Streaming batches remain checkpoint-gated: the worker blocks until this side writes
- * {@code checkpoint <batch>} for the completed checkpoint that contains the batch.
+ * Streaming batches may be in flight concurrently. A completed checkpoint sends a cumulative
+ * {@code checkpoint <batch>} ACK for its last fully delivered batch, never for a later open batch.
  */
 final class DirectCaptureProtocol {
     private static final ObjectMapper JSON = new ObjectMapper().enable(
+            DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
             DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
             DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
 
@@ -30,7 +31,12 @@ final class DirectCaptureProtocol {
     }
 
     record Phase(CaptureProgress.Phase phase) implements Frame {}
-    record Change(long batch, String destination, String key, String value) implements Frame {}
+    record Change(long batch, String destination, String key, String value,
+                  JsonNode keyJson, JsonNode valueJson) implements Frame {
+        Change(long batch, String destination, String key, String value) {
+            this(batch,destination,key,value,null,null);
+        }
+    }
     record Position(String partitionJson, String offsetJson, String schemaHistory) {}
     record BatchEnd(long batch, Position position, boolean snapshot) implements Frame {}
 
@@ -38,13 +44,16 @@ final class DirectCaptureProtocol {
 
     private final BufferedReader workerOutput;
     private final Writer workerInput;
+    // Reader-thread-owned buffer: one bulk read instead of a synchronized read() per character.
+    private final char[] readBuffer = new char[8192];
+    private int cursor, buffered;
     private final boolean acknowledgeCheckpoints;
     private final NavigableMap<Long, CheckpointPosition> snapshots = new TreeMap<>();
     /** Reader thread only: the worker sends the history only when it changed. */
     private String lastHistory;
     private long lastBatch;
     private long openBatch;
-    private boolean awaitingAcknowledgement;
+    private long lastAcknowledgedBatch;
     private boolean lastBatchSnapshot;
     private Position deliveredPosition;
 
@@ -66,16 +75,30 @@ final class DirectCaptureProtocol {
 
     WireFrame read(int maxChars) throws IOException {
         // Limit the raw line before parsing, so the first oversized event cannot bypass backpressure.
-        var line = new StringBuilder();
-        int ch;
-        while ((ch = workerOutput.read()) != -1 && ch != '\n') {
-            if (line.length() == maxChars) throw new IOException("DM8 capture frame exceeds its size limit");
-            line.append((char) ch);
+        if (maxChars <= 0) throw new IllegalArgumentException("Frame limit must be positive");
+        StringBuilder line = null;
+        while (true) {
+            if (cursor == buffered) {
+                buffered = workerOutput.read(readBuffer, 0, readBuffer.length);
+                cursor = 0;
+                if (buffered < 0) throw new IOException("DM8 capture worker closed the event pipe");
+                if (buffered == 0) continue;
+            }
+            int start = cursor;
+            while (cursor < buffered && readBuffer[cursor] != '\n') cursor++;
+            int length = cursor - start;
+            if (length > maxChars - (line == null ? 0 : line.length()))
+                throw new IOException("DM8 capture frame exceeds its size limit");
+            if (cursor < buffered) {
+                String text = line == null ? new String(readBuffer, start, length)
+                        : line.append(readBuffer, start, length).toString();
+                cursor++;
+                int bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
+                return new WireFrame(parse(text), bytes);
+            }
+            if (line == null) line = new StringBuilder(Math.min(maxChars, readBuffer.length));
+            line.append(readBuffer, start, length);
         }
-        if (ch == -1) throw new IOException("DM8 capture worker closed the event pipe");
-        String text = line.toString();
-        int bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
-        return new WireFrame(parse(text), bytes);
     }
 
     private Frame parse(String line) throws IOException {
@@ -96,6 +119,8 @@ final class DirectCaptureProtocol {
             return switch (node.path("type").asText()) {
                 case "event" -> new Change(id, text(node, "destination", false),
                         text(node, "key", true), text(node, "value", true));
+                case "event-json" -> new Change(id, text(node, "destination", false), null, null,
+                        jsonField(node,"key"), jsonField(node,"value"));
                 case "batch-end" -> {
                     if (node.has("schemaHistory")) {
                         lastHistory = text(node, "schemaHistory", false);
@@ -119,6 +144,12 @@ final class DirectCaptureProtocol {
             // Event payloads can contain sensitive row values.
             throw new IOException("Invalid JSON from DM8 capture worker");
         }
+    }
+
+    private static JsonNode jsonField(JsonNode node,String field) throws IOException {
+        JsonNode value = node.get(field);
+        if (value == null) throw new IOException("Missing JSON capture field: "+field);
+        return value.isNull() ? null : value;
     }
 
     private static String objectJson(JsonNode node, String field) throws IOException {
@@ -146,7 +177,7 @@ final class DirectCaptureProtocol {
         if (frame instanceof Phase) return;
         long batch = frame.batch();
         boolean expected = openBatch != 0 ? batch == openBatch
-                : batch > lastBatch && !awaitingAcknowledgement;
+                : batch > lastBatch;
         if (!expected) throw new IOException("Unexpected DM8 capture batch " + batch);
         if (frame instanceof Change) {
             openBatch = batch;
@@ -156,7 +187,6 @@ final class DirectCaptureProtocol {
             lastBatch = batch;
             deliveredPosition = batchEnd.position();
             lastBatchSnapshot = batchEnd.snapshot();
-            awaitingAcknowledgement = acknowledgeCheckpoints && !lastBatchSnapshot;
         }
     }
 
@@ -178,10 +208,10 @@ final class DirectCaptureProtocol {
         snapshots.headMap(checkpointId, true).clear();
         if (checkpoint == null) return false;
         if (!acknowledgeCheckpoints || checkpoint.snapshot()) return true;
-        if (!awaitingAcknowledgement || checkpoint.batch() != lastBatch) return false;
+        if (checkpoint.batch() <= lastAcknowledgedBatch) return true;
         workerInput.write("checkpoint " + checkpoint.batch() + "\n");
         workerInput.flush();
-        awaitingAcknowledgement = false;
+        lastAcknowledgedBatch = checkpoint.batch();
         return true;
     }
 }

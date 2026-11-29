@@ -11,6 +11,7 @@ import org.junit.jupiter.api.io.CleanupMode;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -31,14 +32,26 @@ import static org.junit.jupiter.api.Assertions.*;
 /** Real, opt-in domestic source -> packaged Flink process -> database recovery acceptance gate. */
 class DomesticCdcRecoveryIT {
     @TempDir(cleanup = CleanupMode.ON_SUCCESS) Path work;
-    private static final Duration PHASE_TIMEOUT = Duration.ofMinutes(setting("CDC_E2E_PHASE_MINUTES",3,1,90));
+    private static final Duration PHASE_TIMEOUT = Duration.ofMinutes(setting("CDC_E2E_PHASE_MINUTES",3,1,180));
     private static int setting(String key,int def,int min,int max){int value=Integer.parseInt(System.getenv().getOrDefault(key,String.valueOf(def)));if(value<min||value>max)throw new IllegalArgumentException(key+" outside bounds");return value;}
     private static final String LARGE = "数据同步-中文-".repeat(12000);
 
     record Digest(long count,String sha256) {}
 
+    private static final boolean STRESS = "YES".equals(System.getenv("CDC_KB_STRESS"));
+    private static final Path METRICS = Path.of("target/kingbase-stress");
+    private static void metric(String phase, long events, double seconds) throws Exception {
+        if (!STRESS) return;
+        Files.createDirectories(METRICS);
+        String line = System.currentTimeMillis() + "," + phase + "," + events + "," + seconds + "\n";
+        Files.writeString(METRICS.resolve("phases.csv"), line,
+                java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+        System.out.print("KINGBASE_STRESS " + line);
+    }
+    private static double elapsed(long start) { return (System.nanoTime() - start) / 1e9; }
+
     @Test
-    @Timeout(value = 240, unit = TimeUnit.MINUTES)
+    @Timeout(value = 320, unit = TimeUnit.MINUTES)
     void snapshotStreamingRollbackAndForcedProcessRecovery() throws Exception {
         assertEquals("YES", System.getenv("CDC_E2E_ALLOW_DDL"), "Use only isolated databases and explicitly authorize fixture DDL");
         var source = config("SOURCE", List.of("dameng", "kingbase", "mysql", "postgres"));
@@ -59,6 +72,8 @@ class DomesticCdcRecoveryIT {
         int bulkRows=setting("CDC_E2E_BULK_ROWS",0,0,10000000);
         int burst=Math.min(bulkRows/10,100000);
         Process process = null;
+        if (STRESS) assertEquals("kingbase", source.type);
+        metric("seed", bulkRows, 0);
         try (src; dst) {
             src.create();
             dst.create();
@@ -85,20 +100,30 @@ class DomesticCdcRecoveryIT {
                 src.insert(2, "will delete while offline", "1.0000");
                 src.insert(3, null, null);
                 long loadStart=System.nanoTime();
-                src.bulkInsert(1000,bulkRows,0);
+                if (STRESS) src.bulkSeedKingbase(1000, bulkRows); else src.bulkInsert(1000,bulkRows,0);
+                metric("seed_done", bulkRows, elapsed(loadStart));
                 System.out.println("Bulk source seed rows="+bulkRows+" seconds="+(System.nanoTime()-loadStart)/1e9);
                 long snapshotStart=System.nanoTime();
+                metric("snapshot", bulkRows, 0);
                 process = launch(yaml, checkpoints, firstLog);
                 awaitParity(process, src, dst, "initial snapshot");
                 System.out.println("Initial snapshot verified rows="+(bulkRows+3L)+" seconds="+(System.nanoTime()-snapshotStart)/1e9);
+                metric("snapshot_verified", bulkRows + 3L, elapsed(snapshotStart));
+                long streamStart = System.nanoTime();
+                metric("streaming", 0, 0);
                 src.bulkChurn(1000,burst);
                 src.bulkInsert(1000L+bulkRows,burst,1);
                 src.update(1, "committed update 中文", "5.4321");
                 src.insert(4, LARGE + "new", "-0.0010");
                 src.rollbackInsert(99);
                 awaitParity(process, src, dst, "streaming CRUD and rollback");
+                metric("streaming_verified", 2L * burst + 2, elapsed(streamStart));
+                if (STRESS) sustainedUpdates(process, src, dst, bulkRows);
+                int idleSeconds = setting("CDC_E2E_IDLE_BEFORE_CRASH_SECONDS",0,0,120);
+                for (int i=0;i<idleSeconds;i++) { requireAlive(process,"idle before crash"); Thread.sleep(1000); }
                 long committedObservedAt = System.currentTimeMillis();
                 var checkpoint = awaitCheckpoint(process, checkpoints, committedObservedAt, null);
+                metric("offline", 0, 0);
                 stop(process); process = null;
                 // A final checkpoint may have completed between observation and process death.
                 checkpoint = FlinkRecovery.newestComplete(checkpoints).orElseThrow();
@@ -113,20 +138,90 @@ class DomesticCdcRecoveryIT {
                 if(burst>0)src.bulkChurn(1000L+burst,burst);
                 assertFalse(src.digest().equals(dst.digest()), "Offline changes must not have reached stopped target");
                 long restartAt = System.currentTimeMillis();
+                metric("recovering", 2L * burst + 3, 0);
                 process = launch(yaml, checkpoints, secondLog);
                 awaitParity(process, src, dst, "restore including offline delete/update/insert");
                 assertTrue(logContains(secondLog, "Resuming from retained checkpoint #" + checkpoint.id()),
                         "Restart did not select the retained checkpoint; inspect " + secondLog);
+                metric("recovery_verified", 2L * burst + 3, (System.currentTimeMillis() - restartAt) / 1000.0);
                 src.update(5, "after restart", "7.0000");
                 awaitParity(process, src, dst, "post-recovery streaming");
                 var recovered = awaitCheckpoint(process, checkpoints, restartAt, checkpoint.directory().getParent());
                 System.out.println("New job completed checkpoint #" + recovered.id());
                 assertEquals(src.digest(),dst.digest(),"Final source/target parity failed");
+                if (STRESS) {
+                    metric("final_verified", src.count(), 0);
+                    // Give the observer multiple samples of the live recovered slot and JVMs.
+                    for (int i=0;i<6;i++) { requireAlive(process, "final observation"); Thread.sleep(5000); }
+                    metric("done", src.count(), 0);
+                }
             } finally {
                 try { if (process != null) stop(process); }
-                finally { Files.deleteIfExists(yaml); }
+                finally {
+                    Files.deleteIfExists(yaml);
+                    if (STRESS) collectWindowMetrics(firstLog,secondLog);
+                }
             }
         }
+    }
+
+    private static void collectWindowMetrics(Path... logs) throws IOException {
+        Files.createDirectories(METRICS);
+        Path output=METRICS.resolve("window.log");
+        try (var writer=Files.newBufferedWriter(output)) {
+            for(Path log:logs) if(Files.isRegularFile(log)) {
+                writer.write(log.getFileName().toString());writer.newLine();
+                try(var lines=Files.lines(log)){
+                    for(var iter=lines.iterator();iter.hasNext();){
+                        String line=iter.next();
+                        if(line.startsWith("KINGBASE_WINDOW ") || line.startsWith("Kingbase window config ")){
+                            writer.write(line);writer.newLine();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void sustainedUpdates(Process process, Endpoint src, Endpoint dst, int rows) throws Exception {
+        int seconds = setting("CDC_KB_SOAK_SECONDS", 300, 60, 1800);
+        int batch = setting("CDC_KB_SOAK_BATCH", 500, 100, 20000);
+        int rate = setting("CDC_KB_SOAK_RATE", 2000, 100, 10000);
+        assertTrue(batch <= rate, "Batch must fit one second of rate budget");
+        assertTrue(rows > 300000 + batch);
+        // No fresh snapshot can hide an incorrect update. Use untouched keys beyond the churn ranges.
+        long first = 301000;
+        int range = Math.min(rows-300000,500000) / batch;
+        long auditBase = 1000L+rows+2L*Math.min(rows/10,100000)+1000;
+        src.insert(6, "soak-marker-0", "0.0000");
+        long start = System.nanoTime(), committed = 0;
+        int revision = 0;
+        metric("soak", 0, 0);
+        do {
+            requireAlive(process, "sustained incremental writes");
+            assertTrue(Files.getFileStore(Path.of(".").toAbsolutePath()).getUsableSpace() >= 4L * 1024 * 1024 * 1024,
+                    "Runner disk reserve below 4 GiB; stop load instead of filling WAL disk");
+            revision++;
+            src.updateSoakBatch(first + (long)((revision-1)%range)*batch, batch, revision, auditBase+revision);
+            committed += batch + 2L;
+            metric("soak_commit", committed, elapsed(start));
+            long targetNanos = start + (long)(committed * 1_000_000_000.0 / rate);
+            long remaining = targetNanos - System.nanoTime();
+            if (remaining > 0) TimeUnit.NANOSECONDS.sleep(remaining);
+        } while (elapsed(start) < seconds);
+        double producerSeconds = elapsed(start);
+        metric("soak_drain", committed, producerSeconds);
+        long deadline = System.nanoTime() + PHASE_TIMEOUT.toNanos();
+        String marker = "soak-marker-" + revision;
+        while (!marker.equals(dst.bodyAt(6))) {
+            requireAlive(process, "sustained incremental drain");
+            assertTrue(System.nanoTime() < deadline, "Sustained update marker did not reach target");
+            Thread.sleep(500);
+        }
+        metric("soak_visible", committed, elapsed(start));
+        awaitParity(process, src, dst, "sustained updates full digest");
+        assertEquals(revision, dst.keys(auditBase+1,auditBase+revision+1).size(), "Missing committed transaction audit keys");
+        metric("soak_verified", committed, elapsed(start));
     }
 
     private static DataSourceConfig config(String prefix, List<String> allowed) {
@@ -211,7 +306,25 @@ class DomesticCdcRecoveryIT {
             Thread.sleep(2000);
         }
         // Do not dump row images (including large CLOB values) into the test report.
-        fail(phase+": expected rows="+expected.count()+", observed rows="+observed+"; digest may differ");
+        // The fixture is synthetic. Report only primary key presence, never row payloads.
+        var sentinels = new ArrayList<String>();
+        for (long key : new long[]{1,2,3,4,5,6,98,99}) {
+            boolean a=src.hasKey(key), b=dst.hasKey(key);
+            if (a!=b) sentinels.add(key+":source="+a+",target="+b);
+        }
+        var missing = new ArrayList<Long>();
+        var extra = new ArrayList<Long>();
+        long max=Math.max(src.maxKey(),dst.maxKey());
+        assertTrue(max<=12000000L,"Fixture key outside bounded range");
+        for(long start=0;start<=max && missing.size()+extra.size()<20;start+=8192){
+            var a=src.keys(start,start+8192);
+            var b=dst.keys(start,start+8192);
+            for(long key:a)if(!b.contains(key)&&missing.size()<20)missing.add(key);
+            for(long key:b)if(!a.contains(key)&&extra.size()<20)extra.add(key);
+        }
+        fail(phase+": expected rows="+expected.count()+", observed rows="+observed
+                +"; sentinel mismatches="+sentinels+"; missing target keys="+missing+"; extra target keys="+extra
+                +"; digest may differ");
     }
 
     private static FlinkRecovery.RetainedCheckpoint awaitCheckpoint(Process process, Path root, long after,
@@ -313,6 +426,41 @@ class DomesticCdcRecoveryIT {
             }
         }
 
+        void bulkSeedKingbase(long first, int count) throws SQLException {
+            // Server-side generation avoids ten million round trips through the JDBC driver.
+            // Identical deterministic fields to bulkInsert, bounded 50k-row transactions.
+            try (var c=open(); var ps=c.prepareStatement("INSERT INTO "+table+" ("+id+","+body+","+amount
+                    +") SELECT k, 'bulk-' || k || '-0-' || repeat('中文abc',20), CAST(k AS DECIMAL(18,4))/10000"
+                    +" FROM generate_series(CAST(? AS BIGINT),CAST(? AS BIGINT)) AS g(k)")) {
+                c.setAutoCommit(false);
+                for (long start=first; start<first+count; start+=50000) {
+                    long end=Math.min(start+49999,first+count-1);
+                    ps.setLong(1,start); ps.setLong(2,end);
+                    assertEquals(end-start+1,ps.executeUpdate());
+                    c.commit();
+                }
+            }
+        }
+
+        void updateSoakBatch(long first, int batch, int revision, long auditKey) throws SQLException {
+            try (var c=open(); var ps=c.prepareStatement("UPDATE "+table+" SET "+body+"=? || CAST("+id+" AS VARCHAR(32)) WHERE "+id+">=? AND "+id+"<?");
+                 var marker=c.prepareStatement("UPDATE "+table+" SET "+body+"=? WHERE "+id+"=6")) {
+                c.setAutoCommit(false);
+                ps.setString(1,"soak-"+revision+"-"); ps.setLong(2,first); ps.setLong(3,first+batch);
+                assertEquals(batch,ps.executeUpdate());
+                marker.setString(1,"soak-marker-"+revision); assertEquals(1,marker.executeUpdate());
+                insert(c,auditKey,"soak-audit-"+revision,"1.0000");
+                c.commit();
+            }
+        }
+
+        String bodyAt(long key) throws SQLException {
+            try (var c=open(); var ps=c.prepareStatement("SELECT "+body+" FROM "+table+" WHERE "+id+"=?")) {
+                ps.setQueryTimeout(30); ps.setLong(1,key);
+                try (var rs=ps.executeQuery()) { return rs.next()?rs.getString(1):null; }
+            }
+        }
+
         void bulkInsert(long first,int count,int revision)throws SQLException{
             if(count==0)return;
             try(var c=open();var ps=c.prepareStatement("INSERT INTO "+table+" ("+id+","+body+","+amount+") VALUES (?,?,?)")){
@@ -345,6 +493,28 @@ class DomesticCdcRecoveryIT {
             }
         }
 
+        boolean hasKey(long key) throws SQLException {
+            return keys(key,key+1).contains(key);
+        }
+
+        long maxKey() throws SQLException {
+            try(var c=open();var st=c.createStatement()){
+                st.setQueryTimeout(30);
+                try(var rs=st.executeQuery("SELECT MAX("+id+") FROM "+table)){
+                    assertTrue(rs.next());return rs.getLong(1);
+                }
+            }
+        }
+
+        java.util.Set<Long> keys(long first,long end) throws SQLException {
+            var result=new java.util.TreeSet<Long>();
+            try(var c=open();var ps=c.prepareStatement("SELECT "+id+" FROM "+table+" WHERE "+id+">=? AND "+id+"<?")){
+                ps.setQueryTimeout(30);ps.setLong(1,first);ps.setLong(2,end);
+                try(var rs=ps.executeQuery()){while(rs.next())result.add(rs.getLong(1));}
+            }
+            return result;
+        }
+
         long count()throws SQLException{
             try(var c=open();var st=c.createStatement()){
                 st.setQueryTimeout(120);
@@ -366,8 +536,9 @@ class DomesticCdcRecoveryIT {
                 // Fixed ranges bound each result set, even on drivers with client-side buffering.
                 try(var ps=c.prepareStatement("SELECT "+id+","+body+","+amount+" FROM "+table+" WHERE "+id+">=? AND "+id+"<? ORDER BY "+id)){
                     ps.setQueryTimeout(120);
-                    for(long start=min;start<=max;start+=2048){
-                        ps.setLong(1,start);ps.setLong(2,start+2048);
+                    int range = STRESS ? 8192 : 2048;
+                    for(long start=min;start<=max;start+=range){
+                        ps.setLong(1,start);ps.setLong(2,start+range);
                         try(var rs=ps.executeQuery()){
                             while(rs.next()){
                                 long key=rs.getLong(1);assertTrue(key>last,"Duplicate or unordered fixture key");last=key;

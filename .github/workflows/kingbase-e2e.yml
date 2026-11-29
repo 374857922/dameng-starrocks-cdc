@@ -2,7 +2,7 @@ name: KingbaseES real CDC acceptance
 on:
   workflow_dispatch:
   push:
-    branches: [fix/source-and-worker-reliability]
+    branches: [fix/source-and-worker-reliability, perf/kingbase-checkpoint-window]
     paths:
       - '.github/workflows/kingbase-e2e.yml'
       - 'deploy/kingbase-ci.sh'
@@ -15,13 +15,19 @@ permissions:
   contents: read
 jobs:
   kingbase:
-    name: Kingbase V8R6 to StarRocks / ${{ matrix.rows }}
+    name: Kingbase V8R6 to StarRocks / ${{ matrix.rows }} / idle ${{ matrix.idle }}s
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        rows: [1000, 100000]
+        include:
+          - rows: 1000
+            idle: 0
+          - rows: 100000
+            idle: 0
+          - rows: 100000
+            idle: 22
     env:
       CDC_E2E_ALLOW_DDL: "YES"
       CDC_E2E_SOURCE_TYPE: kingbase
@@ -42,6 +48,7 @@ jobs:
       CDC_E2E_TARGET_LOAD_URL: 127.0.0.1:8040
       CDC_E2E_TARGET_TIME_ZONE: UTC
       CDC_E2E_BULK_ROWS: ${{ matrix.rows }}
+      CDC_E2E_IDLE_BEFORE_CRASH_SECONDS: ${{ matrix.idle }}
       CDC_E2E_PHASE_MINUTES: "15"
     steps:
       - uses: actions/checkout@v4
@@ -125,7 +132,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: kingbase-e2e-${{ matrix.rows }}
+          name: kingbase-e2e-${{ matrix.rows }}-idle${{ matrix.idle }}
           path: |
             target/failsafe-reports/TEST-*DomesticCdcRecoveryIT.xml
             target/kingbase-ci-diagnostics/

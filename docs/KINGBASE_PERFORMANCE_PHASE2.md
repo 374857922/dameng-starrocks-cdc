@@ -1,0 +1,5 @@
+# Kingbase CDC performance: phase 2
+
+Embedded Checkpoint interval can be configured with CDC_CHECKPOINT_INTERVAL_MS (1000..300000; default unchanged at 10000). Benchmark isolates the interval using identical 1M fixture, 5000 events/s input at 10s and 3s, plus 10000 events/s at 3s. The 60-second repeated update workload tests catchup and final digest, not independently visible intermediate updates. Reports require at least 90% actual source generation rate, report actual catchup time and emit bounded resource snapshots every ~10 seconds. No absolute target consumption rate is claimed by a passing job.
+
+The pipe reader scans chunks without changing the newline frame format, enforces character and existing queue byte limits, and rejects incomplete frames. Projection caches one exact schema per registered table; DDL invalidates the cache, changed schema/image/table state revalidates structural diffs. No schema is omitted from the wire. Kingbase before-image key parsing is lazy when the row already carries every key. Checkpoint and WAL ACK semantics remain unchanged, DM uses the same validated parser/projection. Existing checkpoint serialization is unchanged.

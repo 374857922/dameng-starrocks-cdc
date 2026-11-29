@@ -1,0 +1,215 @@
+name: KingbaseES bounded incremental throughput
+on:
+  workflow_dispatch:
+  push:
+    branches: [perf/kingbase-checkpoint-window]
+    paths:
+      - '.github/workflows/kingbase-stress.yml'
+      - 'deploy/kingbase-stress-monitor.py'
+      - 'src/test/java/com/dm8/cdc/sink/jdbc/DomesticCdcRecoveryIT.java'
+      - 'capture-worker/**'
+      - 'src/main/**'
+permissions:
+  contents: read
+jobs:
+  kingbase:
+    name: Kingbase CDC / ${{ matrix.profile }} / ${{ matrix.rows }} rows / ${{ matrix.rate }} events/s
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: control-legacy-json
+            rows: 1000000
+            rate: 10000
+            checkpoint: 3000
+            batches: 16
+            records: 32768
+            mib: 128
+            raw: "false"
+            seconds: 60
+            phase: 20
+          - profile: raw-json
+            rows: 1000000
+            rate: 10000
+            checkpoint: 3000
+            batches: 16
+            records: 32768
+            mib: 128
+            raw: "true"
+            seconds: 60
+            phase: 20
+          - profile: wide-window
+            rows: 1000000
+            rate: 10000
+            checkpoint: 2000
+            batches: 64
+            records: 65536
+            mib: 192
+            raw: "true"
+            seconds: 60
+            phase: 20
+          - profile: soak-5min
+            rows: 1000000
+            rate: 5000
+            checkpoint: 2000
+            batches: 64
+            records: 65536
+            mib: 192
+            raw: "true"
+            seconds: 300
+            phase: 20
+          - profile: 10m-recovery
+            rows: 10000000
+            rate: 5000
+            checkpoint: 3000
+            batches: 64
+            records: 65536
+            mib: 192
+            raw: "true"
+            seconds: 60
+            phase: 45
+    env:
+      CDC_E2E_ALLOW_DDL: "YES"
+      CDC_E2E_SOURCE_TYPE: kingbase
+      CDC_E2E_SOURCE_HOST: 127.0.0.1
+      CDC_E2E_SOURCE_PORT: 54321
+      CDC_E2E_SOURCE_DATABASE: test
+      CDC_E2E_SOURCE_NAMESPACE: public
+      CDC_E2E_SOURCE_USER: system
+      CDC_E2E_SOURCE_PASSWORD: 'DspCi_Only9_2026!'
+      CDC_E2E_SOURCE_TIME_ZONE: UTC
+      CDC_E2E_TARGET_TYPE: starrocks
+      CDC_E2E_TARGET_HOST: 127.0.0.1
+      CDC_E2E_TARGET_PORT: 9030
+      CDC_E2E_TARGET_DATABASE: dsp_it
+      CDC_E2E_TARGET_NAMESPACE: dsp_it
+      CDC_E2E_TARGET_USER: root
+      CDC_E2E_TARGET_PASSWORD: ephemeral-test-password
+      CDC_E2E_TARGET_LOAD_URL: 127.0.0.1:8040
+      CDC_E2E_TARGET_TIME_ZONE: UTC
+      CDC_E2E_BULK_ROWS: ${{ matrix.rows }}
+      CDC_E2E_PHASE_MINUTES: ${{ matrix.phase }}
+      CDC_KB_STRESS: "YES"
+      CDC_KB_SOAK_SECONDS: ${{ matrix.seconds }}
+      CDC_KB_SOAK_BATCH: "500"
+      CDC_KB_SOAK_RATE: ${{ matrix.rate }}
+      CDC_CHECKPOINT_INTERVAL_MS: ${{ matrix.checkpoint }}
+      CDC_KB_ACK_MAX_BATCHES: ${{ matrix.batches }}
+      CDC_KB_ACK_MAX_RECORDS: ${{ matrix.records }}
+      CDC_KB_ACK_MAX_MIB: ${{ matrix.mib }}
+      CDC_KB_RAW_JSON: ${{ matrix.raw }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Reclaim unused SDK disk on disposable Linux runner
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          # Only preinstalled, unrelated SDKs; retain Java, Maven, Docker and runner tooling.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h
+      - name: Check runner disk and RAM
+        shell: bash
+        run: |
+          df -h
+          free -m
+          avail=$(df -Pk . | awk 'NR==2 {print $4}')
+          need=12582912
+          if [ "$CDC_E2E_BULK_ROWS" -eq 10000000 ]; then need=20971520; fi
+          test "$avail" -ge "$need" || { echo "Insufficient disk after SDK cleanup: ${avail} KiB < ${need} KiB"; exit 1; }
+      - name: Start digest-pinned Kingbase container and probe logical decoding
+        env:
+          KINGBASE_CI_IMAGE_URL: ${{ secrets.KINGBASE_CI_IMAGE_URL }}
+          KINGBASE_CI_IMAGE_SHA256: ${{ vars.KINGBASE_CI_IMAGE_SHA256 }}
+          KINGBASE_CI_IMAGE_TAG: ${{ vars.KINGBASE_CI_IMAGE_TAG }}
+        run: bash deploy/kingbase-ci.sh
+      - name: Start pinned StarRocks test instance
+        shell: bash
+        run: |
+          docker run -d --name dsp-starrocks --network host starrocks/allin1-ubuntu:4.1.4
+          sr(){ docker exec dsp-starrocks mysql -h127.0.0.1 -P9030 -uroot "$@"; }
+          ready=0
+          for i in $(seq 1 120); do
+            if sr -e 'CREATE DATABASE IF NOT EXISTS dsp_it; CREATE TABLE IF NOT EXISTS dsp_it.readiness (id INT NOT NULL, v INT) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num"="1"); INSERT INTO dsp_it.readiness VALUES (1,1);' >/dev/null 2>&1; then ready=1; break; fi
+            sleep 3
+          done
+          test "$ready" -eq 1
+          sr -e "ALTER USER 'root' IDENTIFIED BY 'ephemeral-test-password';"
+          docker exec dsp-starrocks mysql -h127.0.0.1 -P9030 -uroot -pephemeral-test-password -e 'SELECT VERSION(); SHOW BACKENDS;'
+      - name: Check duplicate Stream Load label does not overwrite committed payload
+        shell: bash
+        run: |
+          label="dsp_ci_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          load(){ curl --fail-with-body --max-time 60 --location-trusted -u root:ephemeral-test-password -H "label:$label" -H 'Expect: 100-continue' -H 'column_separator:,' -H 'strict_mode:true' -H 'max_filter_ratio:0' -T "$1" http://127.0.0.1:8030/api/dsp_it/readiness/_stream_load; }
+          printf '2,100\n' > first-load.csv
+          printf '2,999\n' > duplicate-load.csv
+          load first-load.csv > first-load.json
+          load duplicate-load.csv > duplicate-load.json
+          python3 - <<'PY'
+          import json
+          first=json.load(open('first-load.json'))
+          duplicate=json.load(open('duplicate-load.json'))
+          assert first['Status']=='Success' and int(first.get('NumberFilteredRows',0))==0,first
+          assert duplicate['Status']=='Label Already Exists',duplicate
+          PY
+          docker exec dsp-starrocks mysql -h127.0.0.1 -P9030 -uroot -pephemeral-test-password -NBe 'SELECT v FROM dsp_it.readiness WHERE id=2' | grep -x 100
+      - name: Run packaged Kingbase CDC recovery (no mock)
+        shell: bash
+        run: |
+          mkdir -p target/kingbase-stress
+          python3 deploy/kingbase-stress-monitor.py sample &
+          observer=$!
+          trap 'kill "$observer" 2>/dev/null || true; wait "$observer" 2>/dev/null || true' EXIT
+          mvn -B -ntp -Pcdc-e2e verify
+      - name: Summarize actual JVM, WAL and throughput metrics
+        if: always()
+        run: python3 deploy/kingbase-stress-monitor.py report
+      - name: Require executed recovery and fresh checkpoints
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          reports=list(Path('target/failsafe-reports').glob('TEST-*DomesticCdcRecoveryIT.xml'))
+          assert len(reports)==1,reports
+          r=ET.parse(reports[0]).getroot()
+          assert int(r.attrib['tests'])>=1 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
+          PY
+      - name: Collect synthetic fixture diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p target/kingbase-ci-diagnostics
+          if docker inspect dsp-kingbase >/dev/null 2>&1; then
+            docker logs --tail 120 dsp-kingbase 2>&1 | sed -E 's/DspCi_Only9_2026!|ephemeral-test-password/[redacted]/g' | tee target/kingbase-ci-diagnostics/container.log || true
+          fi
+          for f in /tmp/junit-*/first.log /tmp/junit-*/recovered.log; do
+            test -f "$f" || continue
+            n="$(basename "$(dirname "$f")")-$(basename "$f")"
+            sed -E 's/DspCi_Only9_2026!|ephemeral-test-password/[redacted]/g' "$f" > "target/kingbase-ci-diagnostics/$n"
+            # The first producer failure is often far above the final Flink restart stack.
+            grep -m 30 -E 'Producer failure|Caused by:|Direct Debezium capture worker failed|Exception in thread' "target/kingbase-ci-diagnostics/$n" || true
+            tail -n 120 "target/kingbase-ci-diagnostics/$n"
+          done
+      - name: Remove test-only containers and vendor files
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f -v dsp-kingbase dsp-starrocks 2>/dev/null || true
+          rm -f target/vendor/debezium-connector-kingbase-1.9.7.Final.jar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kingbase-stress-${{ matrix.profile }}
+          path: |
+            target/failsafe-reports/TEST-*DomesticCdcRecoveryIT.xml
+            target/kingbase-ci-diagnostics/
+            target/kingbase-stress/
+          if-no-files-found: warn
