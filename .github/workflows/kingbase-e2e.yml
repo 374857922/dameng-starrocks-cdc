@@ -6,6 +6,10 @@ on:
     paths:
       - '.github/workflows/kingbase-e2e.yml'
       - 'deploy/kingbase-ci.sh'
+      - 'capture-worker/**'
+      - 'src/main/**'
+      - 'src/test/**'
+      - 'pom.xml'
       - 'vendor/debezium-connector-kingbase-1.9.7.Final.jar'
 permissions:
   contents: read
@@ -108,6 +112,8 @@ jobs:
             test -f "$f" || continue
             n="$(basename "$(dirname "$f")")-$(basename "$f")"
             sed -E 's/DspCi_Only9_2026!|ephemeral-test-password/[redacted]/g' "$f" > "target/kingbase-ci-diagnostics/$n"
+            # The first producer failure is often far above the final Flink restart stack.
+            grep -m 30 -E 'Producer failure|Caused by:|Direct Debezium capture worker failed|Exception in thread' "target/kingbase-ci-diagnostics/$n" || true
             tail -n 120 "target/kingbase-ci-diagnostics/$n"
           done
       - name: Remove test-only containers and vendor files
