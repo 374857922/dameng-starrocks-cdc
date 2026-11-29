@@ -239,8 +239,12 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             try (var writer = Files.newBufferedWriter(config, StandardCharsets.UTF_8)) {
                 properties.store(writer, null);
             }
-            Process process = new ProcessBuilder(worker.command(config))
-                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            var builder = new ProcessBuilder(worker.command(config))
+                    .redirectError(ProcessBuilder.Redirect.INHERIT);
+            // Bootstrap and platform encryption secrets are not needed by this child process.
+            builder.environment().remove("CDC_ADMIN_INITIAL_PASSWORD");
+            builder.environment().remove("CDC_MASTER_KEY");
+            Process process = builder.start();
             session = new DirectCaptureSession(process, kingbase, 512, 16 * 1024 * 1024);
         }
 

@@ -53,7 +53,7 @@ import java.util.concurrent.TimeUnit;
  *   <li><b>内存环形日志采集：</b>通过 {@link #installLog4jRingBuffer()} 动态挂载 Log4j2 Appender，
  *       捕获 {@code com.dm8.cdc} / {@code org.apache.flink.cdc} / {@code com.starrocks} 核心日志（最多保留 500 条），供 Web 端实时刷新排查。
  *   <li><b>同步位点持久化：</b>内置 MiniCluster 作业把检查点写入 {@code <数据目录>/checkpoints/<任务ID>}，
- *       取消或失败后保留；下次启动从最新完成的检查点恢复。源、目标、同步表、路由或转换配置变化时丢弃旧位点。
+ *       取消或失败后保留；下次启动从最新完成的检查点恢复。源、目标、同步表、路由或转换配置变化时保留旧位点并拒绝不兼容恢复。
  *       远程 Flink 集群的检查点与恢复不由控制台托管。
  * </ul>
  */
@@ -74,6 +74,42 @@ public class TaskRunnerService {
     private final PlatformStore store;
     private final DiagnosticService diagnosticService;
     private final Path checkpointRoot;
+    private final SharedCheckpointStorage sharedCheckpoints;
+    private WorkerDispatch workers;
+    private volatile boolean closing;
+    public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
+    public boolean workerPinned(String taskId){return workers!=null&&workers.pinned(taskId);}
+    String sharedStorageIdentity(){return sharedCheckpoints==null?"":sharedCheckpoints.identity();}
+    synchronized SharedCheckpointStorage.TransferProof exportTransfer(String taskId,String fingerprint)throws IOException{
+        if(sharedCheckpoints==null||!transferStopped(taskId))throw new IllegalStateException("Source must be stopped with shared checkpoints");
+        var task=store.findTask(taskId);
+        if(task==null||!task.postgresFencing)throw new IllegalStateException("Only fenced PostgreSQL tasks can transfer");
+        var src=store.findDataSource(task.sourceId);var sink=store.findDataSource(task.sinkId);
+        if(src==null||sink==null||!fingerprint.equals(positionFingerprint(task,src,sink)))throw new IllegalStateException("Task fingerprint changed");
+        return sharedCheckpoints.exportTransfer(taskId,checkpointDirectory(taskId),fingerprint);
+    }
+    synchronized void verifyTransfer(String taskId,String fingerprint,SharedCheckpointStorage.TransferProof proof)throws IOException{
+        if(sharedCheckpoints==null||!transferStopped(taskId)||sharedPositionBound(taskId))throw new IllegalStateException("Destination is not fresh");
+        sharedCheckpoints.verifyTransfer(taskId,checkpointDirectory(taskId),fingerprint,proof);
+    }
+    synchronized void adoptTransfer(String taskId,String fingerprint,SharedCheckpointStorage.TransferProof proof)throws IOException{
+        if(sharedCheckpoints==null||!transferStopped(taskId))throw new IllegalStateException("Destination must be stopped with shared storage");
+        sharedCheckpoints.adoptTransfer(taskId,checkpointDirectory(taskId),fingerprint,proof);
+    }
+    private boolean transferStopped(String id){
+        var rt=runningTasks.get(id);
+        if(rt==null)return true;
+        getRuntimeStatus(id);
+        return rt.launcherFinished&&!isActive(rt.status)&&(rt.jobClient==null||rt.flinkStatus!=null&&rt.flinkStatus.isGloballyTerminalState())
+                &&(rt.lease==null||!"HELD".equals(rt.lease.state()));
+    }
+    public boolean sharedPositionBound(String taskId){return Files.exists(checkpointDirectory(taskId).resolve(SharedCheckpointStorage.BINDING));}
+    public synchronized void requirePlacementChangeAllowed(PlatformModels.SyncTaskConfig task){
+        if(task.id==null||task.id.isBlank())return;
+        if(isActive(String.valueOf(getRuntimeStatus(task.id).get("status"))))throw new IllegalStateException("请先确认任务停止再编辑");
+        if(workerPinned(task.id)&&(!"AUTO".equals(task.workerNode)&&!workers.pinnedNode(task.id).equals(task.workerNode)
+                ||remoteCluster(task)!=null))throw new IllegalStateException("任务检查点已绑定原 Worker，禁止直接迁移");
+    }
     private final Map<String, RunningTask> runningTasks = new ConcurrentHashMap<>();
     private final Deque<String> globalLogs = new ArrayDeque<>(MAX_GLOBAL_LOGS);
 
@@ -85,6 +121,9 @@ public class TaskRunnerService {
         public volatile long startedAt;
         public volatile String errorMessage;
         public volatile JobClient jobClient;
+        public volatile boolean launcherFinished;
+        public boolean embedded=true;
+        public volatile PostgresLeaseSession lease;
         /** 防止任务处于 STARTING 阶段被用户停止时发生启停竞态导致孤儿作业 */
         public final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -108,9 +147,13 @@ public class TaskRunnerService {
     }
 
     public TaskRunnerService(PlatformStore store, DiagnosticService diagnosticService, Path checkpointRoot) {
+        this(store,diagnosticService,checkpointRoot,SharedCheckpointStorage.fromEnvironment());
+    }
+    TaskRunnerService(PlatformStore store,DiagnosticService diagnosticService,Path checkpointRoot,SharedCheckpointStorage shared){
         this.store = store;
         this.diagnosticService = diagnosticService;
         this.checkpointRoot = checkpointRoot.toAbsolutePath().normalize();
+        this.sharedCheckpoints=shared;
         installLog4jRingBuffer();
     }
 
@@ -165,11 +208,23 @@ public class TaskRunnerService {
         }
     }
 
+    public synchronized Map<String,Object> migrateTask(String taskId,String destination)throws IOException{
+        if(closing||workers==null||!workerPinned(taskId))throw new IllegalStateException("Task is not on a managed worker");
+        var task=store.findTask(taskId);
+        if(task==null||!task.postgresFencing||!"AUTO".equals(task.workerNode)||remoteCluster(task)!=null)
+            throw new IllegalStateException("Migration requires fenced PostgreSQL task with AUTO worker placement");
+        var src=store.findDataSource(task.sourceId);var sink=store.findDataSource(task.sinkId);
+        if(src==null||sink==null||!"postgres".equalsIgnoreCase(sink.type))throw new IllegalStateException("Missing PostgreSQL task endpoints");
+        return workers.migrate(taskId,destination,positionFingerprint(task,src,sink));
+    }
     public synchronized Map<String, Object> startTask(String taskId) throws Exception {
+        if(closing)throw new IllegalStateException("Runtime is shutting down");
+        checkpointDirectory(taskId);
         PlatformModels.SyncTaskConfig task = store.findTask(taskId);
         if (task == null) {
             throw new IllegalArgumentException("任务不存在: " + taskId);
         }
+        if(workers!=null&&workers.remoteGuarded(taskId))throw new IllegalStateException("远程作业尚未确认终止，禁止重复启动；请检查 Flink 集群");
         RunningTask existing = runningTasks.get(taskId);
         if (existing != null && isActive(existing.status)) {
             throw new IllegalStateException("任务正在运行中");
@@ -182,6 +237,16 @@ public class TaskRunnerService {
         }
         if (task.tables == null || task.tables.isEmpty()) {
             throw new IllegalArgumentException("请至少选择一张需要同步的源表");
+        }
+
+        if (workerPinned(taskId) || task.workerNode != null && !task.workerNode.isBlank()) {
+            if (workers==null || task.workerNode==null || task.workerNode.isBlank() || remoteCluster(task)!=null)
+                throw new IllegalStateException("Worker assignment cannot be changed to local/remote mode; retain checkpoint ownership");
+            if (!workerPinned(taskId) && (Files.exists(checkpointDirectory(taskId).resolve(FINGERPRINT_FILE))||Files.exists(checkpointDirectory(taskId).resolve(SharedCheckpointStorage.BINDING))))
+                throw new IllegalStateException("Local checkpoint history exists; migration requires explicit reset and reconciliation");
+            if ("tidb".equalsIgnoreCase(src.type) && !ConnectorTypes.isTiDbCdc(src))
+                throw new IllegalArgumentException("TiDB handoff is not yet supported on independent workers");
+            return workers.start(task,src,sink);
         }
 
         boolean tiDbSource = "tidb".equalsIgnoreCase(src.type) && !ConnectorTypes.isTiDbCdc(src);
@@ -217,6 +282,8 @@ public class TaskRunnerService {
         }
 
         DiagnosticService.ReplicationEndpoint remote = remoteCluster(task);
+        if(remote!=null&&(Files.exists(checkpointDirectory(taskId).resolve(FINGERPRINT_FILE))||Files.exists(checkpointDirectory(taskId).resolve(SharedCheckpointStorage.BINDING))))
+            throw new IllegalStateException("Local checkpoint history exists; remote migration requires explicit reset and reconciliation");
         if ("debezium".equals(src.captureEngine) || "kingbase".equalsIgnoreCase(src.type)) {
             if (task.parallelism != 1 || remote != null) {
                 throw new IllegalArgumentException("Debezium 直连任务仅支持内置 Flink，且并行度须为 1");
@@ -226,10 +293,10 @@ public class TaskRunnerService {
             }
         }
         SourceConnectorManager.validateInstalled(src);
-        String executionYaml = PipelineYamlBuilder.buildYaml(src, sink, task, false, handoffKafka);
+        String rawYaml = PipelineYamlBuilder.buildYaml(src, sink, task, false, handoffKafka);
 
         // TiDB handoff requires preloaded target tables. Kafka has no JDBC namespace.
-        if (!tiDbSource && !ConnectorTypes.NON_JDBC_SINKS.contains(sink.type)
+        if (!task.postgresFencing && !tiDbSource && !ConnectorTypes.NON_JDBC_SINKS.contains(sink.type)
                 && task.targetDatabase != null && !task.targetDatabase.isBlank()) {
             diagnosticService.createTargetNamespace(sink, task.targetDatabase);
         }
@@ -242,28 +309,39 @@ public class TaskRunnerService {
 
         org.apache.flink.configuration.Configuration flinkCfg = FlinkRecovery.jobConfiguration();
         flinkCfg.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, task.parallelism * 2)));
-        boolean positionDiscarded = false;
-        Optional<FlinkRecovery.RetainedCheckpoint> resume = Optional.empty();
+        Optional<SharedCheckpointStorage.Checkpoint> resume = Optional.empty();
         if (remote != null) {
             flinkCfg.setString("rest.address", remote.host());
             flinkCfg.setString("rest.port", String.valueOf(remote.port()));
         } else {
             Path checkpointDir = checkpointDirectory(taskId);
             String fingerprint = positionFingerprint(task, src, sink);
-            positionDiscarded = discardIfStale(checkpointDir, fingerprint);
-            resume = FlinkRecovery.enableRetainedCheckpoints(flinkCfg, checkpointDir);
-            Files.writeString(checkpointDir.resolve(FINGERPRINT_FILE), fingerprint, StandardCharsets.UTF_8);
+            if(sharedCheckpoints!=null){
+                resume=sharedCheckpoints.prepare(flinkCfg,taskId,checkpointDir,fingerprint);
+            }else{
+                SharedCheckpointStorage.requireLocal(checkpointDir);
+                requireCompatiblePosition(checkpointDir, fingerprint);
+                resume = FlinkRecovery.enableRetainedCheckpoints(flinkCfg, checkpointDir)
+                    .map(c->new SharedCheckpointStorage.Checkpoint(c.id(),c.directory().toUri().toString(),c.completedAt()));
+                Files.writeString(checkpointDir.resolve(FINGERPRINT_FILE), fingerprint, StandardCharsets.UTF_8);
+            }
         }
 
+        if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,"PENDING");
         RunningTask rt = new RunningTask(taskId);
+        rt.embedded=remote==null;
+        if(task.postgresFencing){
+            rt.lease=PostgresLeaseSession.open(sink,taskId,()->{
+                synchronized(rt){if(!isActive(rt.status))return;rt.cancelRequested.set(true);rt.status="STOPPING";rt.errorMessage="PostgreSQL lease lost; execution cancellation requested";}
+                JobClient client=rt.jobClient;if(client!=null)client.cancel();
+            });
+        }
+        final String executionYaml=rt.lease==null?rawYaml:rawYaml.replace("  sink.postgres-fence: MANAGED_LEASE_REQUIRED\n","  sink.postgres-fence: "+rt.lease.fence().encode()+"\n");
         runningTasks.put(taskId, rt);
         if (remote != null) {
             rt.appendLog("[WARN] 远程 Flink 集群的检查点保留与恢复不由控制台托管，停止后再次启动按启动模式 "
                     + task.startupMode + " 重新开始");
         } else {
-            if (positionDiscarded) {
-                rt.appendLog("[INFO] 源、目标、同步表、路由或转换配置已变化，已丢弃旧同步位点");
-            }
             rt.appendLog(resume.map(c -> "[INFO] 从检查点 #" + c.id() + "（" + TIME_FMT.format(
                             Instant.ofEpochMilli(c.completedAt())) + " 完成）恢复同步位点")
                     .orElse("[INFO] 没有可恢复的检查点，按启动模式 " + task.startupMode + " 全新启动"));
@@ -275,6 +353,7 @@ public class TaskRunnerService {
                 () -> {
                     try {
                         if (rt.cancelRequested.get()) {
+                            clearUnsubmittedRemote(taskId,remote);
                             rt.status = "STOPPED";
                             rt.appendLog("[INFO] 作业在提交前已被用户取消");
                             return;
@@ -293,6 +372,7 @@ public class TaskRunnerService {
 
                         composer.compose(pipelineDef);
                         if (rt.cancelRequested.get()) {
+                            clearUnsubmittedRemote(taskId,remote);
                             rt.status = "STOPPED";
                             rt.appendLog("[INFO] 作业在启动前已被用户取消");
                             return;
@@ -300,6 +380,7 @@ public class TaskRunnerService {
                         JobClient client = composer.getEnv().executeAsync(task.name);
                         rt.flinkJobId = client.getJobID().toHexString();
                         rt.jobClient = client;
+                        if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,rt.flinkJobId);
                         // Register before honouring a concurrent stop so the job always reaches a terminal status.
                         client.getJobExecutionResult()
                                 .whenComplete((res, err) -> recordCompletion(rt, task.name, positionManaged, err));
@@ -316,7 +397,10 @@ public class TaskRunnerService {
                         LOG.info("Task {} started with Flink JobID {}", task.name, rt.flinkJobId);
                     } catch (Throwable e) {
                         synchronized (rt) {
-                            if (rt.cancelRequested.get() && rt.jobClient == null) {
+                            if(remote!=null&&workers!=null&&workers.remoteGuarded(taskId)){
+                                rt.status="UNKNOWN";
+                                rt.errorMessage="远程提交结果未知，必须确认 Flink 作业状态";
+                            } else if (rt.cancelRequested.get() && rt.jobClient == null) {
                                 rt.status = "STOPPED";
                                 rt.appendLog("[INFO] 作业在提交过程中已被用户取消: " + e.getMessage());
                             } else {
@@ -326,17 +410,30 @@ public class TaskRunnerService {
                             }
                         }
                         LOG.error("Failed to start task {}", task.name, e);
-                    }
+                    } finally {rt.launcherFinished=true;if(rt.lease!=null&&(rt.jobClient==null||!isActive(rt.status)))rt.lease.close();}
                 },
                 "task-launcher-" + taskId);
         launcher.setDaemon(true);
-        launcher.start();
+        try{launcher.start();}catch(RuntimeException|Error e){if(rt.lease!=null)rt.lease.close();rt.launcherFinished=true;rt.status="FAILED";throw e;}
 
         return getRuntimeStatus(taskId);
     }
 
+    private void clearUnsubmittedRemote(String taskId,DiagnosticService.ReplicationEndpoint remote) throws IOException{
+        if(remote!=null&&workers!=null)workers.clearRemote(taskId);
+    }
+
     private void recordCompletion(RunningTask rt, String taskName, boolean positionManaged, Throwable error) {
+        if(rt.lease!=null)rt.lease.close();
         synchronized (rt) {
+            if(!positionManaged&&workers!=null&&workers.remoteGuarded(rt.taskId)){
+                // A failed remote client future is not proof the remote job stopped.
+                if(error==null){
+                    try{if(workers.clearRemoteIfJob(rt.taskId,rt.flinkJobId)){rt.flinkStatus=JobStatus.FINISHED;rt.status="FINISHED";}}
+                    catch(IOException e){rt.status="UNKNOWN";}
+                }else{rt.status="UNKNOWN";rt.errorMessage="远程作业结果未确认，请检查 Flink 集群";}
+                return;
+            }
             if (error == null) {
                 rt.flinkStatus = JobStatus.FINISHED;
                 rt.status = "FINISHED";
@@ -386,7 +483,9 @@ public class TaskRunnerService {
     }
 
     public synchronized Map<String, Object> stopTask(String taskId) {
+        if(workerPinned(taskId))return workers.stop(taskId);
         RunningTask rt = runningTasks.get(taskId);
+        if(rt==null&&workers!=null&&workers.remoteGuarded(taskId))return getRuntimeStatus(taskId);
         if (rt == null) {
             return getRuntimeStatus(taskId);
         }
@@ -413,7 +512,7 @@ public class TaskRunnerService {
     /** 停止任务并从内存运行态注册表中彻底移除（任务删除时调用，避免内存泄漏）。 */
     public synchronized void removeTask(String taskId) {
         String status = String.valueOf(stopTask(taskId).get("status"));
-        if ("STOPPING".equals(status)) {
+        if (isActive(status)) {
             throw new IllegalStateException("请等待作业停止后再删除任务");
         }
         runningTasks.remove(taskId);
@@ -425,7 +524,7 @@ public class TaskRunnerService {
             return false;
         }
         return switch (status) {
-            case "STARTING", "RUNNING", "RESTARTING", "STOPPING", "FAILING" -> true;
+            case "STARTING", "RUNNING", "RESTARTING", "STOPPING", "FAILING", "UNKNOWN" -> true;
             default -> false;
         };
     }
@@ -455,51 +554,51 @@ public class TaskRunnerService {
         }
         incoming.remoteFlinkCluster = requested;
         remoteCluster(incoming);
+        String node=incoming.workerNode==null?"":incoming.workerNode.trim();
+        String old=existing==null||existing.workerNode==null?"":existing.workerNode.trim();
+        if(!node.equals(old)&&!"ADMIN".equalsIgnoreCase(role))throw new SecurityException("仅管理员可配置执行节点");
+        if(!node.isEmpty()&&(!node.matches("[A-Za-z0-9_-]{1,64}")||!requested.isEmpty()))
+            throw new IllegalArgumentException("Worker ID 非法，或同时设置了远程 Flink");
+        incoming.workerNode=node;
+        boolean wasFenced=existing!=null&&existing.postgresFencing;
+        if(incoming.postgresFencing!=wasFenced&&!"ADMIN".equalsIgnoreCase(role))throw new SecurityException("仅管理员可启用 PostgreSQL fencing");
+        if(wasFenced&&!incoming.postgresFencing)throw new IllegalArgumentException("已启用 fencing 的任务不能降级为无隔离执行");
     }
 
     /** 管理员重置同步位点：删除任务的全部保留检查点，下次启动按启动模式重新开始。 */
     public synchronized void discardPosition(String taskId) throws IOException {
+        if(workers!=null&&workers.remoteGuarded(taskId))throw new IllegalStateException("远程作业尚未确认终止");
+        if(workerPinned(taskId)){
+            if(!WorkerDispatch.terminal(workers.status(taskId)))throw new IllegalStateException("Worker stop not confirmed");
+            if(!WorkerDispatch.terminal(workers.reset(taskId)))throw new IllegalStateException("Worker reset not confirmed");
+            return;
+        }
         RunningTask rt = runningTasks.get(taskId);
         if (rt != null && isActive(rt.status)) {
             throw new IllegalStateException("请先停止任务再重置同步位点");
         }
+        SharedCheckpointStorage.requireLocal(checkpointDirectory(taskId)); // no automatic deletion of shared state
         FlinkRecovery.deleteRecursively(checkpointDirectory(taskId));
     }
 
-    /**
-     * 任务或数据源保存后调用：已停止任务的保留检查点若不再匹配源、目标、同步表、路由或转换配置，立即丢弃。
-     * 运行中的任务在下次启动时由同一检查完成。
-     */
+    /** Configuration saves must never mutate retained checkpoints. Compatibility is checked on start. */
     public synchronized void reconcilePosition(String taskId) throws IOException {
-        PlatformModels.SyncTaskConfig task = store.findTask(taskId);
-        RunningTask rt = runningTasks.get(taskId);
-        if (task == null || (rt != null && isActive(rt.status))) {
-            return;
-        }
-        PlatformModels.DataSourceConfig src = store.findDataSource(task.sourceId);
-        PlatformModels.DataSourceConfig sink = store.findDataSource(task.sinkId);
-        if (src != null && sink != null) {
-            discardIfStale(checkpointDirectory(taskId), positionFingerprint(task, src, sink));
-        }
+        checkpointDirectory(taskId);
     }
 
     Path checkpointDirectory(String taskId) {
-        if (taskId == null || !taskId.matches("[A-Za-z0-9_-][A-Za-z0-9._-]*")) {
+        if (taskId == null || !taskId.matches("[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")) {
             throw new IllegalArgumentException("非法任务 ID: " + taskId);
         }
         return checkpointRoot.resolve(taskId);
     }
 
-    /** 检查点目录中的位点指纹与当前配置不一致（或缺失）时删除整个目录。 */
-    static boolean discardIfStale(Path checkpointDir, String fingerprint) throws IOException {
-        if (!Files.isDirectory(checkpointDir)) {
-            return false;
+    /** Fail closed without moving checkpoint files (Flink state handles can contain absolute paths). */
+    static void requireCompatiblePosition(Path checkpointDir, String fingerprint) throws IOException {
+        if (Files.isDirectory(checkpointDir) && !fingerprint.equals(readFingerprint(checkpointDir))
+                && FlinkRecovery.newestComplete(checkpointDir).isPresent()) {
+            throw new IllegalStateException("同步配置与保留检查点不匹配。旧位点已保留；请还原配置，或由管理员明确重置位点后重新启动");
         }
-        if (fingerprint.equals(readFingerprint(checkpointDir))) {
-            return false;
-        }
-        FlinkRecovery.deleteRecursively(checkpointDir);
-        return true;
     }
 
     private static String readFingerprint(Path checkpointDir) throws IOException {
@@ -515,6 +614,7 @@ public class TaskRunnerService {
                                       PlatformModels.DataSourceConfig src,
                                       PlatformModels.DataSourceConfig sink) {
         Map<String, Object> identity = new LinkedHashMap<>();
+        if(task.postgresFencing)identity.put("postgresFencing",true);
         identity.put("source", endpointIdentity(src));
         identity.put("sink", endpointIdentity(sink));
         identity.put("tables", task.tables == null ? List.of() : task.tables.stream().sorted().toList());
@@ -557,7 +657,7 @@ public class TaskRunnerService {
         return m;
     }
 
-    /** 任务卡片展示的下次启动位点：恢复的检查点编号与完成时间，或配置变化导致的待丢弃状态。 */
+    /** 任务卡片展示的下次启动位点：恢复的检查点编号与完成时间，或配置变化导致的待人工处理状态。 */
     private Map<String, Object> nextStartPosition(String taskId) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("positionManaged", false);
@@ -566,7 +666,8 @@ public class TaskRunnerService {
         m.put("positionResetPending", false);
         m.put("positionError", null);
         PlatformModels.SyncTaskConfig task = store.findTask(taskId);
-        if (task == null || (task.remoteFlinkCluster != null && !task.remoteFlinkCluster.isBlank())) {
+        if (task == null || (task.remoteFlinkCluster != null && !task.remoteFlinkCluster.isBlank())
+                || task.workerNode!=null&&!task.workerNode.isBlank()) {
             return m;
         }
         m.put("positionManaged", true);
@@ -577,6 +678,14 @@ public class TaskRunnerService {
         }
         try {
             Path dir = checkpointDirectory(taskId);
+            if(sharedCheckpoints!=null){
+                m.put("checkpointBackend","SHARED");
+                var cp=sharedCheckpoints.inspect(taskId,dir,positionFingerprint(task,src,sink));
+                cp.ifPresent(c->{m.put("resumeCheckpointId",c.id());m.put("resumeCheckpointTime",c.completedAt());});
+                return m;
+            }
+            SharedCheckpointStorage.requireLocal(dir);
+            m.put("checkpointBackend","LOCAL");
             Optional<FlinkRecovery.RetainedCheckpoint> newest = FlinkRecovery.newestComplete(dir);
             if (newest.isEmpty()) {
                 return m;
@@ -606,10 +715,29 @@ public class TaskRunnerService {
         };
     }
 
+    public synchronized void confirmRemoteStopped(String taskId,boolean confirmed) throws IOException{
+        if(!confirmed||workers==null||!workers.remoteGuarded(taskId))
+            throw new IllegalStateException("请明确确认远程 Flink 作业已终止");
+        var rt=runningTasks.get(taskId);
+        if(rt!=null&&(!rt.launcherFinished||!"UNKNOWN".equals(getRuntimeStatus(taskId).get("status"))))
+            throw new IllegalStateException("远程提交尚未结束或作业仍可查询，请正常停止");
+        workers.clearRemote(taskId);runningTasks.remove(taskId);
+    }
+
     public Map<String, Object> getRuntimeStatus(String taskId) {
+        if(workerPinned(taskId))return workers.status(taskId);
         RunningTask rt = runningTasks.get(taskId);
         Map<String, Object> m = new LinkedHashMap<>();
         if (rt == null) {
+            if(workers!=null&&workers.remoteGuarded(taskId)){
+                var entry=workers.remoteEntry(taskId);
+                if(entry!=null){
+                    m.put("status","UNKNOWN");m.put("flinkJobId","PENDING".equals(entry.attempt())?null:entry.attempt());
+                    m.put("positionManaged",false);m.put("logs",List.of());
+                    m.put("errorMessage","控制台重启前的远程 Flink 作业尚未确认终止");
+                    m.put("remoteGuarded",true);return m;
+                }
+            }
             m.put("status", "STOPPED");
             m.put("flinkJobId", null);
             m.put("flinkStatus", null);
@@ -621,20 +749,29 @@ public class TaskRunnerService {
             m.putAll(nextStartPosition(taskId));
             return m;
         }
-        if (isActive(rt.status) && rt.jobClient != null) {
+        boolean guarded=workers!=null&&workers.remoteGuarded(taskId);
+        if ((isActive(rt.status)||guarded) && rt.jobClient != null) {
             try {
                 JobStatus status = rt.jobClient.getJobStatus().get(2, TimeUnit.SECONDS);
                 synchronized (rt) {
-                    if (isActive(rt.status)) {
+                    if (isActive(rt.status)||guarded) {
                         rt.flinkStatus = status;
                         String next = platformStatus(status);
-                        if (!rt.cancelRequested.get() || !isActive(next)) rt.status = next;
+                        if(guarded){
+                            if(status==JobStatus.CANCELED||status==JobStatus.FAILED||status==JobStatus.FINISHED){
+                                if(workers.clearRemoteIfJob(taskId,rt.flinkJobId))rt.status=next;
+                            }else if(status==JobStatus.SUSPENDED)rt.status="UNKNOWN";
+                            else if(!rt.cancelRequested.get())rt.status=next;
+                        }else if (!rt.cancelRequested.get() || !isActive(next)) rt.status = next;
                     }
                 }
             } catch (Exception ignored) {
-                // Keep the last known state if Flink cannot be queried.
+                if(guarded)rt.status="UNKNOWN";
             }
         }
+        if(guarded&&workers.remoteGuarded(taskId)&&!isActive(rt.status))rt.status="UNKNOWN";
+        m.put("remoteGuarded",workers!=null&&workers.remoteGuarded(taskId));
+        if(rt.lease!=null){m.put("leaseEpoch",rt.lease.fence().epoch());m.put("leaseState",rt.lease.state());}
         var capture = "RUNNING".equals(rt.status) ? CaptureProgress.forJob(rt.flinkJobId) : null;
         m.put("flinkStatus", rt.flinkStatus == null ? null : rt.flinkStatus.name());
         m.put("capturePhase", capture == null ? null : capture.phase().name());
@@ -648,6 +785,8 @@ public class TaskRunnerService {
         return m;
     }
 
+    public int countActiveLocalExecutions(){return (int)runningTasks.values().stream().filter(rt->isActive(rt.status)).count();}
+
     public int countRunningTasks() {
         int cnt = 0;
         for (RunningTask rt : runningTasks.values()) {
@@ -655,12 +794,22 @@ public class TaskRunnerService {
                 cnt++;
             }
         }
+        if(workers!=null)for(var task:store.listTasks()){
+            if(workerPinned(task.id)&&isActive(String.valueOf(workers.status(task.id).get("status"))))cnt++;
+            else if(workers.remoteGuarded(task.id)&&!runningTasks.containsKey(task.id))cnt++;
+        }
         return cnt;
     }
 
-    public void shutdownAll() {
+    public synchronized void shutdownAll() {
+        closing=true;
         for (String id : new ArrayList<>(runningTasks.keySet())) {
             stopTask(id);
         }
+    }
+
+    /** Keep the process lock if a local writer has not confirmed termination. */
+    public boolean embeddedExecutionsStopped(){
+        return runningTasks.values().stream().noneMatch(rt->rt.embedded&&(!rt.launcherFinished||isActive(rt.status)));
     }
 }

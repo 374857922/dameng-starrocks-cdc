@@ -1,0 +1,20 @@
+services:
+  master:
+    image: ${DSP_IMAGE:-datasyncpilot:0.4.1}
+    command: ["master"]
+    env_file: "${DSP_MASTER_ENV:?set DSP_MASTER_ENV}"
+    environment:
+      CDC_WEB_BIND: "0.0.0.0"
+      CDC_WORKER_NODES_FILE: /etc/datasyncpilot/nodes.json
+    ports: ["127.0.0.1:${DSP_WEB_PORT:-18080}:18080"]
+    volumes:
+      - master-state:/var/lib/datasyncpilot
+      - "${DSP_VENDOR_DIR:?set DSP_VENDOR_DIR}:/opt/datasyncpilot/vendor:ro"
+      - "${DSP_NODES_FILE:?set DSP_NODES_FILE}:/etc/datasyncpilot/nodes.json:ro"
+      - "${DSP_TRUSTSTORE:?set DSP_TRUSTSTORE}:/etc/datasyncpilot/truststore.p12:ro"
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 90s
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  master-state:

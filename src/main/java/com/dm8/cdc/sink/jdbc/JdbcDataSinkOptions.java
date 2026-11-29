@@ -39,6 +39,10 @@ public final class JdbcDataSinkOptions {
                     .defaultValue(200)
                     .withDescription("Number of events to buffer before flushing to JDBC target.");
 
+    public static final ConfigOption<Long> BATCH_BYTES=ConfigOptions.key("sink.batch-max-bytes")
+            .longType().defaultValue(JdbcSinkConfig.DEFAULT_BATCH_BYTES).withDescription("Estimated buffered event bytes per writer; larger valid events flush alone.");
+    public static final ConfigOption<Long> EVENT_BYTES=ConfigOptions.key("sink.event-max-bytes")
+            .longType().defaultValue(JdbcSinkConfig.DEFAULT_EVENT_BYTES).withDescription("Maximum estimated bytes of one event including before and after; reject larger events.");
     public static final ConfigOption<Long> FLUSH_INTERVAL_MS =
             ConfigOptions.key("sink.flush-interval-ms")
                     .longType()
@@ -55,7 +59,16 @@ public final class JdbcDataSinkOptions {
             ConfigOptions.key("sink.dlq-enabled")
                     .booleanType()
                     .defaultValue(false)
-                    .withDescription("Isolate row data errors in local JSON dead letters.");
+                    .withDescription("Quarantine row errors in local JSON and fail the job without skipping the event.");
+
+    public static final ConfigOption<Boolean> ALLOW_KEYLESS =
+            ConfigOptions.key("sink.allow-keyless")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription("Explicitly allow unsafe keyless writes (duplicates or broad deletes on recovery).");
+
+    public static final ConfigOption<String> FENCE = ConfigOptions.key("sink.postgres-fence")
+            .stringType().defaultValue("").withDescription("Internal lease identity: schema/table/task/owner/epoch; requires precreated keyed PostgreSQL target.");
 
     public static final ConfigOption<Boolean> IGNORE_DROP_COLUMN =
             ConfigOptions.key("ignore-drop-column")

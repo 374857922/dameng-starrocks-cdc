@@ -23,8 +23,8 @@ import java.util.Properties;
  *
  * <p>Placeholders only in the before image are stripped and flagged with {@code dm8LobBeforeUnavailable}
  * (the key still identifies the row), with or without lookup. After-image placeholders need
- * {@code CDC_DM_DEBEZIUM_LOB_LOOKUP=true}. When the row is already gone at lookup time a DELETE for it
- * follows later in the stream: an insert is dropped and an update becomes a delete of its before image.
+ * an explicit lookup policy. SCN_LOOKUP reads the committed transaction view, not the intermediate
+ * state of multiple changes to the same row within a transaction. No missing historical row is synthesized.
  */
 final class DamengLobLookup implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(DamengLobLookup.class);
@@ -35,7 +35,56 @@ final class DamengLobLookup implements AutoCloseable {
     private static final String UNAVAILABLE_BYTES = java.util.Base64.getEncoder()
             .encodeToString(UNAVAILABLE.getBytes(java.nio.charset.StandardCharsets.UTF_8));
     private static final java.util.Set<String> MARKERS = java.util.Set.of("OUT_CLOB", "OUT_BLOB", UNAVAILABLE, UNAVAILABLE_BYTES);
-    private final boolean enabled = Boolean.parseBoolean(System.getenv("CDC_DM_DEBEZIUM_LOB_LOOKUP"));
+    enum Policy { STRICT, SCN_LOOKUP, LATEST_LOOKUP }
+
+    private final Policy policy = policy(System.getenv("CDC_DM_DEBEZIUM_LOB_POLICY"),
+            System.getenv("CDC_DM_DEBEZIUM_LOB_LOOKUP"));
+
+    static Policy policy(String configured, String legacy) {
+        if (configured == null || configured.isBlank()) {
+            return Boolean.parseBoolean(legacy) ? Policy.LATEST_LOOKUP : Policy.STRICT;
+        }
+        try {
+            return Policy.valueOf(configured.trim().toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("CDC_DM_DEBEZIUM_LOB_POLICY must be STRICT, SCN_LOOKUP or LATEST_LOOKUP");
+        }
+    }
+
+    /** Only explicit event commit SCN is accepted; connector progress SCN is not an event commit. */
+    static String commitScn(com.fasterxml.jackson.databind.JsonNode source) throws IOException {
+        var node = source.path("commit_scn");
+        if (!(node.isTextual() || node.isIntegralNumber())) {
+            throw new IOException("DM8 LOB flashback requires source.commit_scn");
+        }
+        String value = node.asText();
+        if (!value.matches("[0-9]{1,19}")) {
+            throw new IOException("Invalid DM8 commit SCN");
+        }
+        try {
+            long parsed = Long.parseLong(value);
+            if (parsed <= 0) throw new NumberFormatException();
+            return Long.toString(parsed);
+        } catch (NumberFormatException e) {
+            throw new IOException("Invalid DM8 commit SCN");
+        }
+    }
+
+    static String lookupSql(String owner, String table, List<String> keys, List<String> columns,
+                            String commitScn) {
+        // The SCN literal is canonicalized as a positive signed long, never arbitrary SQL.
+        String flashback = "";
+        if (commitScn != null) {
+            long scn = Long.parseLong(commitScn);
+            if (scn <= 0 || !Long.toString(scn).equals(commitScn)) {
+                throw new IllegalArgumentException("Invalid canonical commit SCN");
+            }
+            flashback = " AS OF SCN " + scn;
+        }
+        String selection = String.join(", ", columns.stream().map(DamengLobLookup::quote).toList());
+        String predicate = String.join(" AND ", keys.stream().map(key -> quote(key) + " = ?").toList());
+        return "SELECT " + selection + " FROM " + quote(owner) + "." + quote(table) + flashback + " WHERE " + predicate;
+    }
     private final Properties properties;
     private final ObjectMapper json;
     private Connection connection;
@@ -80,9 +129,9 @@ final class DamengLobLookup implements AutoCloseable {
             before.entrySet().removeIf(entry -> !isLob(types.get(entry.getKey()), entry.getValue()));
             after.entrySet().removeIf(entry -> !isLob(types.get(entry.getKey()), entry.getValue()));
             if (before.isEmpty() && after.isEmpty()) return encoded;
-            if (!after.isEmpty() && !enabled) {
+            if (!after.isEmpty() && policy == Policy.STRICT) {
                 throw new IOException("DM8 LogMiner returned a LOB placeholder for " + owner + "." + table
-                        + ". Enable CDC_DM_DEBEZIUM_LOB_LOOKUP for latest-row CLOB recovery.");
+                        + ". STRICT policy refuses unavailable LOB data; review CDC_DM_DEBEZIUM_LOB_POLICY.");
             }
             if (!(record.key() instanceof Struct key) || key.schema().fields().isEmpty()) {
                 throw new IOException("DM8 LOB recovery requires a source primary key");
@@ -97,7 +146,11 @@ final class DamengLobLookup implements AutoCloseable {
             if (!after.isEmpty()) {
                 Struct row = ((Struct) record.value()).getStruct("after");
                 var afterImage = (ObjectNode) payload.get("after");
-                if (!readAfter(owner, table, keys, row, afterImage, new ArrayList<>(after.keySet()))) {
+                String scn = policy == Policy.SCN_LOOKUP ? commitScn(source) : null;
+                if (!readAfter(owner, table, keys, row, afterImage, new ArrayList<>(after.keySet()), scn)) {
+                    if (policy == Policy.SCN_LOOKUP) {
+                        throw new IOException("DM8 LOB flashback row not visible at commit SCN; refusing to advance offset");
+                    }
                     if ("c".equals(operation)) {
                         LOG.warn("DM8 LOB lookup found no row for {}.{} key {}; skipping the insert, a later delete removes it",
                                 owner, table, key);
@@ -126,12 +179,10 @@ final class DamengLobLookup implements AutoCloseable {
         }
     }
 
-    /** Fills the after image from the current row; false when the row no longer exists. */
+    /** Fills the after image from the requested view; false when the row is not visible. */
     private boolean readAfter(String owner, String table, List<String> keys, Struct row,
-                              ObjectNode after, List<String> columns) throws IOException, SQLException {
-        String selection = String.join(", ", columns.stream().map(DamengLobLookup::quote).toList());
-        String predicate = String.join(" AND ", keys.stream().map(key -> quote(key) + " = ?").toList());
-        String sql = "SELECT " + selection + " FROM " + quote(owner) + "." + quote(table) + " WHERE " + predicate;
+                              ObjectNode after, List<String> columns, String scn) throws IOException, SQLException {
+        String sql = lookupSql(owner, table, keys, columns, scn);
         try (var statement = connection.prepareStatement(sql)) {
             statement.setQueryTimeout(30);
             for (int i = 0; i < keys.size(); i++) {

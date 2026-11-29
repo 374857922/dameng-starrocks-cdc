@@ -47,6 +47,8 @@ public final class PlatformModels {
         public Map<String, String> customMappings = new LinkedHashMap<>();
         public Map<String, Map<String, String>> tableColumns = new LinkedHashMap<>();
         public boolean dlqEnabled;
+        public boolean postgresFencing; // opt-in managed PostgreSQL lease, fixed schema only
+        public boolean allowKeyless; // explicit opt-in; duplicates and broad deletes are possible
         public String startupMode = "initial"; // initial, latest-offset, specific-offset
         public long specificScn = -1L;
         public long pollIntervalMs = 1000L;
@@ -60,6 +62,8 @@ public final class PlatformModels {
         public long snapshotChunkSleepMs = 0L;
         /** 通用 JDBC 目标库每批提交条数（默认 1000，省厅大并发建议 1000~2000 减少 COMMIT 刷盘） */
         public int sinkBatchSize = 1000;
+        public int sinkBatchMaxMiB = 8;
+        public int sinkEventMaxMiB = 32;
         /** 通用 JDBC 目标库是否自动建表（省厅已提前建好 LIST 分区表时建议关闭） */
         public boolean autoCreateTable = true;
         /** 通用 JDBC 安全演进模式：自动拦截 DROP COLUMN，防止单地市删列破坏全省汇总表 */
@@ -81,6 +85,7 @@ public final class PlatformModels {
         /** 选表时采集的源表主键映射（SCHEMA.TABLE -> 主键列清单），用于自动生成联合主键 */
         public Map<String, List<String>> tablePrimaryKeys = new LinkedHashMap<>();
         public String remoteFlinkCluster = ""; // blank = built-in MiniCluster
+        public String workerNode = ""; // blank = local/direct remote; AUTO or configured worker ID
         public com.dm8.cdc.tidb.TiDbHandoff.State tiDbHandoff;
         public String generatedYaml;
         public long createdAt;

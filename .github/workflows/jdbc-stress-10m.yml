@@ -1,0 +1,138 @@
+name: DataSyncPilot 10M stress
+
+on:
+  push:
+    branches: [feature/datasyncpilot-stability-ci]
+    paths:
+      - '.github/workflows/jdbc-stress-10m.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stress-10m-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  stress:
+    name: 10M stress / ${{ matrix.dialect }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dialect: mysql
+            image: mysql:8.4
+            port: 3306:3306
+            url: jdbc:mysql://127.0.0.1:3306/dsp_it?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=UTF-8
+            namespace: dsp_it
+            health: --health-cmd="mysqladmin ping -h 127.0.0.1 --silent" --health-interval=10s --health-timeout=5s --health-retries=20
+          - dialect: postgres
+            image: postgres:16
+            port: 5432:5432
+            url: jdbc:postgresql://127.0.0.1:5432/dsp_it
+            namespace: public
+            health: --health-cmd="pg_isready -U dsp_it -d dsp_it" --health-interval=10s --health-timeout=5s --health-retries=20
+    services:
+      database:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: ephemeral-root-password
+          MYSQL_DATABASE: dsp_it
+          MYSQL_USER: dsp_it
+          MYSQL_PASSWORD: ephemeral-test-password
+          POSTGRES_DB: dsp_it
+          POSTGRES_USER: dsp_it
+          POSTGRES_PASSWORD: ephemeral-test-password
+        ports:
+          - ${{ matrix.port }}
+        options: ${{ matrix.health }}
+    env:
+      CDC_IT_ALLOW_DDL: "YES"
+      CDC_IT_DIALECT: ${{ matrix.dialect }}
+      CDC_IT_URL: ${{ matrix.url }}
+      CDC_IT_NAMESPACE: ${{ matrix.namespace }}
+      CDC_IT_USER: dsp_it
+      CDC_IT_PASSWORD: ephemeral-test-password
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            capture-worker/pom.xml
+      - name: Check runner capacity before loading ten million rows
+        shell: bash
+        run: |
+          df -h
+          free -m
+          docker system df
+          avail=$(df -Pk . | awk 'NR==2 {print $4}')
+          test "$avail" -ge 12582912 || { echo "Need at least 12 GiB free workspace disk"; exit 1; }
+      - name: Run concurrent JDBC stress with bounded heap
+        env:
+          CDC_STRESS_ROWS: '10000000'
+          CDC_STRESS_WRITERS: '4'
+          CDC_STRESS_SOAK_SECONDS: '300'
+        run: mvn -B -ntp -Pjdbc-stress -DskipTests=false verify
+      - name: Print stress metrics even when a scenario fails
+        if: always()
+        shell: bash
+        run: |
+          if test -f target/stress-report.json; then
+            cat target/stress-report.json
+          else
+            echo 'Stress report unavailable'
+          fi
+      - name: Require stress results
+        env:
+          EXPECTED_STRESS_ROWS: '10000000'
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          reports=list(Path('target/failsafe-reports').glob('TEST-*JdbcStressIT.xml'))
+          assert len(reports)==1, reports
+          r=ET.parse(reports[0]).getroot()
+          assert int(r.attrib['tests'])>=4 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
+          import json,os
+          report=json.loads(Path('target/stress-report.json').read_text())
+          assert report['rows']==int(os.environ.get('EXPECTED_STRESS_ROWS','10000000'))
+          assert report['concurrent']['verifiedRows']==9000000
+          assert report['concurrent']['committedEvents']==12010000
+          assert report['writers']==4 and report['heapMaxBytes']<=600*1024*1024
+          assert report['soak']['seconds']>=300
+          assert all(name in report for name in ('concurrent','largePayload','reconnect','soak'))
+          print(json.dumps(report,indent=2))
+          PY
+      - name: Publish stress metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdbc-stress-10m-${{ matrix.dialect }}
+          path: |
+            target/stress-report.json
+            target/failsafe-reports/TEST-*JdbcStressIT.xml
+          if-no-files-found: warn
+      - name: Collect final disk and container resource diagnostics
+        if: always()
+        run: |
+          df -h
+          docker stats --no-stream || true
+          docker system df || true
+      - name: Publish integration reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdbc-stress-10m-failsafe-${{ matrix.dialect }}
+          path: target/failsafe-reports/
+          if-no-files-found: warn
+          retention-days: 14

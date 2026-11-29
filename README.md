@@ -1,4 +1,4 @@
-# Apache Flink CDC 3.7.0 多源异构实时数据同步平台
+# DataSyncPilot · 多源异构实时数据同步平台
 
 基于最新 **Apache Flink CDC 3.7.0 (`3.7.0-2.2`)** + **Apache Flink 2.2.0** 构建的多源异构实时同步平台，支持 **达梦 8 (DM8)、MySQL、PostgreSQL、SQL Server、人大金仓 KingbaseES (V8/V9)** 互为源库与目标库，以及 **StarRocks** 实时数仓写入，兼具 **标准 SPI 连接器复用性** 与 **可视化 Web 控制台易用性**。
 
@@ -61,7 +61,7 @@ Doris 联调环境需设置 `CDC_ENABLE_DORIS=true` 后启动控制台，配置 
    - 全量一致快照、实时 `INSERT` / `UPDATE` / `DELETE`、自动建表、DDL 加删改列同步与 Checkpoint 断点续传。
    - 打包产物 `target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT-connector.jar` 注册了 `dameng-debezium`、`kingbase-debezium`、`jdbc` 等标准 Flink CDC 3.7.0 SPI 工厂。`dameng` 标识仅为旧配置返回作废报错。
 2. **可视化 Web 管理控制台（`http://localhost:18080`）**：
-   - **用户认证与安全**：PBKDF2 加盐密码哈希 + Bearer Token 鉴权、修改密码、多用户角色管理（默认管理员：`admin` / `Admin@2026`）。
+   - **用户认证与安全**：PBKDF2 加盐密码哈希 + Bearer Token 鉴权、修改密码、多用户角色管理（管理员 `admin`，首次启动必须设置 `CDC_ADMIN_INITIAL_PASSWORD`，至少 12 位）。
    - **登录防护**：同一账号在同一来源 IP 5 分钟内连续失败 5 次，锁定该账号在该 IP 的登录 5 分钟，其他 IP 仍可登录；同一 IP 5 分钟内累计失败 20 次（不区分账号）锁定该 IP 5 分钟。验证码按 IP 限制为每分钟 30 个、同时有效 5 个，全局有效验证码达到 2000 个时拒绝新请求，不会作废他人的验证码。被限流时接口返回 HTTP 429。来源 IP 取 TCP 直连地址，经反向代理部署时所有请求共用代理 IP 的配额。
    - **全库种 CDC/Binlog 参数体检**：一键体检达梦 `ARCH_MODE`/`RLOG_APPEND_LOGIC`/`DBMS_LOGMNR`、MySQL `log_bin`/`binlog_format=ROW`、PostgreSQL & 人大金仓 `wal_level=logical`/`max_replication_slots`、SQL Server `is_cdc_enabled`/Agent、StarRocks FE/BE 及 `8030 -> 127.0.0.1` 重定向陷阱，并给出精确修复 SQL。
    - **动态选表 & 任意源→目标配置**：在线拉取源库表与主键信息、自由选择目标库与 Schema、实时预览/导出标准 Flink CDC 3.7.0 YAML、一键启停与目标表实时数据核验。
@@ -73,16 +73,29 @@ Doris 联调环境需设置 `CDC_ENABLE_DORIS=true` 后启动控制台，配置 
 ```powershell
 # 1. 复制并填写示例连接配置，再编译打包
 if (!(Test-Path config\dameng-to-starrocks.yaml)) { Copy-Item config\dameng-to-starrocks.example.yaml config\dameng-to-starrocks.yaml }
-mvn -DskipTests package
+mvn -B -ntp clean verify
 
-# 2. 启动可视化 Web 管理控制台（默认 http://localhost:18080）
+# 2. 首次初始化：安全地提供独立强密码（不要将密码提交到 Git）
+$env:CDC_ADMIN_INITIAL_PASSWORD = [System.Net.NetworkCredential]::new('', (Read-Host '初始管理员密码' -AsSecureString)).Password
 .\start-web.bat
+# 启动后可从父 shell 清除初始化环境变量
+Remove-Item Env:CDC_ADMIN_INITIAL_PASSWORD -ErrorAction SilentlyContinue
 
 # 3. 命令行 YAML 模式启动（第二个参数可选，为检查点目录，默认 data\cli-checkpoints\<YAML 文件名>）
 .\run-yaml.bat config\dameng-to-starrocks.yaml
 ```
 
 本仓库忽略本机连接配置、Maven 私服设置、运行数据和构建输出。首次运行前请复制示例 YAML 并填写源库与目标库连接信息。
+
+## V0.2 部署与兼容性说明
+
+- 产品名为 DataSyncPilot；为兼容既有脚本与 Flink SPI，暂时保留 Maven artifactId、Java 包名和 connector type。
+- 新数据目录拒绝使用固定默认密码；已有用户及数据源凭据不重置。旧版默认密码仍在使用时，必须先通过本机控制台修改，再开放网络监听；反向代理也必须在密码修改后启用。
+- 默认监听 127.0.0.1。需要跨主机访问时显式设置 `CDC_WEB_BIND`，并在可信反向代理配置 HTTPS、访问控制及请求限制。
+- `CDC_CAPTURE_WORKER_HEAP_MB` 默认 1024，允许 256–32768；按 Worker 数量配置机器容量。Debezium 队列额外配置 64 MiB 字节预算，不能替代整进程 RSS 限制或大字段真实压测。
+- 保留检查点不因保存任务配置而删除；启动发现不兼容时拒绝恢复，用户必须还原配置，或由管理员明确重置位点。旧作业文件也不自动移除；监控磁盘容量，确认不再被任何恢复状态引用后再做离线清理。
+- JDBC 仍是至少一次/同序幂等语义；默认禁止无主键表。新增 LOB SCN 实验模式、死信隔离停止及禁止无序历史重放。逐事件历史一致性和自动有序死信补偿仍需专项验收。
+- CI 使用公开 Maven 依赖运行 Java 17 构建和单元测试；不把 RestCloud vendor JAR、数据库密码、私服配置上传为构建产物。真实 DM8/Kingbase 等数据库联调仍需授权测试环境。
 
 ## OceanBase 源联调
 
@@ -151,7 +164,7 @@ source:
 
 全量快照通过 JDBC 读取 CLOB。RestCloud 连接器在 `lob.enabled=false` 时只返回达梦驱动对象内部已加载的部分，行外 CLOB 会被写成空串且不报错。采集进程在内存中修补连接器的 `DMValueConverters`，让快照中的 CLOB 总是完整读取；增量仍保持 `lob.enabled=false`，行外 CLOB 走上文的占位符与回查逻辑。
 
-如目标只需要同步最新状态，可在启动控制台或同步应用时设置 `CDC_DM_DEBEZIUM_LOB_LOOKUP=true`。采集进程使用源连接和主键回查 CLOB/TEXT 正文，每条事件最多回查 4,194,304 个 Java 字符单元。前镜像中缺失的 LOB 正文不会回查，主键保留。回查时源行已不存在，说明流中后面还有它的 DELETE：插入事件直接丢弃，更新事件改为按前镜像删除目标行，采集日志以 WARN 记录表名和主键。超过回查上限或遇到二进制 LOB 后镜像占位符时，任务报错并保留失败批次的位点。
+设置 `CDC_DM_DEBEZIUM_LOB_POLICY` 选择策略：`STRICT`（默认）拒绝不完整后镜像；`SCN_LOOKUP`（实验）要求事件 `source.commit_scn` 为正整数，按 `AS OF SCN` 读取事务提交时的 CLOB，查询失败、位点缺失或行不存在时停止，绝不回退至最新值。须实测 RestCloud 事件的提交 SCN 语义、闪回保留窗口、同一事务多次修改以及跨 DDL；不能用于逐版本审计。`LATEST_LOOKUP` 仅读取最新状态；未指定新策略时，旧开关 `CDC_DM_DEBEZIUM_LOB_LOOKUP=true` 仍选择此模式。采集进程使用源连接和主键回查 CLOB/TEXT 正文，每条事件最多回查 4,194,304 个 Java 字符单元。前镜像中缺失的 LOB 正文不会回查，主键保留。回查时源行已不存在，说明流中后面还有它的 DELETE：插入事件直接丢弃，更新事件改为按前镜像删除目标行，采集日志以 WARN 记录表名和主键。超过回查上限或遇到二进制 LOB 后镜像占位符时，任务报错并保留失败批次的位点。
 
 回查只能读取查询时可见的正文。并发更新和重放时，它可能读到更新版本，与同一事件中的其他字段属于不同提交。逐版本审计应保持回查关闭。达梦的实例级 `LOGMNR_PARSE_LOB` 可让 LogMiner 挖掘行外大字段逻辑日志，仍需采集器按事务组装日志片段。参见[达梦 DBMS_LOGMNR 文档](https://eco.dameng.com/document/dm/zh-cn/pm/dbms_logmnr-package)。
 
@@ -159,7 +172,7 @@ StarRocks 自动建表使用的 `VARCHAR(1048576)` 按 UTF-8 字节计量。控�
 
 ### Debezium 采集进程
 
-- 达梦采集进程连续输出批次，不等待检查点。每个检查点保存屏障之前最后一个完整批次的位点，恢复后从该位点重放，语义为至少一次。管道和读取队列（512 帧、16 MiB）满时采集进程阻塞，内存占用有上限。金仓要在检查点完成后确认复制槽，因此仍逐批等待检查点。每批最多 4096 条（`max.batch.size`）。
+- 达梦采集进程连续输出批次，不等待检查点。每个检查点保存屏障之前最后一个完整批次的位点，恢复后从该位点重放，语义为至少一次。管道和读取队列（512 帧、16 MiB）满时采集进程阻塞；采集 JVM 堆限制与 Debezium 队列字节限制独立生效。金仓要在检查点完成后确认复制槽，因此仍逐批等待检查点。每批最多 4096 条（`max.batch.size`）。
 - 采集进程读入 `connector.properties`（含数据库密码）和 `restore.json` 后立即删除这两个文件。控制台 JVM 退出时控制管道随之关闭，采集进程立即结束并断开源库连接。采集失败时进程以退出码 1 结束。停止任务时，平台结束采集进程及其子进程。读取器启动时，删除临时目录中存在超过 1 小时、且所属 JVM 已退出的 `dm8-capture-*` 目录。
 - 旧版启动脚本生成的 `target/vendor/dm-debezium/`、`target/vendor/restcloud-debezium/` 目录已不再使用，可以删除。
 - 表结构历史随每个检查点保存。每张表只保留最新的结构记录，重新快照产生的重复记录会被去掉。历史按检查点中实际占用的 UTF-8 字节计量，默认上限 2 MiB（2097152 字节），可用环境变量 `CDC_DM_DEBEZIUM_SCHEMA_HISTORY_MAX_BYTES` 调整，取值应低于 Flink 检查点存储的状态上限（JobManager 存储默认 5 MiB）。超过上限时任务报错，错误信息给出实际字节数和上限。
@@ -183,9 +196,9 @@ StarRocks 自动建表使用的 `VARCHAR(1048576)` 按 UTF-8 字节计量。控�
 
 ### 同步位点保存与恢复
 
-内置 Flink 任务的检查点写入数据目录下的 `checkpoints/<任务ID>`，每个任务保留最近 3 个。停止任务时，平台取消 Flink 作业。作业失败或控制台退出后，已完成的检查点不会删除。下次启动从编号最大的已完成检查点恢复，即 `chk-N/_metadata` 存在且非空的目录。进程被杀时残留的未完成目录会被跳过。恢复后连接器从检查点里的位点继续，启动模式不再生效。任务卡片显示下次启动从哪个检查点恢复及其完成时间，没有检查点时显示按哪种启动模式全新开始。
+内置 Flink 任务的检查点写入数据目录下的 `checkpoints/<任务ID>`，每个作业保留最近 3 个；历史作业目录不自动清理。停止任务时，平台取消 Flink 作业。作业失败或控制台退出后，已完成的检查点不会删除。下次启动按元数据完成时间优先（同时间按编号）选择已完成检查点恢复，即 `chk-N/_metadata` 存在且非空的目录。进程被杀时残留的未完成目录会被跳过。恢复后连接器从检查点里的位点继续，启动模式不再生效。任务卡片显示下次启动从哪个检查点恢复及其完成时间，没有检查点时显示按哪种启动模式全新开始。
 
-修改以下配置后，旧位点在保存时丢弃；任务运行中修改的，在下次启动时丢弃：源或目标数据源的连接地址、库名、类型，同步表，目标库、表名前缀与映射，字段与行过滤转换，主键，来源标识，启动模式，并行度，DDL 演进开关。删除任务也会一并删除位点。修改刷新间隔、批量大小或限速等调优参数时保留位点。管理员可以在已停止任务的卡片上点「重置同步位点」，确认后删除全部检查点，下次启动按启动模式重新开始。重置后，`initial` 会重新做全量快照，`latest-offset` 会跳过停止期间的变更。
+修改以下配置后，旧位点保留；下次启动时若指纹不匹配则拒绝恢复，须还原配置或由管理员明确重置：源或目标数据源的连接地址、库名、类型，同步表，目标库、表名前缀与映射，字段与行过滤转换，主键，来源标识，启动模式，并行度，DDL 演进开关。删除任务也会一并删除位点。修改刷新间隔、批量大小或限速等调优参数时保留位点。管理员可以在已停止任务的卡片上点「重置同步位点」，确认后删除全部检查点，下次启动按启动模式重新开始。重置后，`initial` 会重新做全量快照，`latest-offset` 会跳过停止期间的变更。
 
 作业采用指数退避重启，间隔从 2 秒增至最长 1 分钟，最多重启 10 次。作业稳定运行 1 小时后重启计数清零。超过次数后任务进入「失败」，卡片显示异常链最底层的根因。排除问题后再次启动，任务从最近完成的检查点重放失败批次。
 
@@ -211,18 +224,33 @@ Kingbase/DM 的厂商 1.9.7 插件与同版本运行库一起隔离。官方 3.7
 
 ## 对账、死信与配置运维
 
-- **对账与补数**：在任务卡片点「对账」，选择源表后可用同步字段限定时间范围。对账报告包含范围内行数、每 10,000 个主键的 SHA-256 校验和和前 500 个差异主键。管理员可对缺失或内容不同的主键局部补数。补数前会重读记录，仅执行插入或更新。目标独有记录会保留。当前支持一对一路由、单列数值主键和显式字段映射。通过其他平台或节点运行的作业需要人工协调停写，在运行中对账时差异也可能由同步延迟造成。
+- **对账与补数**：支持一对一路由、显式字段映射、1–4 列数值/字符串物理主键；按统一数值/UTF-8 二进制顺序流式比对，每 10,000 个主键生成 SHA-256 分段校验和，报告缺失、多余、内容差异及前 500 个主键。CLOB/TEXT/BLOB/二进制使用流式字段哈希。MySQL/PostgreSQL 显式二进制字符串排序；其他数据库若实际排序与统一顺序不一致会拒绝，不产生错误报告。管理员确认停写后，提交预览凭据，补数前逐项验证源/目标内容及配置未变化，插入或更新后重读验证；不删除目标多余行。跨库读视图不保证同一时刻，StarRocks 补数可能部分提交，须在独立停写窗口验证。详见 [对账与补数](docs/RECONCILIATION.md)。
+- **数据质量中心 V0.3.1**：在对账窗口设置 15 分钟至 7 天的定时只读检查，可选择全表或按业务时间字段滚动回看窗口。历史摘要持久化至 `data/quality.json`，默认最多 100 条。补数必须提交审批计划，由另一管理员审批，30 分钟内确认停写执行；旧直接补数接口禁用。详情见 [QUALITY_CENTER.md](docs/QUALITY_CENTER.md)。
 - **字段映射与合并路由**：在任务编辑器选择源表并加载字段。取消勾选可剔除字段，填写目标字段名可重命名。源主键必须保留。把多张分表的目标表设为同一个名称即可生成合并路由。汇聚前应保证各分表的目标字段兼容、目标主键全局唯一。
-- **JDBC 死信**：在任务中打开死信选项，或在 JDBC Sink 的 YAML 中设置 `sink.dlq-enabled: true`。确认批次回滚后，写入器会逐条隔离 SQLSTATE 22 数据异常。TaskManager 将记录写到 `CDC_DLQ_DIR` 指定的目录，默认 `data/dlq`。死信保留前后镜像和驱动报错，目录由部署人员控制访问。人工核对目标现状及后续事件后可修正 JSON，用原 JDBC 任务配置重放单条死信。重放要求主键，支持基础标量和二进制字段类型。
+- **JDBC 死信隔离**：启用 `sink.dlq-enabled: true` 后，确认批次回滚才逐条定位 SQLSTATE 22 数据异常。首个失败事件写入 `CDC_DLQ_DIR`（默认 `data/dlq`）并使作业失败，不跳过该事件。新版 JSON v2 保存事故编号、目标及表结构指纹、主键和前后镜像（敏感数据，应保护目录）；不再保存驱动原始报错。修复数据/目标结构后从有效 checkpoint 恢复；仅改源库当前值未必能修复历史事件，无法恢复时需制定受控重新初始化与对账方案。旧版 v1 已跳过的事件不得直接重放，先停掉相关写入任务，使用当前源数据对账补数；现有补数支持一对一路由的数值/字符串联合主键且不删除目标多余行，其他情况人工核验。
 - **操作审计**：管理员在系统设置按操作人和时间查询或导出 JSON。日志写入平台数据目录下的 `audit.jsonl`，记录请求时间、操作人、直连 IP、操作对象和 HTTP 结果。查询和导出会跳过无法解析的行（例如进程中断留下的半行），跳过行数写在响应头 `X-Audit-Skipped-Lines` 并记入控制台日志。部署时可由集中日志服务归档和管理保留期。
 - **配置迁移**：管理员在系统设置导出脱敏配置或导入为新配置。文件包含数据源模板和任务，导入时为两者分配新 ID 并保留相互引用。迁移后重新填写目标环境的数据源密码，再启动任务。仍使用已作废 LogMiner 采集（或未填写采集方式）的达梦数据源照常导入，其任务不生成 YAML，启动时提示改用 Debezium；导入结果中的 `deprecatedDataSources` 为这类数据源的个数。TiCDC 全量交接任务导入后需重新准备交接，`tidb-cdc` 直连任务导入后直接生成 YAML。
 - **平台配置与主密钥文件**：`data/platform-store.json` 存在但无法解析时，控制台拒绝启动并保留原文件，请从备份恢复后重启。配置写入先同步到临时文件再原子替换；文件系统不支持原子改名时保存会报错，不会退化为直接覆盖。`data/.master.key` 不是 32 字节的 Base64 密钥时同样拒绝启动且不替换该文件，否则已加密的数据源密码将无法解密。
-- **JDBC Sink 交付语义**：通用 JDBC Sink 直接提交目标库事务，没有参与 Flink checkpoint 的两阶段提交。带主键的 UPSERT 在相同事件顺序下可幂等重放；无主键表的 UPDATE 在同一事务内先按前镜像全部列删除旧行（`NULL` 列按 `IS NULL` 匹配）再插入后镜像，完全相同的重复行会被一并删除；无主键表在故障恢复后可能出现重复行。Flink checkpoint 的 `EXACTLY_ONCE` 设置本身不等于 JDBC 端到端 exactly-once。
+- **JDBC Sink 交付语义**：通用 JDBC Sink 直接提交目标库事务，没有参与 Flink checkpoint 的两阶段提交。带主键的 UPSERT 在相同事件顺序下可幂等重放；无主键表的 UPDATE 在同一事务内先按前镜像全部列删除旧行（`NULL` 列按 `IS NULL` 匹配）再插入后镜像，完全相同的重复行会被一并删除；无主键表在故障恢复后可能出现重复行。默认拒绝无主键 schema；只有手动启用任务选项或 YAML `sink.allow-keyless: true` 才接受风险。对于声明了主键的表，元数据执行器同时检查目标物理主键列是否完全匹配；目标表必须可查询元数据。国产驱动实际兼容性仍须验证。Flink checkpoint 的 `EXACTLY_ONCE` 设置本身不等于 JDBC 端到端 exactly-once。
 
-### PowerShell 死信重放示例
+### PowerShell 死信只读检查示例
 
 先执行 Maven 打包。
 
 ```powershell
-java -cp "target/classes;target/runtime-libs/flink-core-api-2.2.0.jar;target/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar;target/runtime-libs/*" com.dm8.cdc.app.DamengToStarRocksApp --replay-dlq corrected.json --yaml config/jdbc-pipeline.yaml
+java -cp "target/classes;target/runtime-libs/flink-core-api-2.2.0.jar;target/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar;target/runtime-libs/*" com.dm8.cdc.app.DamengToStarRocksApp --inspect-dlq incident.json
 ```
+
+## 多模式部署（V0.4）
+
+默认仍为单机内置 Flink；也可在同一服务器启动多个独立 Worker JVM，或由中心管理多台服务器上的 Worker，按容量首次分配并固定检查点归属。保留直接远程 Flink 模式。Linux/Windows 启动脚本、systemd 示例、HTTPS 反向代理、离线部署及故障处理见 [部署说明](docs/DEPLOYMENT.md)。未知状态不自动迁移。
+
+V0.4.1 支持 Docker Compose 单机、多 Worker、跨服务器 Worker 部署模板；周期节点探测及 JVM/CPU/内存/磁盘指标，管理员可切换维护模式阻止新任务和重启，现有任务须手工停机排空。详见 [容器部署](docs/DOCKER_DEPLOYMENT.md)。
+
+V0.4.2 新增可选共享检查点 URI 和可信节点文件热重载。默认本地存储不变；MinIO/HDFS 需要匹配 Flink 文件系统插件及真实环境验收，不允许自动跨节点迁移。详见 [共享检查点配置](docs/SHARED_CHECKPOINTS.md)。
+
+V0.4.4 实验性 PostgreSQL 事务写入隔离：管理员可对预建主键表、关闭 DDL、并行度 1 的任务启用租约，执行 JVM 自动续租，失效请求取消；自研 JDBC Sink 每次写入事务检查 epoch。详见 [共享存储与租约](docs/SHARED_CHECKPOINTS.md)，暂不提供跨节点自动迁移。
+
+V0.4.5 实验性受控任务迁移：仅限已停止的 PostgreSQL 隔离任务、AUTO Worker、同一共享存储。双端预检、源端封存、目标校验与持久化归属切换，失败只能重试原目标。见 [迁移说明](docs/WORKER_MIGRATION.md)。
+
+V0.4.6 大数据量稳定性：JDBC 按行数/字节数/时间多重刷写、单事件上限、写入指标；实库并发压力、宽字段、断线恢复、持续更新测试及可配置百万/千万级验收。见 [压力测试与容量规划](docs/STRESS_TESTING.md)。

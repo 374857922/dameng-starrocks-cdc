@@ -454,11 +454,11 @@ async function loadTasks(silent = false) {
     }
     container.innerHTML = state.tasks.map(t => {
         const rt = t.runtime || { status: 'STOPPED' };
-        const running = ['RUNNING', 'STARTING', 'RESTARTING', 'FAILING', 'STOPPING'].includes(rt.status);
+        const running = ['RUNNING', 'STARTING', 'RESTARTING', 'FAILING', 'STOPPING', 'UNKNOWN'].includes(rt.status);
         const statusLabel = {
             STARTING: '启动中', RUNNING: '运行中', RESTARTING: '恢复中',
             FAILING: '故障处理中', STOPPING: '停止中', STOPPED: '已停止',
-            FAILED: '失败', FINISHED: '已完成'
+            FAILED: '失败', FINISHED: '已完成', UNKNOWN: '状态未知（禁止重复启动）'
         }[rt.status] || rt.status;
         const capturePhase = {
             CONNECTING: '正在连接源库',
@@ -480,7 +480,7 @@ async function loadTasks(silent = false) {
             : rt.positionError
                 ? `<span>同步位点: <code>${esc(rt.positionError)}</code></span>`
                 : rt.positionResetPending
-                    ? '<span>下次启动: <code>配置已变化，丢弃旧位点重新开始</code></span>'
+                    ? '<span>下次启动: <code>配置已变化，旧位点保留；请还原配置或由管理员重置</code></span>'
                     : rt.resumeCheckpointId != null
                         ? `<span>下次启动: 从检查点 <code>#${esc(rt.resumeCheckpointId)}</code> (${esc(new Date(rt.resumeCheckpointTime).toLocaleString())}) 恢复</span>`
                         : `<span>下次启动: <code>按 ${esc(t.startupMode)} 全新开始</code></span>`;
@@ -501,6 +501,7 @@ async function loadTasks(silent = false) {
                     ${tiDbDraft && !handoff?.confirmedAt && !running ? '' : running
                 ? `<button class="btn btn-danger btn-sm" data-action="stop-task" data-id="${esc(t.id)}" ${rt.status === 'STOPPING' ? 'disabled' : ''}>⏹ 停止</button>`
                 : `<button class="btn btn-secondary btn-sm" data-action="start-task" data-id="${esc(t.id)}">▶ 启动同步</button>`}
+                    ${state.user?.role==='ADMIN'&&t.postgresFencing&&t.workerNode==='AUTO'&&rt.workerNode&&(!running||rt.migrationState==='PENDING')?`<button class="btn btn-outline btn-sm" data-action="migrate-task" data-id="${esc(t.id)}">${rt.migrationState==='PENDING'?'重试迁移':'迁移节点'}</button>`:''}
                     <button class="btn btn-outline btn-sm" data-action="clone-task" data-id="${esc(t.id)}">📋 克隆</button>
                     ${tiDbDraft ? '' : `<button class="btn btn-outline btn-sm" data-action="yaml-task" data-id="${esc(t.id)}">📄 YAML</button>`}
                     ${state.dataSources.some(d => (d.id === t.sinkId && ['doris', ...NON_JDBC_SINKS].includes(d.type)) || (d.id === t.sourceId && ['oracle', 'mongodb', 'tidb', 'db2', 'vitess'].includes(d.type)))
@@ -508,6 +509,7 @@ async function loadTasks(silent = false) {
                     <button class="btn btn-outline btn-sm" data-action="logs-task" data-id="${esc(t.id)}">📜 日志</button>
                     <button class="btn btn-outline btn-sm" data-action="edit-task" data-id="${esc(t.id)}" ${running ? 'disabled' : ''}>编辑</button>
                     ${canResetPosition ? `<button class="btn btn-ghost btn-sm" data-action="reset-position" data-id="${esc(t.id)}">重置同步位点</button>` : ''}
+                    ${state.user?.role==='ADMIN'&&rt.remoteGuarded&&rt.status==='UNKNOWN'?`<button class="btn btn-danger btn-sm" data-action="confirm-remote-stopped" data-id="${esc(t.id)}">确认远程已终止</button>`:''}
                     <button class="btn btn-ghost btn-sm" data-action="delete-task" data-id="${esc(t.id)}">删除</button>
                 </div>
             </div>
@@ -518,6 +520,8 @@ async function loadTasks(silent = false) {
                 ${rt.captureCheckpointId != null ? `<span>已确认位点的检查点 <code>#${esc(rt.captureCheckpointId)}</code></span>` : ''}
                 ${nextStart}
                 <span>模式: <code>${esc(t.startupMode)}</code></span>
+                <span>执行: <code>${esc(rt.workerNode || (t.workerNode ? 'Worker '+t.workerNode : t.remoteFlinkCluster ? '远程 Flink' : '内置'))}</code></span>
+                ${t.postgresFencing ? `<span>Fencing: <code>${esc(rt.leaseState||'未运行')}${rt.leaseEpoch?' / '+esc(rt.leaseEpoch):''}</code></span>` : ''}
                 <span>DDL 演进: <code>${t.schemaChangeEnabled ? '开启' : '关闭'}</code></span>
                 ${t.snapshotChunkSize > 0 ? `<span>快照分片: <code>${t.snapshotChunkSize} 行</code></span>` : ''}
                 ${rt.flinkJobId ? `<span>作业 ID: <code>${esc(rt.flinkJobId)}</code></span>` : ''}
@@ -531,6 +535,48 @@ async function loadTasks(silent = false) {
     }
 }
 
+async function migrateWorkerTask(id){
+    const rt=await api('/api/tasks/'+encodeURIComponent(id)+'/logs');
+    const nodes=await api('/api/workers');
+    const options=nodes.filter(n=>n.id!==rt.workerNode&&!n.maintenance&&n.status==='ONLINE').map(n=>n.id);
+    const destination=rt.migrationTarget||prompt('目标 Worker ID（在线候选：'+options.join(', ')+'）');
+    if(!destination)return;
+    if(!confirm('迁移会永久封存原节点任务；仅允许已停止、共享检查点一致的 PostgreSQL 隔离任务。失败只能重试原目标，不会自动回退。继续？'))return;
+    const result=await api('/api/tasks/'+encodeURIComponent(id)+'/migrate',{method:'POST',body:JSON.stringify({destination,confirm:'YES'})});
+    showToast(result.migrationState==='PENDING'?'迁移待确认，请修复节点后重试同一目标':'迁移请求已返回，请确认目标归属和状态后手动启动');
+    await refreshAll();
+}
+async function refreshWorkers(){
+    const nodes=await api('/api/workers');
+    const target=document.getElementById('workers-status');
+    target.replaceChildren();
+    if(!nodes.length){target.textContent='未配置独立 Worker';return;}
+    const size=v=>Number.isFinite(v)?(v/1073741824).toFixed(2)+' GiB':'未知';
+    const percent=v=>Number.isFinite(v)?(v*100).toFixed(1)+'%':'未知';
+    for(const n of nodes){
+        const block=document.createElement('div'), label=document.createElement('p');
+        const m=n.metrics||{};
+        label.textContent=n.id+' | '+n.status+(n.maintenance?' | 维护排空（禁止新启动）':'')+
+            ' | '+(n.status==='ONLINE'?n.active+'/'+n.capacity:'容量未知')+
+            ' | 最近成功 '+(n.lastSeenAt?new Date(n.lastSeenAt).toLocaleString():'无');
+        const details=document.createElement('p');
+        details.textContent='CPU '+percent(m.cpuLoad)+' / JVM CPU '+percent(m.processCpuLoad)+
+            ' | 内存剩余 '+size(m.memoryFree)+' / '+size(m.memoryTotal)+
+            ' | 堆 '+size(m.heapUsed)+' / '+size(m.heapMax)+' | 磁盘剩余 '+size(m.diskUsable);
+        block.append(label,details);
+        if(state.user?.role==='ADMIN'){
+            const button=document.createElement('button');button.className='btn btn-outline btn-sm';
+            button.textContent=n.maintenance?'恢复接单':'进入维护';
+            button.addEventListener('click',async()=>{
+                if(!confirm(n.maintenance?'允许此节点重新接单？':'禁止新启动及原任务重启，已有任务继续运行，需手动停止完成排空。继续？'))return;
+                button.disabled=true;
+                try{await api('/api/workers/'+encodeURIComponent(n.id)+'/maintenance',{method:'PUT',body:JSON.stringify({enabled:!n.maintenance})});
+                    await refreshWorkers();}catch(e){showToast(e.message);button.disabled=false;}
+            });block.append(button);
+        }
+        target.append(block);
+    }
+}
 async function openTaskModal(taskId) {
     const validSources = state.dataSources.filter(d => !SINK_ONLY_TYPES.includes(d.type) && (d.type !== 'oceanbase' || d.loadUrl));
     const validSinks = state.dataSources.filter(d => !SOURCE_ONLY_TYPES.includes(d.type));
@@ -556,6 +602,10 @@ async function openTaskModal(taskId) {
     state.customMappings = new Map(Object.entries(existing?.customMappings || {}));
     state.mappingList = [];
     document.getElementById('task-dlq').checked = !!existing?.dlqEnabled;
+    document.getElementById('task-allow-keyless').checked = !!existing?.allowKeyless;
+    const fence=document.getElementById('task-postgres-fence');
+    fence.checked=!!existing?.postgresFencing;
+    fence.disabled=state.user?.role!=='ADMIN'||!!existing?.postgresFencing;
     state.selectedTables = new Set(existing ? (existing.tables || []) : []);
     state.editingTablePrimaryKeys = existing && existing.tablePrimaryKeys ? { ...existing.tablePrimaryKeys } : {};
     document.getElementById('task-prefix').value = existing ? (existing.tablePrefix || '') : 'dm8_';
@@ -566,10 +616,23 @@ async function openTaskModal(taskId) {
     document.getElementById('task-chunk-size').value = existing && existing.snapshotChunkSize !== undefined ? existing.snapshotChunkSize : 100000;
     document.getElementById('task-chunk-sleep-ms').value = existing && existing.snapshotChunkSleepMs !== undefined ? existing.snapshotChunkSleepMs : 0;
     document.getElementById('task-sink-batch-size').value = existing && existing.sinkBatchSize ? existing.sinkBatchSize : 1000;
+    document.getElementById('task-sink-batch-mib').value=existing?.sinkBatchMaxMiB ?? 8;
+    document.getElementById('task-sink-event-mib').value=existing?.sinkEventMaxMiB ?? 32;
     document.getElementById('task-replica').value = existing ? (existing.replicationNum || 1) : 1;
     const remoteFlink = document.getElementById('task-remote-flink');
     remoteFlink.value = existing ? (existing.remoteFlinkCluster || '') : '';
     remoteFlink.disabled = state.user?.role !== 'ADMIN';
+    const workerSelect=document.getElementById('task-worker-node');
+    workerSelect.replaceChildren(new Option('控制台内置 / 远程 Flink',''),new Option('自动选择 Worker','AUTO'));
+    const nodes=await api('/api/workers').catch(()=>[]);
+    for(const n of nodes)workerSelect.add(new Option(n.id+' / '+(n.maintenance?'维护中':n.status)+' / '+n.active+'/'+n.capacity,n.id));
+    const selected=existing?.workerNode||'';
+    if(selected&&!Array.from(workerSelect.options).some(o=>o.value===selected))workerSelect.add(new Option(selected+'（未配置）',selected));
+    workerSelect.value=selected;
+    workerSelect.disabled=state.user?.role!=='ADMIN'||!!existing?.runtime?.workerNode;
+    if(existing?.runtime?.workerNode)remoteFlink.disabled=true;
+    document.getElementById('task-worker-hint').textContent=existing?.runtime?.workerNode?
+        '检查点已绑定 '+existing.runtime.workerNode:'首次分配后固定节点，离线不会自动迁移。';
     document.getElementById('task-city-col').value = existing ? (existing.cityTagColumn || '') : '';
     document.getElementById('task-city-val').value = existing ? (existing.cityTagValue || '') : '';
     document.getElementById('task-city-name-col').value = existing ? (existing.cityNameColumn || '') : '';
@@ -666,7 +729,10 @@ async function loadSinkDatabasesForTask(preferredDb = null) {
     document.getElementById('task-prefix').disabled = kafka;
     document.getElementById('mapping-target').disabled = kafka;
     const dlq = document.getElementById('task-dlq');
-    dlq.disabled = ['doris', 'oceanbase', ...NON_JDBC_SINKS].includes(sinkType);
+    dlq.disabled = ['starrocks', 'doris', 'oceanbase', ...NON_JDBC_SINKS].includes(sinkType);
+    const keyless = document.getElementById('task-allow-keyless');
+    keyless.disabled = dlq.disabled;
+    if (keyless.disabled) keyless.checked = false;
     if (dlq.disabled) dlq.checked = false;
     const sel = document.getElementById('task-target-db');
     sel.innerHTML = '<option>加载中...</option>';
@@ -726,6 +792,8 @@ function collectTaskForm() {
         tableColumns: Object.fromEntries([...state.tableColumns].filter(([table]) => state.selectedTables.has(table))),
         customMappings: Object.fromEntries([...state.customMappings].filter(([table]) => state.selectedTables.has(table))),
         dlqEnabled: document.getElementById('task-dlq').checked,
+        allowKeyless: document.getElementById('task-allow-keyless').checked,
+        postgresFencing: document.getElementById('task-postgres-fence').checked,
         targetDatabase: document.getElementById('task-target-db').value,
         tablePrefix: document.getElementById('task-prefix').value.trim(),
         lowerCaseTableName: document.getElementById('task-lower-case').checked,
@@ -736,6 +804,8 @@ function collectTaskForm() {
         snapshotChunkSize: isNaN(chunkRaw) ? 100000 : Math.max(0, chunkRaw),
         snapshotChunkSleepMs: isNaN(chunkSleepRaw) ? 0 : Math.max(0, chunkSleepRaw),
         sinkBatchSize: isNaN(sinkBatchRaw) || sinkBatchRaw <= 0 ? 1000 : sinkBatchRaw,
+        sinkBatchMaxMiB: Number(document.getElementById('task-sink-batch-mib').value),
+        sinkEventMaxMiB: Number(document.getElementById('task-sink-event-mib').value),
         autoCreateTable: document.getElementById('task-auto-create-table').checked,
         ignoreDropColumn: document.getElementById('task-ignore-drop-col').checked,
         replicationNum: parseInt(document.getElementById('task-replica').value, 10) || 1,
@@ -748,7 +818,8 @@ function collectTaskForm() {
         customProjection: document.getElementById('task-custom-proj').value.trim(),
         rowFilter: document.getElementById('task-row-filter').value.trim(),
         parallelism: 1,
-        remoteFlinkCluster: document.getElementById('task-remote-flink').value.trim()
+        remoteFlinkCluster: document.getElementById('task-remote-flink').value.trim(),
+        workerNode: document.getElementById('task-worker-node').value
     };
 }
 
@@ -810,8 +881,8 @@ async function manageTiDbHandoff(id) {
 
 async function startTask(id) {
     try {
-        await api(`/api/tasks/${id}/start`, { method: 'POST' });
-        showToast('同步作业已提交启动');
+        const result=await api(`/api/tasks/${id}/start`, { method: 'POST' });
+        showToast(result.status==='UNKNOWN'?'提交状态未知，禁止重复启动':result.status==='FAILED'?'节点启动失败，请检查节点日志':'同步作业已提交启动');
         await loadTasks();
     } catch (e) {
         showToast('启动失败: ' + e.message);
@@ -821,7 +892,7 @@ async function startTask(id) {
 async function stopTask(id) {
     try {
         const result = await api(`/api/tasks/${id}/stop`, { method: 'POST' });
-        showToast(result.status === 'STOPPING' ? '已提交停止请求' : '同步作业已结束');
+        showToast(result.status === 'UNKNOWN' ? '节点状态未知，尚未确认停止' : result.status === 'STOPPING' ? '已提交停止请求' : '同步作业已结束');
         await loadTasks();
     } catch (e) {
         showToast('停止失败: ' + e.message);
@@ -842,7 +913,7 @@ async function resetTaskPosition(id) {
 }
 
 async function deleteTask(id) {
-    if (!confirm('确定删除该同步任务吗？（运行中的作业将先被停止，保存的同步位点一并删除）')) return;
+    if (!confirm('确定删除该同步任务吗？必须确认作业已停止；独立 Worker 检查点和归属记录将保留。')) return;
     await api('/api/tasks/' + id, { method: 'DELETE' });
     showToast('任务已删除');
     await refreshAll();
@@ -1088,13 +1159,19 @@ function openParity(id) {
     const task = state.tasks.find(item => item.id === id);
     state.parityTask = id;
     state.parityRun = null;
+    state.parityReport = null;
+    document.getElementById('export-parity').disabled = true;
     document.getElementById('parity-table').replaceChildren(...task.tables.map(table => new Option(table, table)));
     for (const id of ['parity-time-column', 'parity-from', 'parity-to']) {
         document.getElementById(id).value = '';
     }
     document.getElementById('parity-result').textContent = '';
     document.getElementById('heal-parity').disabled = true;
-    document.getElementById('heal-parity').classList.toggle('hidden', state.user.role !== 'ADMIN');
+    document.getElementById('heal-parity').classList.remove('hidden');
+    document.getElementById('quality-save').disabled = state.user.role !== 'ADMIN';
+    document.getElementById('quality-history').textContent = '';
+    document.getElementById('quality-plans').replaceChildren();
+    loadQuality(true).catch(e=>showToast(e.message));
     document.getElementById('parity-modal').classList.remove('hidden');
 }
 
@@ -1116,7 +1193,8 @@ async function runParity(heal) {
             throw new Error('对账条件已变更，请重新对账');
         }
         payload.keys = state.parityRun.keys;
-        if (!confirm('修复当前结果中的 ' + payload.keys.length + ' 条记录？')) return;
+        payload.previewId = state.parityRun.previewId;
+        if (!confirm('提交 ' + payload.keys.length + ' 条记录的补数申请？需由另一管理员审批，执行时仍须停写。')) return;
     }
     const checkButton = document.getElementById('check-parity');
     const healButton = document.getElementById('heal-parity');
@@ -1124,30 +1202,110 @@ async function runParity(heal) {
     checkButton.disabled = true;
     healButton.disabled = true;
     state.parityRun = null;
-    result.textContent = heal ? '正在补数…' : '正在对账…';
+    state.parityReport = null;
+    document.getElementById('export-parity').disabled = true;
+    result.textContent = heal ? '正在提交审批…' : '正在对账…';
     try {
-        const data = await api('/api/tasks/' + encodeURIComponent(task) + (heal ? '/heal' : '/parity'),
+        const data = await api('/api/tasks/' + encodeURIComponent(task) + (heal ? '/repair-plans' : '/parity'),
             { method: 'POST', body: JSON.stringify(payload) });
         if (task !== state.parityTask) return;
         if (heal) {
-            result.textContent = `已补齐 ${data.inserted} 条，更新 ${data.updated} 条，跳过 ${data.unchangedOrMissing} 条。可重新对账验证。`;
+            result.textContent = '补数申请已创建：' + data.id + '，等待另一管理员审批。';
+            await loadQuality(false);
             return;
         }
-        const keys = data.keys.filter(row => row.state !== 'TARGET_ONLY').map(row => row.key);
-        state.parityRun = { task, scope: JSON.stringify(payload), keys };
-        healButton.disabled = keys.length === 0;
+        const repairable = data.keys.filter(row => row.state !== 'TARGET_ONLY' && row.expected);
+        const keys = repairable.map(row => row.key);
+        state.parityRun = { task, scope: JSON.stringify(payload), keys, previewId: data.previewId };
+        healButton.disabled = keys.length === 0 || !data.previewId;
+        const {previewId, previewExpiresAt, ...report}=data;
+        state.parityReport = { task, scope: payload, generatedAt: new Date().toISOString(),
+            ...report, keys: data.keys.map(({key, state}) => ({key, state})) };
+        document.getElementById('export-parity').disabled = false;
+        loadQuality(false).catch(e=>showToast(e.message));
         const labels = { TARGET_ONLY: '仅目标存在', MISSING_TARGET: '目标缺失', DIFFERENT: '内容差异' };
         const details = data.keys.map(row => `${row.key}  ${labels[row.state]}`);
         const checksums = data.segments.map(segment => `${segment.firstKey} ～ ${segment.lastKey}
   源 ${segment.sourceRows} 行  ${segment.sourceChecksum}
   目标 ${segment.targetRows} 行  ${segment.targetChecksum}`);
         result.textContent = [`源 ${data.sourceRows} 行 · 目标 ${data.targetRows} 行 · 差异 ${data.differences} 条`,
-            data.differences > data.keys.length ? '仅展示前 500 个差异主键。' : '', ...details, ...checksums].filter(Boolean).join('\n');
+            `目标缺失 ${data.missingTarget} · 仅目标存在 ${data.targetOnly} · 内容差异 ${data.changed}`,
+            data.differences > data.keys.length ? '差异明细达到数量或主键长度预算，仅展示前部分记录。' : '',
+            data.segmentsTruncated ? '分段详情达到上限；总计仍包含所有扫描行。' : '',
+            '运行期间的结果仅供诊断，补数必须停写。', ...details, ...checksums].filter(Boolean).join('\n');
     } catch (error) {
         result.textContent = error.message;
     } finally {
         checkButton.disabled = false;
     }
+}
+
+async function loadQuality(loadSettings) {
+    const task=state.parityTask;
+    if(!task)return;
+    const base='/api/tasks/'+encodeURIComponent(task);
+    const [schedule,reports,plans]=await Promise.all([
+        api(base+'/quality-schedule'),api(base+'/quality-reports'),api(base+'/repair-plans')]);
+    if(task!==state.parityTask)return;
+    if(loadSettings){
+        const cfg=schedule?.settings;
+        document.getElementById('quality-interval').value=cfg?.intervalMinutes??60;
+        document.getElementById('quality-lookback').value=cfg?.lookbackMinutes??0;
+        document.getElementById('quality-lag').value=cfg?.lagMinutes??0;
+        document.getElementById('quality-enabled').checked=!!cfg?.enabled;
+        if(cfg){
+            document.getElementById('parity-table').value=cfg.table;
+            document.getElementById('parity-time-column').value=cfg.timeColumn||'';
+        }
+    }
+    document.getElementById('quality-history').textContent=[
+        schedule?.settings?.enabled?'下次计划：'+new Date(schedule.nextAt).toLocaleString()+' / '+schedule.settings.table:'未启用定时对账',
+        ...reports.map(r=>new Date(r.startedAt).toLocaleString()+' '+r.origin+' '+r.table+' '+r.status+
+            ' 源 '+r.sourceRows+' 目标 '+r.targetRows+' 缺失 '+r.missing+' 多余 '+r.extra+' 差异 '+r.changed+
+            (r.from?' ['+r.from+' ~ '+r.to+']':'')+(r.error?' '+r.error:''))].join('\n');
+    const list=document.getElementById('quality-plans');
+    list.replaceChildren();
+    for(const p of plans){
+        const box=document.createElement('div');
+        const label=document.createElement('p');
+        label.textContent=p.state+' | '+p.table+' | '+p.keys.length+' 条 | 申请 '+p.requester+
+            (p.approver?' / 审批 '+p.approver:'')+' | 到期 '+new Date(p.expiresAt).toLocaleString()+
+            (p.timeColumn?' | 时间字段 '+p.timeColumn:'')+(p.from?' | 范围 '+p.from+' ~ '+p.to:'')+(p.result?' | 已验证 '+p.result.verified+' 条':'');
+        const detail=document.createElement('details');
+        const summary=document.createElement('summary');summary.textContent='查看主键';
+        const pre=document.createElement('pre');pre.textContent=p.keys.join('\n');
+        detail.append(summary,pre);box.append(label,detail);
+        if(state.user.role==='ADMIN'){
+            const actions=p.state==='PENDING'&&p.requester.toLowerCase()!==state.user.username.toLowerCase()?['approve','reject']:
+                p.state==='APPROVED'?['execute']:[];
+            for(const action of actions){
+                const btn=document.createElement('button');btn.className='btn btn-outline btn-sm';
+                btn.textContent={approve:'批准',reject:'拒绝',execute:'执行补数'}[action];
+                btn.addEventListener('click',async()=>{
+                    if(task!==state.parityTask)return;
+                    if(!confirm(action==='execute'?'确认所有相关任务和外部写入已停止？StarRocks 可能部分提交，不会自动重试。':'确认'+btn.textContent+'此计划？'))return;
+                    btn.disabled=true;
+                    try{
+                        await api(base+'/repair-plans/'+encodeURIComponent(p.id)+'/'+action,{method:'POST',
+                            body:JSON.stringify({confirmQuiesced:action==='execute'})});
+                    }catch(e){showToast(e.message);}
+                    finally{await loadQuality(false).catch(e=>showToast(e.message));btn.disabled=false;}
+                });box.append(btn);
+            }
+        }
+        list.append(box);
+    }
+}
+async function saveQuality(){
+    const task=state.parityTask;
+    const payload=parityPayload();
+    const settings={table:payload.table,timeColumn:payload.timeColumn,
+        intervalMinutes:Number(document.getElementById('quality-interval').value),
+        lookbackMinutes:Number(document.getElementById('quality-lookback').value),
+        lagMinutes:Number(document.getElementById('quality-lag').value),
+        enabled:document.getElementById('quality-enabled').checked};
+    await api('/api/tasks/'+encodeURIComponent(task)+'/quality-schedule',{method:'PUT',body:JSON.stringify(settings)});
+    await loadQuality(false);
 }
 
 function downloadJson(name, value) {
@@ -1221,6 +1379,21 @@ document.addEventListener('click', e => {
             displayMapping();
             break;
         case 'open-parity': openParity(id); break;
+        case 'export-parity':
+            if (state.parityReport) downloadJson('datasyncpilot-parity-' + Date.now() + '.json', state.parityReport);
+            break;
+        case 'quality-save': saveQuality().catch(error => showToast(error.message)); break;
+        case 'quality-refresh': loadQuality(false).catch(error => showToast(error.message)); break;
+        case 'refresh-workers': refreshWorkers().catch(e=>showToast(e.message)); break;
+        case 'reload-workers':
+            if(state.user?.role!=='ADMIN'){showToast('仅管理员可重载');break;}
+            if(confirm('从服务器预配置的可信节点文件重载？不会移动已绑定任务。'))
+                api('/api/workers/reload',{method:'POST'}).then(()=>refreshWorkers()).catch(e=>showToast(e.message));
+            break;
+        case 'confirm-remote-stopped':
+            if(confirm('必须已在外部 Flink 集群核实旧作业实际终止（含提交结果未知的作业），确认后才允许重新启动。继续？'))
+                api('/api/tasks/'+encodeURIComponent(id)+'/confirm-remote-stopped',{method:'POST',body:JSON.stringify({confirmed:true})}).then(()=>loadTasks()).catch(e=>showToast(e.message));
+            break;
         case 'check-parity': runParity(false).catch(error => showToast(error.message)); break;
         case 'heal-parity': runParity(true).catch(error => showToast(error.message)); break;
         case 'query-audit': queryAudit(false).catch(error => showToast(error.message)); break;
@@ -1247,6 +1420,7 @@ document.addEventListener('click', e => {
         case 'edit-ds': editDataSource(id); break;
         case 'delete-ds': deleteDataSource(id); break;
         case 'tidb-handoff': manageTiDbHandoff(id).catch(error => showToast(error.message)); break;
+        case 'migrate-task': migrateWorkerTask(id).catch(e=>showToast(e.message)); break;
         case 'start-task': startTask(id); break;
         case 'stop-task': stopTask(id); break;
         case 'reset-position': resetTaskPosition(id); break;

@@ -16,6 +16,14 @@ class CaptureWorkerTest {
     private static final Path VENDOR = Path.of("target/vendor").toAbsolutePath();
 
     @Test
+    void heapLimitsAreValidated() {
+        assertEquals(1024, CaptureWorker.heapMb(null));
+        assertEquals(512, CaptureWorker.heapMb("512"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> CaptureWorker.heapMb("1"));
+        org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class, () -> CaptureWorker.heapMb("unlimited"));
+    }
+
+    @Test
     void locateBuildsWildcardClassPathOnEveryPlatform(@TempDir Path worker) throws Exception {
         assumeTrue(Files.isRegularFile(VENDOR.resolve(CaptureWorker.Connector.DAMENG.fileName)),
                 "RestCloud DM connector JAR is supplied at deployment time");

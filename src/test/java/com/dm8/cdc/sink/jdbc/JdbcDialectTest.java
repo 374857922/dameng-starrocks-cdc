@@ -30,6 +30,14 @@ class JdbcDialectTest {
     }
 
     @Test
+    void mysqlUnboundedTextDoesNotUseThe64KiBTextType() {
+        var dialect = JdbcDialect.of("mysql");
+        assertEquals("LONGTEXT", dialect.toSqlType(DataTypes.STRING()));
+        assertEquals("LONGTEXT", dialect.toSqlType(DataTypes.VARCHAR(100000)));
+        assertEquals("VARCHAR(100)", dialect.toSqlType(DataTypes.VARCHAR(100)));
+    }
+
+    @Test
     void testPostgresAndKingbaseDialectSql() {
         for (String name : new String[] {"postgres", "kingbase"}) {
             JdbcDialect d = JdbcDialect.of(name);

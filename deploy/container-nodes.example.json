@@ -1,0 +1,14 @@
+[
+  {
+    "id": "worker-a",
+    "url": "https://worker-a:18443",
+    "tokenEnv": "DSP_WORKER_A_TOKEN",
+    "capacity": 2
+  },
+  {
+    "id": "worker-b",
+    "url": "https://worker-b:18443",
+    "tokenEnv": "DSP_WORKER_B_TOKEN",
+    "capacity": 2
+  }
+]

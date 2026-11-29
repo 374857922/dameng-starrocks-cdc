@@ -105,6 +105,8 @@ public class DirectCaptureWorker {
         // at Debezium's default 8192 records, and the stdout pipe applies backpressure from the Flink queue.
         properties.setProperty("max.batch.size", "4096");
         properties.setProperty("max.queue.size", "8192");
+        // Debezium queue byte accounting is an additional guard, not a hard JVM RSS bound.
+        properties.setProperty("max.queue.size.in.bytes", "67108864");
         properties.setProperty("include.schema.changes", Boolean.toString(dameng));
         // Every row schema carries each column's source type/length/scale. The RestCloud DM connector emits no
         // schema change record for streaming DDL, so the Flink-side projection derives schema evolution from these.

@@ -225,7 +225,8 @@ public interface JdbcDialect extends Serializable {
                     return "CHAR(" + Math.max(1, cl) + ")";
                 case VARCHAR:
                     int vl = ((VarCharType) dt).getLength();
-                    return (vl <= 0 || vl > 4000) ? "TEXT" : "VARCHAR(" + vl + ")";
+                    // TEXT has a 65,535-byte limit, not a character limit. CDC STRING/CLOB may exceed it.
+                    return (vl <= 0 || vl > 4000) ? "LONGTEXT" : "VARCHAR(" + vl + ")";
                 case DATE:
                     return "DATE";
                 case TIME_WITHOUT_TIME_ZONE:

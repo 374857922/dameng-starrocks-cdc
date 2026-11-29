@@ -1,0 +1,14 @@
+[
+  {
+    "id": "local-worker",
+    "url": "http://127.0.0.1:18081",
+    "tokenEnv": "DSP_LOCAL_WORKER_TOKEN",
+    "capacity": 2
+  },
+  {
+    "id": "remote-worker",
+    "url": "https://worker.example.internal:18443",
+    "tokenEnv": "DSP_REMOTE_WORKER_TOKEN",
+    "capacity": 4
+  }
+]

@@ -26,3 +26,15 @@
 
 # Temporary files
 *.tmp
+
+# Worker runtime and deployment secrets
+/worker-data*/
+/config/worker-nodes*.json
+!/config/worker-nodes.example.json
+/deploy/*.env
+/deploy/tls/
+
+/deploy/secrets/
+/deploy/vendor/
+/deploy/container-nodes.json
+/deploy/.env

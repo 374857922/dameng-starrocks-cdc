@@ -74,23 +74,38 @@ public class JdbcMetadataApplier implements MetadataApplier {
     @Override
     public void applySchemaChange(SchemaChangeEvent event) throws SchemaEvolveException {
         try {
+            if (event instanceof CreateTableEvent create) config.requireWritableSchema(create.getSchema());
             Class.forName(dialect.driverClassName());
         } catch (ClassNotFoundException e) {
             throw new SchemaEvolveException(
                     event, "JDBC driver not found: " + dialect.driverClassName(), e);
+        } catch (IllegalArgumentException e) {
+            throw new SchemaEvolveException(event, e.getMessage(), e);
         }
 
         try (Connection conn = DriverManager.getConnection(
                 config.getUrl(), config.getUsername(), config.getPassword())) {
+            if(config.getFence()!=null){
+                // Fenced mode deliberately permits no DDL, even a retry of an existing schema change.
+                if(!(event instanceof CreateTableEvent cte))throw new IllegalStateException("Fenced mode requires precreated schema; DDL evolution disabled");
+                if(config.getFence().table().equalsIgnoreCase(cte.tableId().getTableName()))throw new IllegalStateException("Lease table is reserved");
+                conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                conn.setAutoCommit(false);
+                try{config.fenceTransaction(conn);JdbcPrimaryKeyGuard.verify(conn,dialect,cte.tableId(),cte.getSchema().primaryKeys());conn.commit();}
+                catch(Exception e){conn.rollback();throw e;}
+                return;
+            }
             conn.setAutoCommit(true);
             if (event instanceof CreateTableEvent) {
-                if (!config.isAutoCreateTable()) {
-                    LOG.info("auto-create-table=false, skipping CreateTableEvent for {}", event.tableId());
-                    return;
-                }
                 CreateTableEvent cte = (CreateTableEvent) event;
-                dialect.createTableIfNotExists(conn, cte.tableId(), cte.getSchema());
-                LOG.info("[JDBC Sink:{}] Created/verified table {}", dialect.name(), cte.tableId());
+                if (config.isAutoCreateTable()) {
+                    dialect.createTableIfNotExists(conn, cte.tableId(), cte.getSchema());
+                }
+                // CREATE IF NOT EXISTS cannot establish that a pre-existing table actually has the intended key.
+                if (!cte.getSchema().primaryKeys().isEmpty()) {
+                    JdbcPrimaryKeyGuard.verify(conn, dialect, cte.tableId(), cte.getSchema().primaryKeys());
+                }
+                LOG.info("[JDBC Sink:{}] Verified target table {}", dialect.name(), cte.tableId());
             } else if (event instanceof AddColumnEvent) {
                 AddColumnEvent ace = (AddColumnEvent) event;
                 try (Statement st = conn.createStatement()) {

@@ -1,0 +1,276 @@
+name: DataSyncPilot CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      stress_rows:
+        description: 'Rows per JDBC stress database (1000–10000000)'
+        default: '1000000'
+        type: string
+      stress_writers:
+        description: 'Concurrent JDBC writers (1–16)'
+        default: '4'
+        type: string
+      soak_seconds:
+        description: 'Repeated update soak seconds (15–3600)'
+        default: '300'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Java 17 / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            capture-worker/pom.xml
+
+      - name: Build and test platform and isolated worker
+        run: mvn -B -ntp clean verify
+
+      - name: Validate console JavaScript and packaged deployment processes
+        shell: bash
+        run: |
+          node --check src/main/resources/static/app.js
+          bash -n deploy/start.sh
+          python deploy/smoke-test.py
+
+      - name: Build image and smoke test Docker Compose deployment
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          python deploy/package-runtime.py
+          bash deploy/docker-smoke-test.sh
+
+      - name: Check packaged outputs and test reports
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @(
+            'target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar',
+            'target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT-connector.jar',
+            'target/capture-worker/capture-worker.jar',
+            'target/capture-worker/lib',
+            'target/runtime-libs',
+            'target/surefire-reports',
+            'capture-worker/target/surefire-reports'
+          )
+          foreach ($path in $required) {
+            if (-not (Test-Path $path)) { throw "Missing build output: $path" }
+          }
+          foreach ($dir in @('target/surefire-reports', 'capture-worker/target/surefire-reports')) {
+            $reports = @(Get-ChildItem $dir -Filter 'TEST-*.xml')
+            if ($reports.Count -eq 0) { throw "No test reports in $dir" }
+            $executed = 0
+            foreach ($report in $reports) {
+              [xml]$result = Get-Content $report.FullName -Raw
+              $executed += [int]$result.testsuite.tests - [int]$result.testsuite.skipped
+              if ([int]$result.testsuite.failures -gt 0 -or [int]$result.testsuite.errors -gt 0) {
+                throw "Failed tests: $($report.Name)"
+              }
+            }
+            if ($executed -eq 0) { throw "No executed tests in $dir" }
+            Write-Host "$dir : $executed executed tests"
+          }
+
+      - name: Publish test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports-${{ matrix.os }}
+          path: |
+            target/surefire-reports/
+            capture-worker/target/surefire-reports/
+            target/invoker-reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish compiled platform and worker JARs
+        uses: actions/upload-artifact@v4
+        with:
+          name: datasyncpilot-jars-${{ matrix.os }}
+          path: |
+            target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar
+            target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT-connector.jar
+            target/capture-worker/capture-worker.jar
+          if-no-files-found: error
+          retention-days: 14
+
+  jdbc-integration:
+    name: Real JDBC / ${{ matrix.dialect }}
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 180 || 60 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - dialect: mysql
+            image: mysql:8.4
+            port: 3306:3306
+            url: jdbc:mysql://127.0.0.1:3306/dsp_it?useSSL=false&allowPublicKeyRetrieval=true&characterEncoding=UTF-8
+            namespace: dsp_it
+            health: --health-cmd="mysqladmin ping -h 127.0.0.1 --silent" --health-interval=10s --health-timeout=5s --health-retries=20
+          - dialect: postgres
+            image: postgres:16
+            port: 5432:5432
+            url: jdbc:postgresql://127.0.0.1:5432/dsp_it
+            namespace: public
+            health: --health-cmd="pg_isready -U dsp_it -d dsp_it" --health-interval=10s --health-timeout=5s --health-retries=20
+    services:
+      database:
+        image: ${{ matrix.image }}
+        env:
+          MYSQL_ROOT_PASSWORD: ephemeral-root-password
+          MYSQL_DATABASE: dsp_it
+          MYSQL_USER: dsp_it
+          MYSQL_PASSWORD: ephemeral-test-password
+          POSTGRES_DB: dsp_it
+          POSTGRES_USER: dsp_it
+          POSTGRES_PASSWORD: ephemeral-test-password
+        ports:
+          - ${{ matrix.port }}
+        options: ${{ matrix.health }}
+    env:
+      CDC_IT_ALLOW_DDL: "YES"
+      CDC_IT_DIALECT: ${{ matrix.dialect }}
+      CDC_IT_URL: ${{ matrix.url }}
+      CDC_IT_NAMESPACE: ${{ matrix.namespace }}
+      CDC_IT_USER: dsp_it
+      CDC_IT_PASSWORD: ephemeral-test-password
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            capture-worker/pom.xml
+      - name: Run real database acceptance suite
+        run: mvn -B -ntp -Pjdbc-integration verify
+      - name: Require real tests with no skips
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          reports = list(Path('target/failsafe-reports').glob('TEST-*JdbcDatabaseIT.xml'))
+          assert len(reports) == 1, 'Expected one database acceptance report'
+          root = ET.parse(reports[0]).getroot()
+          assert int(root.attrib['tests']) >= 6, root.attrib
+          assert all(int(root.attrib.get(k, '0')) == 0 for k in ('failures', 'errors', 'skipped')), root.attrib
+          print('Executed real database tests:', root.attrib['tests'])
+          import os
+          if os.environ['CDC_IT_DIALECT']=='postgres':
+              leases=list(Path('target/failsafe-reports').glob('TEST-*PostgresLeaseIT.xml'))
+              assert len(leases)==1, leases
+              r=ET.parse(leases[0]).getroot()
+              assert int(r.attrib['tests'])>=1 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
+          PY
+      - name: Run concurrent JDBC stress with bounded heap
+        env:
+          CDC_STRESS_ROWS: ${{ inputs.stress_rows || '1000000' }}
+          CDC_STRESS_WRITERS: ${{ inputs.stress_writers || '4' }}
+          CDC_STRESS_SOAK_SECONDS: ${{ inputs.soak_seconds || '60' }}
+        run: mvn -B -ntp -Pjdbc-stress -DskipTests=false verify
+      - name: Print stress metrics even when a scenario fails
+        if: always()
+        shell: bash
+        run: |
+          if test -f target/stress-report.json; then
+            cat target/stress-report.json
+          else
+            echo 'Stress report unavailable'
+          fi
+      - name: Require stress results
+        env:
+          EXPECTED_STRESS_ROWS: ${{ inputs.stress_rows || '1000000' }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          reports=list(Path('target/failsafe-reports').glob('TEST-*JdbcStressIT.xml'))
+          assert len(reports)==1, reports
+          r=ET.parse(reports[0]).getroot()
+          assert int(r.attrib['tests'])>=4 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
+          import json,os
+          report=json.loads(Path('target/stress-report.json').read_text())
+          assert report['rows']==int(os.environ.get('EXPECTED_STRESS_ROWS','1000000'))
+          assert report['concurrent']['verifiedRows']==report['rows']-report['rows']//10
+          assert all(name in report for name in ('concurrent','largePayload','reconnect','soak'))
+          print(json.dumps(report,indent=2))
+          PY
+      - name: Publish stress metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdbc-stress-${{ matrix.dialect }}
+          path: |
+            target/stress-report.json
+            target/failsafe-reports/TEST-*JdbcStressIT.xml
+          if-no-files-found: warn
+      - name: Publish integration reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdbc-integration-${{ matrix.dialect }}
+          path: target/failsafe-reports/
+          if-no-files-found: warn
+          retention-days: 14
+
+  shared-checkpoint:
+    name: Shared checkpoint / S3-compatible
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            capture-worker/pom.xml
+      - name: Test Flink checkpoint and state restore against S3-compatible storage
+        shell: bash
+        run: bash deploy/minio-checkpoint-test.sh
+      - name: Publish storage test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-checkpoint-reports
+          path: target/surefire-reports/TEST-*SharedCheckpointRemoteTest.xml
+          if-no-files-found: warn
+          retention-days: 14

@@ -73,7 +73,7 @@ public final class FlinkRecovery {
 
     /**
      * 让作业把检查点写入 {@code dir} 并在取消/失败后保留；若目录中已有完成的检查点，则从最新的一个恢复。
-     * 不属于所选检查点的旧作业目录会被清理，最多保留上一作业与本作业两份。
+     * 历史作业目录保留，防止增量状态引用的旧文件被删除。
      *
      * @return 本次启动将要恢复的检查点；为空表示全新启动
      */
@@ -82,12 +82,8 @@ public final class FlinkRecovery {
         Path root = dir.toAbsolutePath().normalize();
         Files.createDirectories(root);
         Optional<RetainedCheckpoint> resume = newestComplete(root);
-        Path keepJobDir = resume.map(c -> c.directory().getParent()).orElse(null);
-        for (Path jobDir : jobDirectories(root)) {
-            if (!jobDir.equals(keepJobDir)) {
-                deleteRecursively(jobDir);
-            }
-        }
+        // Keep previous job generations: incremental state handles may reference their files.
+        // Explicit position reset remains the administrator-controlled cleanup path.
         cfg.set(CheckpointingOptions.CHECKPOINT_STORAGE, "filesystem");
         cfg.set(CheckpointingOptions.CHECKPOINTS_DIRECTORY, flinkUri(root));
         cfg.set(CheckpointingOptions.EXTERNALIZED_CHECKPOINT_RETENTION,
@@ -98,37 +94,37 @@ public final class FlinkRecovery {
     }
 
     /**
-     * 返回 {@code dir} 下编号最大的完成检查点（{@code chk-N/_metadata} 存在且非空）。
+     * 返回 {@code dir} 下按完成时间优先选出的完成检查点（{@code chk-N/_metadata} 存在且非空）。
      * 扫描期间被 Flink 回收的检查点目录不计入结果。
      */
     public static Optional<RetainedCheckpoint> newestComplete(Path dir) throws IOException {
         Path root = dir.toAbsolutePath().normalize();
-        List<RetainedCheckpoint> complete = new ArrayList<>();
-        for (Path jobDir : jobDirectories(root)) {
-            List<Path> checkpoints;
-            try (Stream<Path> children = Files.list(jobDir)) {
-                checkpoints = children.toList();
-            } catch (NoSuchFileException removed) {
-                continue;
-            }
-            for (Path chk : checkpoints) {
-                Matcher m = CHECKPOINT_DIR.matcher(chk.getFileName().toString());
-                Path metadata = chk.resolve(METADATA_FILE);
-                if (!m.matches() || !Files.isDirectory(chk)) {
-                    continue;
-                }
-                try {
-                    if (Files.isRegularFile(metadata) && Files.size(metadata) > 0) {
-                        complete.add(new RetainedCheckpoint(Long.parseLong(m.group(1)), chk,
-                                Files.getLastModifiedTime(metadata).toMillis()));
+        if(!Files.isDirectory(root))return Optional.empty();
+        RetainedCheckpoint best=null;
+        int scanned=0;
+        var order=Comparator.comparingLong(RetainedCheckpoint::completedAt).thenComparingLong(RetainedCheckpoint::id);
+        try(Stream<Path> jobs=Files.list(root)){
+            for(var jobIt=jobs.iterator();jobIt.hasNext();){
+                Path job=jobIt.next();
+                if(++scanned>100000)throw new IOException("Local checkpoint scan exceeds 100000 entries; inspect retention");
+                if(!Files.isDirectory(job)||!JOB_DIR.matcher(job.getFileName().toString()).matches())continue;
+                try(Stream<Path> children=Files.list(job)){
+                    for(var it=children.iterator();it.hasNext();){
+                        Path chk=it.next();
+                        if(++scanned>100000)throw new IOException("Local checkpoint scan exceeds 100000 entries; inspect retention");
+                        Matcher m=CHECKPOINT_DIR.matcher(chk.getFileName().toString());Path metadata=chk.resolve(METADATA_FILE);
+                        if(!m.matches()||m.group(1).length()>18||!Files.isDirectory(chk))continue;
+                        try{
+                            if(Files.isRegularFile(metadata)&&Files.size(metadata)>0){
+                                var candidate=new RetainedCheckpoint(Long.parseLong(m.group(1)),chk,Files.getLastModifiedTime(metadata).toMillis());
+                                if(best==null||order.compare(candidate,best)>0)best=candidate;
+                            }
+                        }catch(NoSuchFileException removed){/* discarded by Flink */}
                     }
-                } catch (NoSuchFileException subsumed) {
-                    // Flink discarded this checkpoint between listing and reading it.
-                }
+                }catch(NoSuchFileException removed){/* discarded by Flink */}
             }
-        }
-        return complete.stream().max(Comparator.comparingLong(RetainedCheckpoint::id)
-                .thenComparingLong(RetainedCheckpoint::completedAt));
+        }catch(UncheckedIOException e){throw e.getCause();}
+        return Optional.ofNullable(best);
     }
 
     /** 删除目录及其全部内容；目录不存在时不做任何事。 */

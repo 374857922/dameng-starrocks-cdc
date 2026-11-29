@@ -1,0 +1,25 @@
+services:
+  worker:
+    image: ${DSP_IMAGE:-datasyncpilot:0.4.1}
+    command: ["worker"]
+    env_file: "${DSP_WORKER_ENV:?set DSP_WORKER_ENV}"
+    # Only TLS proxy is reachable on host. The JVM remains bound to container loopback.
+    ports: ["${DSP_WORKER_BIND_IP:?set private bind IP}:${DSP_WORKER_TLS_PORT:-18443}:18443"]
+    volumes:
+      - worker-state:/var/lib/datasyncpilot
+      - "${DSP_VENDOR_DIR:?set DSP_VENDOR_DIR}:/opt/datasyncpilot/vendor:ro"
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 90s
+    security_opt: ["no-new-privileges:true"]
+  proxy:
+    image: ${DSP_NGINX_IMAGE:-nginx:1.28-alpine}
+    network_mode: "service:worker"
+    depends_on: [worker]
+    volumes:
+      - ./worker-container-nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - "${DSP_WORKER_TLS:?set DSP_WORKER_TLS}:/etc/datasyncpilot/tls:ro"
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+volumes:
+  worker-state:

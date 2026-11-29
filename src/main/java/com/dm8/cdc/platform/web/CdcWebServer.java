@@ -5,6 +5,8 @@ import com.dm8.cdc.platform.service.AuditLog;
 import com.dm8.cdc.platform.service.AuthService;
 import com.dm8.cdc.platform.service.DiagnosticService;
 import com.dm8.cdc.platform.service.ParityService;
+import com.dm8.cdc.platform.service.QualityCenter;
+import com.dm8.cdc.platform.service.WorkerDispatch;
 import com.dm8.cdc.platform.service.PipelineYamlBuilder;
 import com.dm8.cdc.platform.service.TaskRunnerService;
 import com.dm8.cdc.platform.store.PlatformStore;
@@ -54,7 +56,10 @@ public class CdcWebServer {
     private final AuditLog auditLog;
     private final ParityService parity = new ParityService();
     private final Semaphore paritySlots = new Semaphore(2);
+    private final QualityCenter quality;
     private final int port;
+    private final java.nio.file.Path dataPath;
+    private WorkerDispatch workers;
     private final PlatformStore store;
     private final AuthService authService;
     private final DiagnosticService diagnosticService;
@@ -62,19 +67,37 @@ public class CdcWebServer {
     private final ObjectMapper mapper;
     private HttpServer server;
 
-    public CdcWebServer(int port, File dataDir) {
+    public CdcWebServer(int port, File dataDir) throws IOException {
         this.port = port;
+        this.dataPath=dataDir.toPath();
+        String nodesFile=System.getenv("CDC_WORKER_NODES_FILE");
+        this.workers=new WorkerDispatch(dataPath.resolve("worker-assignments.json"),
+                nodesFile==null||nodesFile.isBlank()?null:java.nio.file.Path.of(nodesFile));
+        try {
         this.store = new PlatformStore(dataDir);
         this.auditLog = new AuditLog(dataDir.toPath().resolve("audit.jsonl"));
+        this.quality = new QualityCenter(dataDir.toPath().resolve("quality.json"), store, parity, paritySlots);
         this.authService = new AuthService(store);
         this.diagnosticService = new DiagnosticService();
         this.taskRunnerService = new TaskRunnerService(store, diagnosticService, dataDir.toPath().resolve("checkpoints"));
         this.mapper = new ObjectMapper()
                 .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
+        taskRunnerService.attachWorkers(workers);
+        }catch(RuntimeException e){workers.close();throw e;}
     }
 
     public void start() throws IOException {
-        this.server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
+        String bind = System.getenv().getOrDefault("CDC_WEB_BIND", "127.0.0.1");
+        var address = java.net.InetAddress.getByName(bind);
+        var admin = store.findUser("admin");
+        if (!address.isLoopbackAddress() && admin != null && java.security.MessageDigest.isEqual(
+                AuthService.hashPassword("Admin@2026", admin.salt).getBytes(StandardCharsets.UTF_8),
+                admin.passwordHash.getBytes(StandardCharsets.UTF_8))) {
+            throw new IllegalStateException("请先在本机修改旧默认管理员密码，再开放非回环地址");
+        }
+        try{
+            this.server = HttpServer.create(new InetSocketAddress(address, port), 0);
+        }catch(IOException|RuntimeException e){workers.close();throw e;}
         this.server.setExecutor(Executors.newFixedThreadPool(16));
         this.server.createContext("/api/", this::handleApi);
         this.server.createContext("/", this::handleStatic);
@@ -84,24 +107,26 @@ public class CdcWebServer {
                         new Thread(
                                 () -> {
                                     LOG.info("Shutting down CDC Web Platform...");
-                                    taskRunnerService.shutdownAll();
-                                    if (server != null)
-                                        server.stop(1);
+                                    stop();
                                 }));
 
         this.server.start();
+        quality.start();
+        workers.startHeartbeat();
         LOG.info("======================================================================");
-        LOG.info("  Flink CDC 3.7.0 Dameng 8 -> StarRocks 可视化同步平台已启动!");
-        LOG.info("  访问地址: http://localhost:{}", port);
-        LOG.info("  默认账号: admin / Admin@2026 (登录后可在安全设置中修改密码)");
+        LOG.info("  DataSyncPilot 多源异构实时数据同步平台已启动!");
+        LOG.info("  HTTP 监听地址: {}:{}", bind, port);
+        LOG.info("  管理员账号: admin；首次初始化使用 CDC_ADMIN_INITIAL_PASSWORD");
         LOG.info("======================================================================");
     }
 
+    private void closeWorkerDispatch(){if(workers!=null&&taskRunnerService.embeddedExecutionsStopped())try{workers.close();}catch(IOException e){LOG.warn("Cannot close worker ledger",e);}}
+
     public void stop() {
+        if (server != null) server.stop(1);
+        quality.close();
         taskRunnerService.shutdownAll();
-        if (server != null) {
-            server.stop(1);
-        }
+        closeWorkerDispatch();
     }
 
     private void handleStatic(HttpExchange ex) throws IOException {
@@ -422,6 +447,23 @@ public class CdcWebServer {
                 }
             }
 
+            if ("GET".equals(method) && "/api/workers".equals(path)) {
+                sendJson(ex,200,workers==null?List.of():workers.cachedNodes());return;
+            }
+
+            if("POST".equals(method)&&"/api/workers/reload".equals(path)){
+                requireAdmin(session);
+                sendJson(ex,200,Map.of("configured",workers.reload()));return;
+            }
+            if("PUT".equals(method)&&path.startsWith("/api/workers/")&&path.endsWith("/maintenance")){
+                requireAdmin(session);
+                String id=path.substring("/api/workers/".length(),path.length()-"/maintenance".length());
+                Map<String,Boolean> body=readJson(ex,new TypeReference<>(){});
+                if(body==null||body.get("enabled")==null)throw new IllegalArgumentException("Missing maintenance state");
+                workers.setMaintenance(id,body.get("enabled"));
+                sendJson(ex,200,Map.of("id",id,"maintenance",body.get("enabled")));return;
+            }
+
             // Tasks CRUD, YAML preview, Start/Stop/Logs
             if ("GET".equals(method) && "/api/tasks".equals(path)) {
                 List<Map<String, Object>> result = new ArrayList<>();
@@ -435,8 +477,12 @@ public class CdcWebServer {
                 PlatformModels.SyncTaskConfig t = readJson(ex, PlatformModels.SyncTaskConfig.class);
                 TaskRunnerService.authorizeRemoteCluster(session.role, t,
                         t.id == null || t.id.isBlank() ? null : store.findTask(t.id));
-                var saved = store.saveTask(t);
-                taskRunnerService.reconcilePosition(saved.id);
+                PlatformModels.SyncTaskConfig saved;
+                synchronized(taskRunnerService){
+                    taskRunnerService.requirePlacementChangeAllowed(t);
+                    saved=store.saveTask(t);
+                    taskRunnerService.reconcilePosition(saved.id);
+                }
                 auditResource = "/api/tasks/" + saved.id;
                 sendJson(ex, 200, enrichTask(saved));
                 return;
@@ -458,17 +504,23 @@ public class CdcWebServer {
                     PlatformModels.SyncTaskConfig t = readJson(ex, PlatformModels.SyncTaskConfig.class);
                     t.id = taskId;
                     TaskRunnerService.authorizeRemoteCluster(session.role, t, store.findTask(taskId));
-                    var saved = store.saveTask(t);
-                    taskRunnerService.reconcilePosition(saved.id);
+                    PlatformModels.SyncTaskConfig saved;
+                    synchronized(taskRunnerService){
+                        taskRunnerService.requirePlacementChangeAllowed(t);
+                        saved=store.saveTask(t);
+                        taskRunnerService.reconcilePosition(saved.id);
+                    }
                     sendJson(ex, 200, enrichTask(saved));
                     return;
                 }
                 if (parts.length == 1 && "DELETE".equals(method)) {
                     requireAdmin(session);
-                    taskRunnerService.removeTask(taskId);
-                    boolean deleted = store.deleteTask(taskId);
-                    if (deleted) {
-                        taskRunnerService.discardPosition(taskId);
+                    boolean deleted;
+                    synchronized(taskRunnerService){
+                        taskRunnerService.removeTask(taskId);
+                        deleted=store.deleteTask(taskId);
+                        // Worker checkpoint and pin are intentionally retained as a tombstone.
+                        if(deleted&&!taskRunnerService.workerPinned(taskId)&&!taskRunnerService.sharedPositionBound(taskId))taskRunnerService.discardPosition(taskId);
                     }
                     sendJson(ex, 200, Map.of("deleted", deleted));
                     return;
@@ -512,9 +564,15 @@ public class CdcWebServer {
                     sendJson(ex, 200, enrichTask(savedHandoff));
                     return;
                 }
+                if(parts.length==2&&"migrate".equals(parts[1])&&"POST".equals(method)){
+                    requireAdmin(session);
+                    Map<String,String> body=readJson(ex,new TypeReference<>(){});
+                    if(body==null||!"YES".equals(body.get("confirm")))throw new IllegalArgumentException("Explicit migration confirmation required");
+                    sendJson(ex,200,taskRunnerService.migrateTask(taskId,body.get("destination")));return;
+                }
                 if (parts.length == 2 && "start".equals(parts[1]) && "POST".equals(method)) {
                     var task = requireTask(taskId);
-                    if (TaskRunnerService.remoteCluster(task) != null) {
+                    if (TaskRunnerService.remoteCluster(task) != null || task.workerNode!=null&&!task.workerNode.isBlank()) {
                         requireAdmin(session);
                     }
                     sendJson(ex, 200, taskRunnerService.startTask(taskId));
@@ -524,6 +582,12 @@ public class CdcWebServer {
                     sendJson(ex, 200, taskRunnerService.stopTask(taskId));
                     return;
                 }
+                if(parts.length==2&&"confirm-remote-stopped".equals(parts[1])&&"POST".equals(method)){
+                    requireAdmin(session);requireTask(taskId);
+                    Map<String,Boolean> body=readJson(ex,new TypeReference<>(){});
+                    taskRunnerService.confirmRemoteStopped(taskId,body!=null&&Boolean.TRUE.equals(body.get("confirmed")));
+                    sendJson(ex,200,taskRunnerService.getRuntimeStatus(taskId));return;
+                }
                 if (parts.length == 2 && "reset-position".equals(parts[1]) && "POST".equals(method)) {
                     requireAdmin(session);
                     var task = requireTask(taskId);
@@ -531,41 +595,84 @@ public class CdcWebServer {
                     sendJson(ex, 200, enrichTask(task));
                     return;
                 }
-                if (parts.length == 2 && "POST".equals(method)
-                        && ("parity".equals(parts[1]) || "heal".equals(parts[1]))) {
-                    boolean heal = "heal".equals(parts[1]);
-                    if (heal) requireAdmin(session);
-                    var request = readJson(ex, ParityService.Request.class);
-                    if (request == null) throw new IllegalArgumentException("缺少对账参数");
-                    if (!paritySlots.tryAcquire()) {
-                        sendJson(ex, 429, Map.of("error", "已有对账请求正在处理，请稍后重试"));
-                        return;
+                if (parts.length == 2 && "quality-schedule".equals(parts[1])) {
+                    requireTask(taskId);
+                    if ("GET".equals(method)) {
+                        sendJson(ex, 200, quality.schedule(taskId)); return;
                     }
-                    try {
-                        if (heal) {
+                    if ("PUT".equals(method)) {
+                        requireAdmin(session);
+                        sendJson(ex, 200, quality.configure(taskId, readJson(ex, QualityCenter.ScheduleInput.class))); return;
+                    }
+                }
+                if (parts.length == 2 && "quality-reports".equals(parts[1]) && "GET".equals(method)) {
+                    requireTask(taskId); sendJson(ex, 200, quality.reports(taskId)); return;
+                }
+                if (parts.length == 2 && "repair-plans".equals(parts[1])) {
+                    requireTask(taskId);
+                    if ("GET".equals(method)) { sendJson(ex, 200, quality.plans(taskId)); return; }
+                    if ("POST".equals(method)) {
+                        sendJson(ex, 200, quality.createFromPreview(taskId, session.username, readJson(ex, QualityCenter.PlanInput.class))); return;
+                    }
+                }
+                if (parts.length == 4 && "repair-plans".equals(parts[1]) && "POST".equals(method)) {
+                    requireAdmin(session);
+                    requireTask(taskId);
+                    String planId=parts[2];
+                    if ("approve".equals(parts[3]) || "reject".equals(parts[3])) {
+                        sendJson(ex, 200, quality.approve(taskId,planId,session.username,"approve".equals(parts[3])));return;
+                    }
+                    if ("execute".equals(parts[3])) {
+                        Map<String,Boolean> body=readJson(ex,new TypeReference<>() {});
+                        if (!paritySlots.tryAcquire()) { sendJson(ex,429,Map.of("error","对账繁忙"));return; }
+                        try {
                             Object result;
-                            synchronized (taskRunnerService) {
-                                var task = requireTask(taskId);
-                                var sink = requireDataSource(task.sinkId);
-                                for (var candidate : store.listTasks()) {
-                                    if (!task.sinkId.equals(candidate.sinkId)) continue;
-                                    String status = String.valueOf(
-                                            taskRunnerService.getRuntimeStatus(candidate.id).get("status"));
-                                    if (TaskRunnerService.isActive(status)) {
-                                        throw new IllegalArgumentException("请先确认写入该目标数据源的同步作业已停止");
-                                    }
+                            synchronized(taskRunnerService) {
+                                var task=requireTask(taskId);
+                                if(task.postgresFencing)throw new IllegalStateException("Fenced task repair requires dedicated fenced repair transaction; currently disabled");
+                                var source=requireDataSource(task.sourceId);
+                                var sink=requireDataSource(task.sinkId);
+                                for(var candidate:store.listTasks()) {
+                                    var candidateSink=store.findDataSource(candidate.sinkId);
+                                    var candidateSource=store.findDataSource(candidate.sourceId);
+                                    if(!task.sinkId.equals(candidate.sinkId)&&!task.sourceId.equals(candidate.sourceId)
+                                            &&!sameDatabaseEndpoint(sink,candidateSink)&&!sameDatabaseEndpoint(source,candidateSink)
+                                            &&!sameDatabaseEndpoint(sink,candidateSource))continue;
+                                    String status=String.valueOf(taskRunnerService.getRuntimeStatus(candidate.id).get("status"));
+                                    if(TaskRunnerService.isActive(status))throw new IllegalStateException("请先停止相关同步作业");
                                 }
-                                result = parity.repair(requireDataSource(task.sourceId), sink, task, request);
+                                var request=quality.claimRepair(taskId,planId,body!=null&&Boolean.TRUE.equals(body.get("confirmQuiesced")));
+                                ParityService.RepairResult repaired;
+                                try {
+                                    if(store.findTask(taskId)!=task||store.findDataSource(task.sourceId)!=source
+                                            ||store.findDataSource(task.sinkId)!=sink)
+                                        throw new IllegalStateException("任务或数据源配置已变化");
+                                    repaired=parity.repair(source,sink,task,request);
+                                }catch(Exception e) {
+                                    quality.finishRepair(taskId,planId,null);
+                                    throw new IllegalStateException("补数未确认完成，禁止重复执行该计划；请重新对账检查目标数据",e);
+                                }
+                                result=quality.finishRepair(taskId,planId,repaired);
                             }
-                            sendJson(ex, 200, result);
-                        } else {
-                            var task = requireTask(taskId);
-                            sendJson(ex, 200, parity.check(requireDataSource(task.sourceId),
-                                    requireDataSource(task.sinkId), task, request));
-                        }
-                    } finally {
-                        paritySlots.release();
+                            sendJson(ex,200,result);return;
+                        }finally{paritySlots.release();}
                     }
+                }
+                if (parts.length == 2 && "heal".equals(parts[1]) && "POST".equals(method)) {
+                    sendJson(ex, 409, Map.of("error","直接补数已禁用，请使用审批计划")); return;
+                }
+                if (parts.length == 2 && "parity".equals(parts[1]) && "POST".equals(method)) {
+                    var request=readJson(ex,ParityService.Request.class);
+                    if(request==null)throw new IllegalArgumentException("缺少对账参数");
+                    if(!paritySlots.tryAcquire()){sendJson(ex,429,Map.of("error","已有对账请求正在处理，请稍后重试"));return;}
+                    try{
+                        var preview=quality.checkPreview(taskId,request,session.username);
+                        com.fasterxml.jackson.databind.node.ObjectNode response=mapper.valueToTree(preview.result());
+                        response.put("previewId",preview.previewId());
+                        response.put("previewExpiresAt",preview.previewExpiresAt());
+                        sendJson(ex,200,response);
+                    }
+                    finally{paritySlots.release();}
                     return;
                 }
                 if (parts.length == 2 && "logs".equals(parts[1]) && "GET".equals(method)) {
@@ -614,6 +721,11 @@ public class CdcWebServer {
     /**
      * 基于已有任务模板一键克隆出新地市的同步任务（复用全套表清单、主键映射、Transform 规则与调优参数，仅替换源库与地市标识）。
      */
+    private static boolean sameDatabaseEndpoint(PlatformModels.DataSourceConfig a, PlatformModels.DataSourceConfig b) {
+        return a != null && b != null && a.port == b.port && a.host != null && b.host != null
+                && a.host.trim().equalsIgnoreCase(b.host.trim()); // conservatively block all DBs on same host/port
+    }
+
     private PlatformModels.SyncTaskConfig cloneTaskForCity(
             PlatformModels.SyncTaskConfig tpl, Map<String, String> overrides) {
         PlatformModels.SyncTaskConfig copy = new PlatformModels.SyncTaskConfig();
@@ -637,6 +749,8 @@ public class CdcWebServer {
         }
         copy.lowerCaseTableName = tpl.lowerCaseTableName;
         copy.dlqEnabled = tpl.dlqEnabled;
+        copy.allowKeyless = false; // every new task must explicitly accept unsafe keyless writes
+        copy.postgresFencing = tpl.postgresFencing; // cannot silently clone a protected job into an unprotected one
         copy.tableColumns = tpl.tableColumns == null ? new LinkedHashMap<>()
                 : new LinkedHashMap<>(tpl.tableColumns);
         copy.customMappings = tpl.customMappings == null
@@ -653,6 +767,8 @@ public class CdcWebServer {
         copy.snapshotChunkSize = tpl.snapshotChunkSize;
         copy.snapshotChunkSleepMs = tpl.snapshotChunkSleepMs;
         copy.sinkBatchSize = tpl.sinkBatchSize;
+        copy.sinkBatchMaxMiB=tpl.sinkBatchMaxMiB;
+        copy.sinkEventMaxMiB=tpl.sinkEventMaxMiB;
         copy.autoCreateTable = tpl.autoCreateTable;
         copy.ignoreDropColumn = tpl.ignoreDropColumn;
         copy.cityTagColumn = tpl.cityTagColumn;

@@ -1,0 +1,22 @@
+[Unit]
+Description=DataSyncPilot controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=datasync
+Group=datasync
+WorkingDirectory=/opt/datasyncpilot
+EnvironmentFile=/etc/datasyncpilot/master.env
+ExecStart=/opt/datasyncpilot/deploy/start.sh master 18080 /var/lib/datasyncpilot/master
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+KillMode=control-group
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
