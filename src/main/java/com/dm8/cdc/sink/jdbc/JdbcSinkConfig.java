@@ -17,6 +17,9 @@ public class JdbcSinkConfig implements Serializable {
     private final boolean dlqEnabled;
     private final boolean allowKeyless;
     private final JdbcFence fence;
+    public static final long DEFAULT_BATCH_BYTES=8L*1024*1024;
+    public static final long DEFAULT_EVENT_BYTES=32L*1024*1024;
+    private final long batchBytes,eventBytes;
 
     public JdbcSinkConfig(
             String dialect,
@@ -57,6 +60,13 @@ public class JdbcSinkConfig implements Serializable {
 
     public JdbcSinkConfig(String dialect,String url,String username,String password,int batchSize,long flushIntervalMs,
             boolean autoCreateTable,boolean ignoreDropColumn,boolean dlqEnabled,boolean allowKeyless,JdbcFence fence){
+        this(dialect,url,username,password,batchSize,flushIntervalMs,autoCreateTable,ignoreDropColumn,dlqEnabled,allowKeyless,fence,DEFAULT_BATCH_BYTES,DEFAULT_EVENT_BYTES);
+    }
+    public JdbcSinkConfig(String dialect,String url,String username,String password,int batchSize,long flushIntervalMs,
+            boolean autoCreateTable,boolean ignoreDropColumn,boolean dlqEnabled,boolean allowKeyless,JdbcFence fence,long batchBytes,long eventBytes){
+        if(batchBytes<64*1024||eventBytes<batchBytes||eventBytes>64L*1024*1024)throw new IllegalArgumentException("JDBC byte limits require 64 KiB <= batch <= event <= 64 MiB");
+        if(batchSize>100000)throw new IllegalArgumentException("JDBC batch size exceeds 100000 events");
+        this.batchBytes=batchBytes;this.eventBytes=eventBytes;
         if(fence!=null&&(!"postgres".equalsIgnoreCase(dialect)||url==null||!url.startsWith("jdbc:postgresql:")
                 ||autoCreateTable||allowKeyless))
             throw new IllegalArgumentException("Fenced sink requires PostgreSQL, precreated tables and primary keys");
@@ -73,6 +83,9 @@ public class JdbcSinkConfig implements Serializable {
         this.ignoreDropColumn = ignoreDropColumn;
     }
 
+    // Old serialized configurations have zero in newly added fields.
+    public long getBatchBytes(){return batchBytes==0?DEFAULT_BATCH_BYTES:batchBytes;}
+    public long getEventBytes(){return eventBytes==0?DEFAULT_EVENT_BYTES:eventBytes;}
     public JdbcFence getFence(){return fence;}
     void fenceTransaction(java.sql.Connection conn)throws java.sql.SQLException{if(fence!=null)fence.verify(conn);}
 

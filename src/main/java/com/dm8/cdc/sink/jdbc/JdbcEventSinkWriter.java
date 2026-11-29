@@ -62,7 +62,12 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
     private final List<DataChangeEvent> buffer = new ArrayList<>();
 
     private Connection connection;
-    private boolean failed;
+    private boolean failed,closed;
+    private volatile long bufferedBytes,peakBufferedBytes,committedEvents,committedBatches,retries,flushFailures,lastFlushMillis;
+    private volatile int bufferedEvents;
+    public record Statistics(long bufferedBytes,long peakBufferedBytes,int bufferedEvents,long committedEvents,long committedBatches,long retries,long flushFailures,long lastFlushMillis){}
+    public Statistics statistics(){return new Statistics(bufferedBytes,peakBufferedBytes,bufferedEvents,committedEvents,committedBatches,retries,flushFailures,lastFlushMillis);}
+    private void clearBuffer(){buffer.clear();bufferedBytes=0;bufferedEvents=0;}
     private final java.nio.file.Path dlqDirectory;
     private long lastFlushTimeMs = System.currentTimeMillis();
 
@@ -128,8 +133,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         timeService.registerTimer(
                 next,
                 ts -> {
-                    flushBuffer();
-                    scheduleFlushTimer(timeService);
+                    if(!closed&&!failed){flushBuffer();scheduleFlushTimer(timeService);}
                 });
     }
 
@@ -143,7 +147,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
 
     @Override
     public void write(Event event, Context context) throws IOException {
-        if (failed) throw new IOException("JDBC sink writer has failed; recover from checkpoint");
+        if (failed||closed) throw new IOException("JDBC sink writer is closed or failed; recover from checkpoint");
         if (event instanceof SchemaChangeEvent) {
             // Flush pending DML before switching schema state
             flushBuffer();
@@ -166,9 +170,18 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         }
 
         if (event instanceof DataChangeEvent) {
-            buffer.add((DataChangeEvent) event);
+            DataChangeEvent change=(DataChangeEvent)event;
+            TableWriterState state=tableStates.get(change.tableId());
+            long bytes;
+            try{
+                if(state==null)throw new IOException("Received data before schema registration");
+                bytes=JdbcEventBudget.estimate(change,state.fieldGetters,config.getEventBytes());
+            }catch(IOException|RuntimeException e){failed=true;flushFailures++;clearBuffer();throw e;}
+            if(!buffer.isEmpty()&&bytes>config.getBatchBytes()-bufferedBytes)flushBuffer();
+            buffer.add(change);bufferedBytes+=bytes;bufferedEvents=buffer.size();
+            peakBufferedBytes=Math.max(peakBufferedBytes,bufferedBytes);
             long now = System.currentTimeMillis();
-            if (buffer.size() >= config.getBatchSize()
+            if (buffer.size() >= config.getBatchSize()||bufferedBytes>=config.getBatchBytes()
                     || (now - lastFlushTimeMs) >= config.getFlushIntervalMs()) {
                 flushBuffer();
             }
@@ -182,12 +195,13 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
 
     private void flushBuffer() throws IOException {
         if (failed) throw new IOException("JDBC sink writer has failed; recover from checkpoint");
+        long start=System.nanoTime();
         try {
             flushBufferInternal();
         } catch (IOException | RuntimeException e) {
-            failed = true;
+            failed = true;flushFailures++;clearBuffer();
             throw e;
-        }
+        }finally{lastFlushMillis=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start);}
     }
 
     private void flushBufferInternal() throws IOException {
@@ -198,6 +212,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         SQLException lastErr = null;
         for (int attempt = 1; attempt <= 2; attempt++) {
             boolean executing = false;
+            boolean committing=false;
             try {
                 if (connection == null || connection.isClosed()) {
                     openConnection();
@@ -206,12 +221,15 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 executing = true;
                 executeBatch(buffer);
                 executing = false;
+                committing=true;
                 connection.commit();
+                committing=false;
+                committedEvents+=buffer.size();committedBatches++;
                 LOG.debug(
                         "[JDBC Sink:{}] Flushed {} change events in batch successfully",
                         dialect.name(),
                         buffer.size());
-                buffer.clear();
+                clearBuffer();
                 lastFlushTimeMs = System.currentTimeMillis();
                 return;
             } catch (SQLException e) {
@@ -225,6 +243,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 } catch (SQLException rollback) {
                     e.addSuppressed(rollback);
                 }
+                if(committing)throw new IOException("JDBC commit outcome unknown; stop and recover from checkpoint",e);
                 if(config.getFence()!=null&&"55000".equals(e.getSQLState()))throw new IOException("PostgreSQL fencing rejected stale execution",e);
                 if (config.isDlqEnabled() && executing && rolledBack && isRowError(e)) {
                     flushIndividually();
@@ -237,6 +256,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                         attempt,
                         e.getMessage());
                 if (attempt == 1) {
+                    retries++;
                     try {
                         openConnection();
                     } catch (SQLException ignored) {
@@ -279,12 +299,13 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 throw new IOException("JDBC row quarantined; fix source/target and recover from checkpoint", e);
             }
             try {
-                connection.commit();
+                connection.commit();committedEvents++;committedBatches++;
             } catch (SQLException e) {
                 throw new IOException("Failed to commit JDBC row", e);
             }
             iterator.remove();
         }
+        clearBuffer();
     }
 
     static String targetFingerprint(String url) {
@@ -625,9 +646,11 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
 
     @Override
     public void close() throws Exception {
+        if(closed)return;
         try {
             if (!failed) flushBuffer();
         } finally {
+            closed=true;clearBuffer();
             closeConnectionQuietly();
         }
     }

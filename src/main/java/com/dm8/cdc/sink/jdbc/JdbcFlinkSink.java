@@ -26,6 +26,16 @@ public class JdbcFlinkSink implements Sink<Event> {
 
     @Override
     public SinkWriter<Event> createWriter(WriterInitContext context) throws IOException {
-        return new JdbcEventSinkWriter(config, context.getProcessingTimeService());
+        var writer=new JdbcEventSinkWriter(config, context.getProcessingTimeService());
+        var metrics=context.metricGroup().addGroup("datasyncpilotJdbc");
+        metrics.gauge("bufferedBytes",()->writer.statistics().bufferedBytes());
+        metrics.gauge("peakBufferedBytes",()->writer.statistics().peakBufferedBytes());
+        metrics.gauge("bufferedEvents",()->writer.statistics().bufferedEvents());
+        metrics.gauge("committedEvents",()->writer.statistics().committedEvents());
+        metrics.gauge("committedBatches",()->writer.statistics().committedBatches());
+        metrics.gauge("retries",()->writer.statistics().retries());
+        metrics.gauge("flushFailures",()->writer.statistics().flushFailures());
+        metrics.gauge("lastFlushMillis",()->writer.statistics().lastFlushMillis());
+        return writer;
     }
 }

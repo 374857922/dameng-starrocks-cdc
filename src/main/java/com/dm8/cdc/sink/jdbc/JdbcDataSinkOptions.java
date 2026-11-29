@@ -39,6 +39,10 @@ public final class JdbcDataSinkOptions {
                     .defaultValue(200)
                     .withDescription("Number of events to buffer before flushing to JDBC target.");
 
+    public static final ConfigOption<Long> BATCH_BYTES=ConfigOptions.key("sink.batch-max-bytes")
+            .longType().defaultValue(JdbcSinkConfig.DEFAULT_BATCH_BYTES).withDescription("Estimated buffered event bytes per writer; larger valid events flush alone.");
+    public static final ConfigOption<Long> EVENT_BYTES=ConfigOptions.key("sink.event-max-bytes")
+            .longType().defaultValue(JdbcSinkConfig.DEFAULT_EVENT_BYTES).withDescription("Maximum estimated bytes of one event including before and after; reject larger events.");
     public static final ConfigOption<Long> FLUSH_INTERVAL_MS =
             ConfigOptions.key("sink.flush-interval-ms")
                     .longType()
