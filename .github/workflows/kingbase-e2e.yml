@@ -1,0 +1,123 @@
+name: KingbaseES real CDC acceptance
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/source-and-worker-reliability]
+    paths:
+      - '.github/workflows/kingbase-e2e.yml'
+      - 'deploy/kingbase-ci.sh'
+permissions:
+  contents: read
+jobs:
+  kingbase:
+    name: Kingbase V8R6 to StarRocks / ${{ matrix.rows }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        rows: [1000, 100000]
+    env:
+      CDC_E2E_ALLOW_DDL: "YES"
+      CDC_E2E_SOURCE_TYPE: kingbase
+      CDC_E2E_SOURCE_HOST: 127.0.0.1
+      CDC_E2E_SOURCE_PORT: 54321
+      CDC_E2E_SOURCE_DATABASE: test
+      CDC_E2E_SOURCE_NAMESPACE: public
+      CDC_E2E_SOURCE_USER: system
+      CDC_E2E_SOURCE_PASSWORD: 'DspCi_Only9_2026!'
+      CDC_E2E_SOURCE_TIME_ZONE: UTC
+      CDC_E2E_TARGET_TYPE: starrocks
+      CDC_E2E_TARGET_HOST: 127.0.0.1
+      CDC_E2E_TARGET_PORT: 9030
+      CDC_E2E_TARGET_DATABASE: dsp_it
+      CDC_E2E_TARGET_NAMESPACE: dsp_it
+      CDC_E2E_TARGET_USER: root
+      CDC_E2E_TARGET_PASSWORD: ephemeral-test-password
+      CDC_E2E_TARGET_LOAD_URL: 127.0.0.1:8040
+      CDC_E2E_TARGET_TIME_ZONE: UTC
+      CDC_E2E_BULK_ROWS: ${{ matrix.rows }}
+      CDC_E2E_PHASE_MINUTES: "15"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Verify authorized vendor inputs, start Kingbase and probe logical decoding
+        env:
+          KINGBASE_CI_IMAGE_URL: ${{ secrets.KINGBASE_CI_IMAGE_URL }}
+          KINGBASE_CI_IMAGE_SHA256: ${{ vars.KINGBASE_CI_IMAGE_SHA256 }}
+          KINGBASE_CI_IMAGE_TAG: ${{ vars.KINGBASE_CI_IMAGE_TAG }}
+          KINGBASE_CI_CONNECTOR_URL: ${{ secrets.KINGBASE_CI_CONNECTOR_URL }}
+        run: bash deploy/kingbase-ci.sh
+      - name: Start pinned StarRocks test instance
+        shell: bash
+        run: |
+          docker run -d --name dsp-starrocks --network host starrocks/allin1-ubuntu:4.1.4
+          sr(){ docker exec dsp-starrocks mysql -h127.0.0.1 -P9030 -uroot "$@"; }
+          ready=0
+          for i in $(seq 1 120); do
+            if sr -e 'CREATE DATABASE IF NOT EXISTS dsp_it; CREATE TABLE IF NOT EXISTS dsp_it.readiness (id INT NOT NULL, v INT) PRIMARY KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES("replication_num"="1"); INSERT INTO dsp_it.readiness VALUES (1,1);' >/dev/null 2>&1; then ready=1; break; fi
+            sleep 3
+          done
+          test "$ready" -eq 1
+          sr -e "ALTER USER 'root' IDENTIFIED BY 'ephemeral-test-password';"
+          docker exec dsp-starrocks mysql -h127.0.0.1 -P9030 -uroot -pephemeral-test-password -e 'SELECT VERSION(); SHOW BACKENDS;'
+      - name: Check duplicate Stream Load label does not overwrite committed payload
+        shell: bash
+        run: |
+          label="dsp_ci_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          load(){ curl --fail-with-body --max-time 60 --location-trusted -u root:ephemeral-test-password -H "label:$label" -H 'Expect: 100-continue' -H 'column_separator:,' -H 'strict_mode:true' -H 'max_filter_ratio:0' -T "$1" http://127.0.0.1:8030/api/dsp_it/readiness/_stream_load; }
+          printf '2,100\n' > first-load.csv
+          printf '2,999\n' > duplicate-load.csv
+          load first-load.csv > first-load.json
+          load duplicate-load.csv > duplicate-load.json
+          python3 - <<'PY'
+          import json
+          first=json.load(open('first-load.json'))
+          duplicate=json.load(open('duplicate-load.json'))
+          assert first['Status']=='Success' and int(first.get('NumberFilteredRows',0))==0,first
+          assert duplicate['Status']=='Label Already Exists',duplicate
+          PY
+          docker exec dsp-starrocks mysql -h127.0.0.1 -P9030 -uroot -pephemeral-test-password -NBe 'SELECT v FROM dsp_it.readiness WHERE id=2' | grep -x 100
+      - name: Run packaged Kingbase CDC recovery (no mock)
+        run: mvn -B -ntp -Pcdc-e2e verify
+      - name: Require executed recovery and fresh checkpoints
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          reports=list(Path('target/failsafe-reports').glob('TEST-*DomesticCdcRecoveryIT.xml'))
+          assert len(reports)==1,reports
+          r=ET.parse(reports[0]).getroot()
+          assert int(r.attrib['tests'])>=1 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
+          PY
+      - name: Collect synthetic fixture diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p target/kingbase-ci-diagnostics
+          for f in /tmp/junit-*/first.log /tmp/junit-*/recovered.log; do
+            test -f "$f" || continue
+            n="$(basename "$(dirname "$f")")-$(basename "$f")"
+            sed -E 's/DspCi_Only9_2026!|ephemeral-test-password/[redacted]/g' "$f" > "target/kingbase-ci-diagnostics/$n"
+            tail -n 120 "target/kingbase-ci-diagnostics/$n"
+          done
+      - name: Remove test-only containers and vendor files
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f -v dsp-kingbase dsp-starrocks 2>/dev/null || true
+          rm -f target/vendor/debezium-connector-kingbase-1.9.7.Final.jar
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kingbase-e2e-${{ matrix.rows }}
+          path: |
+            target/failsafe-reports/TEST-*DomesticCdcRecoveryIT.xml
+            target/kingbase-ci-diagnostics/
+          if-no-files-found: warn

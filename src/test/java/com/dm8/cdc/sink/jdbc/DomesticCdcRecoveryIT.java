@@ -275,7 +275,7 @@ class DomesticCdcRecoveryIT {
             try (var conn = open(); var st = conn.createStatement()) {
                 st.execute(sql);
                 owned = true;
-                if("postgres".equals(config.type))st.execute("ALTER TABLE "+table+" REPLICA IDENTITY FULL");
+                if(List.of("postgres","kingbase").contains(config.type))st.execute("ALTER TABLE "+table+" REPLICA IDENTITY FULL");
             }
         }
 
