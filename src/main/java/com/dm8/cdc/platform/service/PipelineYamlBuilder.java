@@ -259,6 +259,10 @@ public final class PipelineYamlBuilder {
             sb.append("  sink.flush-interval-ms: ")
                     .append(task.flushIntervalMs > 0 ? task.flushIntervalMs : 2000)
                     .append("\n");
+            if(task.sinkBatchSize>100000||task.sinkBatchMaxMiB<1||task.sinkEventMaxMiB<task.sinkBatchMaxMiB||task.sinkEventMaxMiB>64)
+                throw new IllegalArgumentException("JDBC 批量上限 100000 行，字节限制必须满足 1 MiB <= 批量 <= 单事件 <= 64 MiB");
+            sb.append("  sink.batch-max-bytes: ").append(task.sinkBatchMaxMiB*1048576L).append("\n");
+            sb.append("  sink.event-max-bytes: ").append(task.sinkEventMaxMiB*1048576L).append("\n");
             sb.append("  auto-create-table: ").append(!"tidb".equals(srcType) && task.autoCreateTable).append("\n");
             if (task.dlqEnabled) {
                 sb.append("  sink.dlq-enabled: true\n");

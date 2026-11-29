@@ -62,6 +62,8 @@ public final class PlatformModels {
         public long snapshotChunkSleepMs = 0L;
         /** 通用 JDBC 目标库每批提交条数（默认 1000，省厅大并发建议 1000~2000 减少 COMMIT 刷盘） */
         public int sinkBatchSize = 1000;
+        public int sinkBatchMaxMiB = 8;
+        public int sinkEventMaxMiB = 32;
         /** 通用 JDBC 目标库是否自动建表（省厅已提前建好 LIST 分区表时建议关闭） */
         public boolean autoCreateTable = true;
         /** 通用 JDBC 安全演进模式：自动拦截 DROP COLUMN，防止单地市删列破坏全省汇总表 */

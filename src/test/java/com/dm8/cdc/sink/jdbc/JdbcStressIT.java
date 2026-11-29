@@ -153,6 +153,37 @@ class JdbcStressIT {
                     "committedBatches",stats.committedBatches(),"peakEstimatedWriterBytes",stats.peakBufferedBytes(),"seconds",(System.nanoTime()-start)/1e9));
         }
     }
+    @Test @Timeout(value=75,unit=TimeUnit.MINUTES)
+    void repeatedUpdatesSoakWithStableCardinality()throws Exception{
+        int seconds=number("CDC_STRESS_SOAK_SECONDS",15,15,3600),count=2000;
+        try(var f=new Fixture();var w=new JdbcEventSinkWriter(config())){
+            w.write(f.event(),null);
+            for(int i=1;i<=count;i++)w.write(DataChangeEvent.insertEvent(f.table,row(i,0)),null);
+            w.flush(false);
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(seconds),started=System.nanoTime();
+            var mem=java.lang.management.ManagementFactory.getMemoryMXBean();
+            long heapPeak=0,gcStart=gcMillis(),maxFlush=0;
+            int round=0;
+            do{
+                round++;
+                for(int i=1;i<=count;i++)w.write(DataChangeEvent.updateEvent(f.table,row(i,round-1),row(i,round)),null);
+                w.flush(false);maxFlush=Math.max(maxFlush,w.statistics().lastFlushMillis());
+                heapPeak=Math.max(heapPeak,mem.getHeapMemoryUsage().getUsed());
+            }while(System.nanoTime()<deadline);
+            var stats=w.statistics();
+            assertEquals((long)count*(round+1),stats.committedEvents());
+            assertEquals(0,stats.flushFailures());assertEquals(0,stats.bufferedBytes());assertTrue(stats.peakBufferedBytes()<=BATCH);
+            try(var c=connect();var st=c.createStatement();var rs=st.executeQuery("SELECT id,rev,body,bin_data FROM "+f.name+" ORDER BY id")){
+                for(int i=1;i<=count;i++){assertTrue(rs.next());assertEquals(i,rs.getInt(1));assertEquals(round,rs.getInt(2));
+                    assertEquals(body(i,round),rs.getString(3));assertArrayEquals(binary(i,round),rs.getBytes(4));}
+                assertFalse(rs.next());
+            }
+            report.put("soak",Map.of("seconds",(System.nanoTime()-started)/1e9,"rounds",round,"verifiedRows",count,
+                    "committedEvents",stats.committedEvents(),"peakSampledHeapBytes",heapPeak,"gcMillis",gcMillis()-gcStart,
+                    "maxSampledFlushMillis",maxFlush,"peakEstimatedWriterBytes",stats.peakBufferedBytes(),"retries",stats.retries()));
+        }
+    }
+    private static long gcMillis(){return java.lang.management.ManagementFactory.getGarbageCollectorMXBeans().stream().mapToLong(b->Math.max(0,b.getCollectionTime())).sum();}
     @Test @Timeout(value=2,unit=TimeUnit.MINUTES)
     void disconnectedTargetReconnectsWithoutLosingRows()throws Exception{
         try(var f=new Fixture();var w=new JdbcEventSinkWriter(config())){

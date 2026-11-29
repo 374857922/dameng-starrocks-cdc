@@ -767,6 +767,8 @@ public class CdcWebServer {
         copy.snapshotChunkSize = tpl.snapshotChunkSize;
         copy.snapshotChunkSleepMs = tpl.snapshotChunkSleepMs;
         copy.sinkBatchSize = tpl.sinkBatchSize;
+        copy.sinkBatchMaxMiB=tpl.sinkBatchMaxMiB;
+        copy.sinkEventMaxMiB=tpl.sinkEventMaxMiB;
         copy.autoCreateTable = tpl.autoCreateTable;
         copy.ignoreDropColumn = tpl.ignoreDropColumn;
         copy.cityTagColumn = tpl.cityTagColumn;

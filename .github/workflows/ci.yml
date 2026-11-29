@@ -5,6 +5,19 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      stress_rows:
+        description: 'Rows per JDBC stress database (1000–10000000)'
+        default: '1000000'
+        type: string
+      stress_writers:
+        description: 'Concurrent JDBC writers (1–16)'
+        default: '4'
+        type: string
+      soak_seconds:
+        description: 'Repeated update soak seconds (15–3600)'
+        default: '300'
+        type: string
 
 permissions:
   contents: read
@@ -111,7 +124,7 @@ jobs:
   jdbc-integration:
     name: Real JDBC / ${{ matrix.dialect }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 180 || 35 }}
     strategy:
       fail-fast: false
       matrix:
@@ -184,8 +197,9 @@ jobs:
           PY
       - name: Run concurrent JDBC stress with bounded heap
         env:
-          CDC_STRESS_ROWS: "100000"
-          CDC_STRESS_WRITERS: "4"
+          CDC_STRESS_ROWS: ${{ inputs.stress_rows || '100000' }}
+          CDC_STRESS_WRITERS: ${{ inputs.stress_writers || '4' }}
+          CDC_STRESS_SOAK_SECONDS: ${{ inputs.soak_seconds || '15' }}
         run: mvn -B -ntp -Pjdbc-stress -DskipTests=false verify
       - name: Require stress results
         shell: bash
@@ -196,7 +210,7 @@ jobs:
           reports=list(Path('target/failsafe-reports').glob('TEST-*JdbcStressIT.xml'))
           assert len(reports)==1, reports
           r=ET.parse(reports[0]).getroot()
-          assert int(r.attrib['tests'])>=3 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
+          assert int(r.attrib['tests'])>=4 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
           assert Path('target/stress-report.json').is_file()
           PY
       - name: Publish stress metrics

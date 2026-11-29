@@ -616,6 +616,8 @@ async function openTaskModal(taskId) {
     document.getElementById('task-chunk-size').value = existing && existing.snapshotChunkSize !== undefined ? existing.snapshotChunkSize : 100000;
     document.getElementById('task-chunk-sleep-ms').value = existing && existing.snapshotChunkSleepMs !== undefined ? existing.snapshotChunkSleepMs : 0;
     document.getElementById('task-sink-batch-size').value = existing && existing.sinkBatchSize ? existing.sinkBatchSize : 1000;
+    document.getElementById('task-sink-batch-mib').value=existing?.sinkBatchMaxMiB ?? 8;
+    document.getElementById('task-sink-event-mib').value=existing?.sinkEventMaxMiB ?? 32;
     document.getElementById('task-replica').value = existing ? (existing.replicationNum || 1) : 1;
     const remoteFlink = document.getElementById('task-remote-flink');
     remoteFlink.value = existing ? (existing.remoteFlinkCluster || '') : '';
@@ -802,6 +804,8 @@ function collectTaskForm() {
         snapshotChunkSize: isNaN(chunkRaw) ? 100000 : Math.max(0, chunkRaw),
         snapshotChunkSleepMs: isNaN(chunkSleepRaw) ? 0 : Math.max(0, chunkSleepRaw),
         sinkBatchSize: isNaN(sinkBatchRaw) || sinkBatchRaw <= 0 ? 1000 : sinkBatchRaw,
+        sinkBatchMaxMiB: Number(document.getElementById('task-sink-batch-mib').value),
+        sinkEventMaxMiB: Number(document.getElementById('task-sink-event-mib').value),
         autoCreateTable: document.getElementById('task-auto-create-table').checked,
         ignoreDropColumn: document.getElementById('task-ignore-drop-col').checked,
         replicationNum: parseInt(document.getElementById('task-replica').value, 10) || 1,

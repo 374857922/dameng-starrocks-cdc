@@ -520,7 +520,15 @@
                     </div>
                     <div class="form-group">
                         <label>JDBC 批量提交条数 (推荐 1000~2000)</label>
-                        <input type="number" id="task-sink-batch-size" value="1000" min="1">
+                        <input type="number" id="task-sink-batch-size" value="1000" min="1" max="100000">
+                    </div>
+                    <div class="form-group">
+                        <label>JDBC 批缓冲上限 (MiB)</label>
+                        <input type="number" id="task-sink-batch-mib" value="8" min="1" max="64">
+                    </div>
+                    <div class="form-group">
+                        <label>JDBC 单事件上限 (MiB)</label>
+                        <input type="number" id="task-sink-event-mib" value="32" min="1" max="64">
                     </div>
                     <div class="form-group">
                         <label>StarRocks 副本数 (replication_num)</label>
