@@ -75,6 +75,7 @@ public class TaskRunnerService {
     private final DiagnosticService diagnosticService;
     private final Path checkpointRoot;
     private final SharedCheckpointStorage sharedCheckpoints;
+    private final CheckpointStatusCache positionCache=new CheckpointStatusCache();
     private final int embeddedTaskLimit=EmbeddedAdmission.setting("CDC_EMBEDDED_MAX_TASKS",4,1,32);
     private final int embeddedReserveMiB=EmbeddedAdmission.setting("CDC_EMBEDDED_TASK_RESERVE_MIB",512,128,16384);
     private WorkerDispatch workers;
@@ -668,7 +669,11 @@ public class TaskRunnerService {
     }
 
     /** 任务卡片展示的下次启动位点：恢复的检查点编号与完成时间，或配置变化导致的待人工处理状态。 */
-    private Map<String, Object> nextStartPosition(String taskId) {
+    private Map<String,Object> nextStartPosition(String taskId){
+        if(sharedCheckpoints==null)return readNextStartPosition(taskId);
+        return positionCache.get(taskId,()->readNextStartPosition(taskId));
+    }
+    private Map<String, Object> readNextStartPosition(String taskId) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("positionManaged", false);
         m.put("resumeCheckpointId", null);
@@ -813,6 +818,7 @@ public class TaskRunnerService {
 
     public synchronized void shutdownAll() {
         closing=true;
+        positionCache.close();
         for (String id : new ArrayList<>(runningTasks.keySet())) {
             stopTask(id);
         }

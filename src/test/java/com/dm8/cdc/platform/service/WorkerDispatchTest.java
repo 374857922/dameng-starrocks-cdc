@@ -21,7 +21,7 @@ class WorkerDispatchTest {
         final HttpServer server;
         final String id;
         int active;
-        boolean failStart,failAdopt;
+        boolean failStart,failAdopt,dropBeforeStart;
         boolean sealed;
         final String fingerprint="f".repeat(64);
         String attempt;
@@ -49,7 +49,15 @@ class WorkerDispatchTest {
                         if(failAdopt){ex.sendResponseHeaders(503,-1);return;}
                         response=Map.of("nodeId",id,"adopted",true);
                     }
+                    else if(action.endsWith("/cancel-start")){
+                        String next=body.get("attempt").asText();
+                        if(!Objects.equals(attempt,next)&&!Objects.equals(attempt,body.path("previousAttempt").isNull()?null:body.path("previousAttempt").asText())){
+                            ex.sendResponseHeaders(409,-1);return;
+                        }
+                        attempt=next;status="STOPPED";response=Map.of("nodeId",id,"status",status);
+                    }
                     else if(action.endsWith("/start")){
+                        if(dropBeforeStart){ex.sendResponseHeaders(503,-1);return;}
                         if(sealed){ex.sendResponseHeaders(409,-1);return;}
                         starts.incrementAndGet();attempt=body.get("attempt").asText();status="RUNNING";
                         if(failStart){ex.sendResponseHeaders(503,-1);return;}
@@ -93,6 +101,24 @@ class WorkerDispatchTest {
                 assertEquals("UNKNOWN",d.status(t.id).get("status"));
                 assertThrows(IllegalStateException.class,()->d.start(t,source,sink));
                 assertEquals(0,a.starts.get());
+            }
+        }
+    }
+    @Test void lostBeforeDeliveryCanBeCancelledAfterMasterRestart()throws Exception{
+        try(var a=new FakeWorker("a",0)){
+            Path config=dir.resolve("nodes.json");JSON.writeValue(config.toFile(),List.of(a.config()));
+            var t=task();var src=new DataSourceConfig();var dst=new DataSourceConfig();
+            a.dropBeforeStart=true;
+            try(var d=dispatch(config)){
+                assertEquals("UNKNOWN",d.start(t,src,dst).get("status"));
+                assertEquals(0,a.starts.get());
+            }
+            try(var d=dispatch(config)){
+                assertEquals("UNKNOWN",d.status(t.id).get("status"));
+                assertEquals("STOPPED",d.stop(t.id).get("status"));
+                a.dropBeforeStart=false;
+                assertEquals("RUNNING",d.start(t,src,dst).get("status"));
+                assertEquals(1,a.starts.get());
             }
         }
     }
