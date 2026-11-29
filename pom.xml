@@ -647,6 +647,23 @@
             </build>
         </profile>
         <profile>
+            <id>jdbc-stress</id>
+            <build><plugins><plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <version>3.5.2</version>
+                <configuration>
+                    <includes><include>**/JdbcStressIT.java</include></includes>
+                    <failIfNoTests>true</failIfNoTests>
+                    <argLine>-Xmx512m</argLine>
+                    <additionalClasspathElements>
+                        <additionalClasspathElement>${settings.localRepository}/org/apache/flink/flink-shaded-guava/33.4.0-jre-20.0/flink-shaded-guava-33.4.0-jre-20.0.jar</additionalClasspathElement>
+                    </additionalClasspathElements>
+                </configuration>
+                <executions><execution><goals><goal>integration-test</goal><goal>verify</goal></goals></execution></executions>
+            </plugin></plugins></build>
+        </profile>
+        <profile>
             <id>cdc-e2e</id>
             <build>
                 <plugins>

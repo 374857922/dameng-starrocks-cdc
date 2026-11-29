@@ -95,6 +95,27 @@ class JdbcEventSinkWriterTest {
     }
 
     @Test
+    void byteBudgetFlushesBeforeOverflowAndRejectsOversizedEvent() throws Exception {
+        Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
+                .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
+        var cfg=new JdbcSinkConfig("mysql",URL,"u","p",100,60000,false,false,false,false,null,65536,262144);
+        try(var w=new JdbcEventSinkWriter(cfg)){
+            w.write(new CreateTableEvent(TABLE,schema),null);
+            String payload="x".repeat(40000);
+            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,1,payload)),null);
+            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,2,payload)),null);
+            assertEquals(1,w.statistics().committedEvents());
+            assertEquals(1,w.statistics().bufferedEvents());
+            assertTrue(w.statistics().peakBufferedBytes()<=65536);
+            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,3,"x".repeat(100000))),null);
+            assertEquals(3,w.statistics().committedEvents());
+            assertEquals(0,w.statistics().bufferedBytes());
+            assertThrows(java.io.IOException.class,()->w.write(DataChangeEvent.insertEvent(TABLE,row(schema,4,"x".repeat(300000))),null));
+            assertThrows(java.io.IOException.class,()->w.flush(false));
+        }
+    }
+
+    @Test
     void keylessSchemaRejectedByDefaultBeforeAnyWrite() throws Exception {
         Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT()).build();
         try (var writer = writer()) {

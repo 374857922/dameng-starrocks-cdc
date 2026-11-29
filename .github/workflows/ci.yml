@@ -182,6 +182,32 @@ jobs:
               r=ET.parse(leases[0]).getroot()
               assert int(r.attrib['tests'])>=1 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
           PY
+      - name: Run concurrent JDBC stress with bounded heap
+        env:
+          CDC_STRESS_ROWS: "100000"
+          CDC_STRESS_WRITERS: "4"
+        run: mvn -B -ntp -Pjdbc-stress -DskipTests=false verify
+      - name: Require stress results
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          reports=list(Path('target/failsafe-reports').glob('TEST-*JdbcStressIT.xml'))
+          assert len(reports)==1, reports
+          r=ET.parse(reports[0]).getroot()
+          assert int(r.attrib['tests'])>=3 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
+          assert Path('target/stress-report.json').is_file()
+          PY
+      - name: Publish stress metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: jdbc-stress-${{ matrix.dialect }}
+          path: |
+            target/stress-report.json
+            target/failsafe-reports/TEST-*JdbcStressIT.xml
+          if-no-files-found: warn
       - name: Publish integration reports
         if: always()
         uses: actions/upload-artifact@v4

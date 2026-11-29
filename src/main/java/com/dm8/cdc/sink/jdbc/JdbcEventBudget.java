@@ -25,7 +25,6 @@ final class JdbcEventBudget {
             Object v=getter.getFieldOrNull(row);
             long size;
             if(v==null)size=8;
-            else if(v instanceof BinaryStringData binary)size=64L+binary.getSizeInBytes();
             else if(v instanceof StringData str)size=64L+str.toBytes().length;
             else if(v instanceof byte[] bytes)size=64L+bytes.length;
             else if(v instanceof CharSequence str)size=64L+2L*str.length();
