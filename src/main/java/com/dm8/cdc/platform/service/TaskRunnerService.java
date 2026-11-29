@@ -75,6 +75,8 @@ public class TaskRunnerService {
     private final DiagnosticService diagnosticService;
     private final Path checkpointRoot;
     private final SharedCheckpointStorage sharedCheckpoints;
+    private final int embeddedTaskLimit=EmbeddedAdmission.setting("CDC_EMBEDDED_MAX_TASKS",4,1,32);
+    private final int embeddedReserveMiB=EmbeddedAdmission.setting("CDC_EMBEDDED_TASK_RESERVE_MIB",512,128,16384);
     private WorkerDispatch workers;
     private volatile boolean closing;
     public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
@@ -123,6 +125,7 @@ public class TaskRunnerService {
         public volatile JobClient jobClient;
         public volatile boolean launcherFinished;
         public boolean embedded=true;
+        public int requestedParallelism=1;
         public volatile PostgresLeaseSession lease;
         /** 防止任务处于 STARTING 阶段被用户停止时发生启停竞态导致孤儿作业 */
         public final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
@@ -282,6 +285,11 @@ public class TaskRunnerService {
         }
 
         DiagnosticService.ReplicationEndpoint remote = remoteCluster(task);
+        if(remote==null){
+            var active=runningTasks.values().stream().filter(rt->rt.embedded&&(!rt.launcherFinished||isActive(rt.status)))
+                    .map(rt->rt.requestedParallelism).toList();
+            EmbeddedAdmission.require(task.parallelism,active,Runtime.getRuntime().maxMemory(),embeddedTaskLimit,embeddedReserveMiB);
+        }
         if(remote!=null&&(Files.exists(checkpointDirectory(taskId).resolve(FINGERPRINT_FILE))||Files.exists(checkpointDirectory(taskId).resolve(SharedCheckpointStorage.BINDING))))
             throw new IllegalStateException("Local checkpoint history exists; remote migration requires explicit reset and reconciliation");
         if ("debezium".equals(src.captureEngine) || "kingbase".equalsIgnoreCase(src.type)) {
@@ -330,6 +338,7 @@ public class TaskRunnerService {
         if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,"PENDING");
         RunningTask rt = new RunningTask(taskId);
         rt.embedded=remote==null;
+        rt.requestedParallelism=task.parallelism;
         if(task.postgresFencing){
             rt.lease=PostgresLeaseSession.open(sink,taskId,()->{
                 synchronized(rt){if(!isActive(rt.status))return;rt.cancelRequested.set(true);rt.status="STOPPING";rt.errorMessage="PostgreSQL lease lost; execution cancellation requested";}
@@ -616,6 +625,7 @@ public class TaskRunnerService {
         Map<String, Object> identity = new LinkedHashMap<>();
         if(task.postgresFencing)identity.put("postgresFencing",true);
         identity.put("source", endpointIdentity(src));
+        if("postgres".equalsIgnoreCase(src.type)||"postgresql".equalsIgnoreCase(src.type))identity.put("postgresTableIdMode","database-schema-table-v1");
         identity.put("sink", endpointIdentity(sink));
         identity.put("tables", task.tables == null ? List.of() : task.tables.stream().sorted().toList());
         identity.put("targetDatabase", task.targetDatabase);

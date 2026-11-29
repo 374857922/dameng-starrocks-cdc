@@ -21,7 +21,9 @@ public final class WorkerServer implements AutoCloseable {
     private final int capacity;
     private final Path dataDir;
     private final HttpServer server;
-    private final ExecutorService executor=Executors.newFixedThreadPool(8);
+    private final ExecutorService executor=Executors.newFixedThreadPool(4);
+    private final ExecutorService control=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(32),r->{var t=new Thread(r,"worker-control");t.setDaemon(true);return t;},new ThreadPoolExecutor.AbortPolicy());
     private final ObjectMapper json=new ObjectMapper();
     private boolean closed;
 
@@ -43,11 +45,24 @@ public final class WorkerServer implements AutoCloseable {
             runner=new TaskRunnerService(store,new DiagnosticService(),dir.resolve("checkpoints"),shared);
             server=HttpServer.create(new InetSocketAddress("127.0.0.1",port),0);
             server.setExecutor(executor);
-            server.createContext("/worker/",this::handle);
-        }catch(IOException|RuntimeException e){ledger.close();executor.shutdownNow();throw e;}
+            server.createContext("/worker/",this::dispatch);
+        }catch(IOException|RuntimeException e){ledger.close();executor.shutdownNow();control.shutdownNow();throw e;}
     }
     public void start(){Runtime.getRuntime().addShutdownHook(new Thread(()->{try{close();}catch(Exception ignored){}}));server.start();}
     int port(){return server.getAddress().getPort();}
+    private void dispatch(HttpExchange ex)throws IOException{
+        if("/worker/health".equals(ex.getRequestURI().getPath())){
+            handle(ex);return;
+        }
+        try{
+            control.execute(()->{
+                try{handle(ex);}catch(IOException ignored){ex.close();}
+            });
+        }catch(RejectedExecutionException overloaded){
+            ex.getResponseHeaders().set("Cache-Control","no-store");
+            ex.sendResponseHeaders(503,-1);ex.close();
+        }
+    }
     private void handle(HttpExchange ex) throws IOException {
         int code=200;Object response;
         try{
@@ -201,7 +216,7 @@ public final class WorkerServer implements AutoCloseable {
     }
     @Override public synchronized void close() throws IOException{
         if(closed)return;closed=true;
-        server.stop(0);executor.shutdownNow();runner.shutdownAll();
+        server.stop(0);executor.shutdownNow();control.shutdownNow();runner.shutdownAll();
         // If a local Flink writer has not stopped, hold the OS lock until this JVM actually exits.
         if(runner.embeddedExecutionsStopped())ledger.close();
     }

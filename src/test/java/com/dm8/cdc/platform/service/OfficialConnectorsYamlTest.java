@@ -31,7 +31,9 @@ class OfficialConnectorsYamlTest {
     void postgresRouteIncludesDatabaseAndAllStarRocksSourcesAreStrict(){
         var pg=source("postgres");pg.databaseName="app";
         var sr=sink("starrocks",d->{d.port=9030;d.loadUrl="localhost:8040";});
-        var t=task("app.public.orders");t.starRocksBuckets=16;
+        var t=task("app.public.orders");t.id="fixture-task";t.starRocksBuckets=16;
+        assertEquals(PipelineYamlBuilder.starRocksLabelPrefix(t.id),PipelineYamlBuilder.starRocksLabelPrefix(t.id));
+        assertFalse(PipelineYamlBuilder.starRocksLabelPrefix(t.id).equals(PipelineYamlBuilder.starRocksLabelPrefix("other-task")));
         String yaml=PipelineYamlBuilder.buildYaml(pg,sr,t);
         assertTrue(yaml.contains("table-id.include-database: true"));
         assertTrue(yaml.contains("sink.properties.strict_mode: true"));

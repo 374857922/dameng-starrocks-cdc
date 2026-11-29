@@ -235,6 +235,7 @@ public final class PipelineYamlBuilder {
                     .append(task.flushIntervalMs > 0 ? task.flushIntervalMs : 2000)
                     .append("\n");
             sb.append("  sink.buffer-flush.max-bytes: 67108864\n");
+            sb.append("  sink.label-prefix: ").append(yamlScalar(starRocksLabelPrefix(task.id))).append("\n");
             sb.append("  sink.properties.strict_mode: true\n");
             sb.append("  sink.properties.max_filter_ratio: 0\n");
             sb.append("  sink.at-least-once.use-transaction-stream-load: false\n");
@@ -606,6 +607,13 @@ public final class PipelineYamlBuilder {
         return lastDot >= 0 ? full.substring(lastDot + 1) : full;
     }
 
+    static String starRocksLabelPrefix(String id){
+        if(id==null||id.isBlank())return "dsp_"+java.util.UUID.randomUUID().toString().replace("-","");
+        try{
+            byte[] hash=java.security.MessageDigest.getInstance("SHA-256").digest(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return "dsp_"+java.util.HexFormat.of().formatHex(hash,0,16);
+        }catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}
+    }
     private static String normalizedType(String type, String defaultType) {
         String normalized = type == null ? defaultType : type.trim().toLowerCase(Locale.ROOT);
         return "postgresql".equals(normalized) ? "postgres" : normalized;
