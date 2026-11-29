@@ -21,7 +21,9 @@ class WorkerDispatchTest {
         final HttpServer server;
         final String id;
         int active;
-        boolean failStart;
+        boolean failStart,failAdopt;
+        boolean sealed;
+        final String fingerprint="f".repeat(64);
         String attempt;
         String status="STOPPED";
         AtomicInteger starts=new AtomicInteger();
@@ -36,8 +38,19 @@ class WorkerDispatchTest {
                     var body=JSON.readTree(ex.getRequestBody());
                     String action=ex.getRequestURI().getPath();
                     Map<String,Object> response;
-                    if(action.endsWith("/health"))response=Map.of("nodeId",id,"active",this.active,"capacity",2);
+                    if(action.endsWith("/health"))response=Map.of("nodeId",id,"active",this.active,"capacity",2,"transferProtocol",1,"sharedStorageIdentity","a".repeat(64));
+                    else if(action.endsWith("/transfer-preview")||action.endsWith("/seal")){
+                        if(!"STOPPED".equals(status)||!Objects.equals(attempt,body.get("attempt").asText())){ex.sendResponseHeaders(409,-1);return;}
+                        if(action.endsWith("/seal"))sealed=true;
+                        response=Map.of("nodeId",id,"sealed",sealed,"proof",new SharedCheckpointStorage.TransferProof("shared",fingerprint,"file:///checkpoint",1,1,"b".repeat(64)));
+                    }else if(action.endsWith("/transfer-ready"))response=Map.of("nodeId",id,"ready",true);
+                    else if(action.endsWith("/adopt")){
+                        attempt=body.get("attempt").asText();status="STOPPED";
+                        if(failAdopt){ex.sendResponseHeaders(503,-1);return;}
+                        response=Map.of("nodeId",id,"adopted",true);
+                    }
                     else if(action.endsWith("/start")){
+                        if(sealed){ex.sendResponseHeaders(409,-1);return;}
                         starts.incrementAndGet();attempt=body.get("attempt").asText();status="RUNNING";
                         if(failStart){ex.sendResponseHeaders(503,-1);return;}
                         response=Map.of("nodeId",id,"status",status);
@@ -80,6 +93,28 @@ class WorkerDispatchTest {
                 assertEquals("UNKNOWN",d.status(t.id).get("status"));
                 assertThrows(IllegalStateException.class,()->d.start(t,source,sink));
                 assertEquals(0,a.starts.get());
+            }
+        }
+    }
+    @Test void pendingMigrationSurvivesLostAdoptionResponseAndMasterRestart() throws Exception{
+        try(var a=new FakeWorker("a",0);var b=new FakeWorker("b",1)){
+            Path config=dir.resolve("nodes.json");JSON.writeValue(config.toFile(),List.of(a.config(),b.config()));
+            var t=task();var src=new DataSourceConfig();var dst=new DataSourceConfig();
+            try(var d=dispatch(config)){
+                d.start(t,src,dst);d.stop(t.id);b.failAdopt=true;
+                assertEquals("PENDING",d.migrate(t.id,"b",a.fingerprint).get("migrationState"));
+                assertTrue(a.sealed);assertEquals("a",d.pinnedNode(t.id));
+                assertThrows(IllegalStateException.class,()->d.start(t,src,dst));
+                assertThrows(IllegalStateException.class,()->d.reset(t.id));
+            }
+            try(var d=dispatch(config)){
+                assertEquals("PENDING",d.status(t.id).get("migrationState"));
+                assertEquals("b",d.status(t.id).get("migrationTarget"));
+                String reserved=b.attempt;b.failAdopt=false;
+                assertEquals("STOPPED",d.migrate(t.id,"b",a.fingerprint).get("status"));
+                assertEquals(reserved,b.attempt);assertEquals("b",d.pinnedNode(t.id));
+                assertEquals("RUNNING",d.start(t,src,dst).get("status"));
+                assertEquals(1,a.starts.get());assertEquals(1,b.starts.get());
             }
         }
     }

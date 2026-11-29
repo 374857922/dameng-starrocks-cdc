@@ -250,3 +250,5 @@ V0.4.1 支持 Docker Compose 单机、多 Worker、跨服务器 Worker 部署模
 V0.4.2 新增可选共享检查点 URI 和可信节点文件热重载。默认本地存储不变；MinIO/HDFS 需要匹配 Flink 文件系统插件及真实环境验收，不允许自动跨节点迁移。详见 [共享检查点配置](docs/SHARED_CHECKPOINTS.md)。
 
 V0.4.4 实验性 PostgreSQL 事务写入隔离：管理员可对预建主键表、关闭 DDL、并行度 1 的任务启用租约，执行 JVM 自动续租，失效请求取消；自研 JDBC Sink 每次写入事务检查 epoch。详见 [共享存储与租约](docs/SHARED_CHECKPOINTS.md)，暂不提供跨节点自动迁移。
+
+V0.4.5 实验性受控任务迁移：仅限已停止的 PostgreSQL 隔离任务、AUTO Worker、同一共享存储。双端预检、源端封存、目标校验与持久化归属切换，失败只能重试原目标。见 [迁移说明](docs/WORKER_MIGRATION.md)。

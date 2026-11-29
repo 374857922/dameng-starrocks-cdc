@@ -63,6 +63,8 @@ public final class WorkerServer implements AutoCloseable {
                 String path=ex.getRequestURI().getPath();
                 if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions(),"metrics",WorkerMetrics.snapshot(dataDir),"transferProtocol",1,"sharedStorageIdentity",runner.sharedStorageIdentity());
                 else if("/worker/start".equals(path))response=startTask(json.readValue(body,WorkerDispatch.StartRequest.class));
+                else if("/worker/transfer-preview".equals(path))response=transferPreview(json.readValue(body,WorkerDispatch.SealRequest.class));
+                else if("/worker/transfer-ready".equals(path))response=transferReady(json.readValue(body,WorkerDispatch.AdoptRequest.class));
                 else if("/worker/seal".equals(path))response=seal(json.readValue(body,WorkerDispatch.SealRequest.class));
                 else if("/worker/adopt".equals(path))response=adopt(json.readValue(body,WorkerDispatch.AdoptRequest.class));
                 else {
@@ -120,6 +122,20 @@ public final class WorkerServer implements AutoCloseable {
             failed.put("errorMessage","Worker start rejected; inspect node logs and configuration");
             return failed;
         }
+    }
+    private synchronized Map<String,Object> transferPreview(WorkerDispatch.SealRequest req)throws IOException{
+        validate(req.taskId(),req.attempt());
+        var entry=ledger.get(req.taskId());
+        if(entry==null||!entry.attempt().equals(req.attempt())||req.fingerprint()==null||!req.fingerprint().matches("[0-9a-f]{64}")||ledger.get("sealed:"+req.taskId())!=null)
+            throw new IllegalStateException("Invalid or sealed source");
+        return Map.of("proof",runner.exportTransfer(req.taskId(),req.fingerprint()));
+    }
+    private synchronized Map<String,Object> transferReady(WorkerDispatch.AdoptRequest req)throws IOException{
+        validate(req.taskId(),req.attempt());
+        if(ledger.get(req.taskId())!=null||store.findTask(req.taskId())!=null||ledger.get("sealed:"+req.taskId())!=null)
+            throw new IllegalStateException("Destination already has task history");
+        runner.verifyTransfer(req.taskId(),req.fingerprint(),req.proof());
+        return Map.of("ready",true);
     }
     private synchronized Map<String,Object> seal(WorkerDispatch.SealRequest req)throws IOException{
         validate(req.taskId(),req.attempt());

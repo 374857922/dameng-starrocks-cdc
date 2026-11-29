@@ -193,15 +193,20 @@ public final class WorkerDispatch implements AutoCloseable {
         var intent=ledger.get("migration:"+task);
         if(intent==null){
             if(!terminal(status(task)))throw new IllegalStateException("Source execution must be confirmed terminal");
+            intent=new NodeLedger.Entry(destination,UUID.randomUUID().toString());
             try{
                 var a=call(required(source.node()),"health",Map.of());var b=call(target,"health",Map.of());
                 Object identity=a.get("sharedStorageIdentity");
                 if(!Integer.valueOf(1).equals(a.get("transferProtocol"))||!Integer.valueOf(1).equals(b.get("transferProtocol"))
                         ||!(identity instanceof String value)||!value.matches("[0-9a-f]{64}")||!identity.equals(b.get("sharedStorageIdentity")))
                     throw new IllegalStateException("Workers must use matching shared checkpoint storage and transfer protocol");
+                var preview=call(required(source.node()),"transfer-preview",new SealRequest(task,source.attempt(),fingerprint));
+                var proof=json.convertValue(preview.get("proof"),SharedCheckpointStorage.TransferProof.class);
+                if(proof==null||!fingerprint.equals(proof.fingerprint()))throw new IOException("Missing source checkpoint proof");
+                var ready=call(target,"transfer-ready",new AdoptRequest(task,intent.attempt(),fingerprint,proof));
+                if(!Boolean.TRUE.equals(ready.get("ready")))throw new IOException("Destination not ready");
             }catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("Migration preflight interrupted",e);}
             catch(IOException e){throw new IOException("Migration preflight failed; no intent created",e);}
-            intent=new NodeLedger.Entry(destination,UUID.randomUUID().toString());
             ledger.put("migration:"+task,intent);
         }else if(!destination.equals(intent.node()))throw new IllegalStateException("Pending migration destination is immutable");
         try{
@@ -251,7 +256,7 @@ public final class WorkerDispatch implements AutoCloseable {
         return Map.of("status","UNKNOWN","workerNode",node,"executionMode","WORKER","positionManaged",true,
                 "errorMessage","Worker execution not confirmed; no automatic migration or duplicate start","logs",List.of());
     }
-    private static boolean longOperation(String action){return Set.of("start","stop","seal","adopt").contains(action);}
+    private static boolean longOperation(String action){return Set.of("start","stop","seal","adopt","transfer-preview","transfer-ready").contains(action);}
     private Map<String,Object> call(Node n,String action,Object body) throws IOException,InterruptedException{
         var req=HttpRequest.newBuilder(n.uri.resolve("worker/"+action)).timeout(Duration.ofSeconds(longOperation(action)?40:5))
                 .header("Authorization","Bearer "+n.token).header("Content-Type","application/json")

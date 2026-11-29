@@ -19,3 +19,5 @@ Never report a connector as verified based only on a factory-loading test.
 V0.4.3 foundation: real stateful shared-checkpoint restore test and PostgreSQL transaction-bound lease/epoch primitive (not wired to dispatch/sink). No automatic migration or multi-controller HA until target-specific fencing and checkpoint recovery are validated.
 
 V0.4.4: opt-in managed PostgreSQL-only fenced JDBC jobs, lease renewal/loss cancellation, actual stale writer/metadata rejection tests. No automatic migration, no StarRocks/other dialect fences, no cross-controller consensus. Validate actual source connector recovery and controlled failover before expanding.
+
+V0.4.5: administrator-driven stopped-worker migration protocol, predecessor attempt CAS, checkpoint metadata proof and durable migration intent with retry. No offline takeover or automatic failover. Real cross-process CDC migration and StarRocks fencing remain.

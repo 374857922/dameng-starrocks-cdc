@@ -49,6 +49,8 @@ class WorkerMigrationTest {
                 assertEquals("STOPPED",master.migrate(task.id,"b",fingerprint).get("status"));
                 assertEquals("b",master.pinnedNode(task.id));
                 assertEquals("STOPPED",master.status(task.id).get("status"));
+                assertThrows(java.io.IOException.class,()->master.migrate(task.id,"a",fingerprint));
+                assertEquals("STOPPED",master.status(task.id).get("status"));
             }
             var request=new WorkerDispatch.StartRequest(task.id,UUID.randomUUID().toString(),null,null,null,attempt);
             var http=java.net.http.HttpClient.newHttpClient();

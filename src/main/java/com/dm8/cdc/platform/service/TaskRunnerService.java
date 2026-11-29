@@ -88,6 +88,10 @@ public class TaskRunnerService {
         if(src==null||sink==null||!fingerprint.equals(positionFingerprint(task,src,sink)))throw new IllegalStateException("Task fingerprint changed");
         return sharedCheckpoints.exportTransfer(taskId,checkpointDirectory(taskId),fingerprint);
     }
+    synchronized void verifyTransfer(String taskId,String fingerprint,SharedCheckpointStorage.TransferProof proof)throws IOException{
+        if(sharedCheckpoints==null||!transferStopped(taskId)||sharedPositionBound(taskId))throw new IllegalStateException("Destination is not fresh");
+        sharedCheckpoints.verifyTransfer(taskId,checkpointDirectory(taskId),fingerprint,proof);
+    }
     synchronized void adoptTransfer(String taskId,String fingerprint,SharedCheckpointStorage.TransferProof proof)throws IOException{
         if(sharedCheckpoints==null||!transferStopped(taskId))throw new IllegalStateException("Destination must be stopped with shared storage");
         sharedCheckpoints.adoptTransfer(taskId,checkpointDirectory(taskId),fingerprint,proof);

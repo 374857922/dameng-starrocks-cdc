@@ -125,7 +125,7 @@ final class SharedCheckpointStorage {
         }catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}
     }
     /** Called only after a durable destination reservation, never creates a new remote namespace. */
-    void adoptTransfer(String taskId,java.nio.file.Path local,String fingerprint,TransferProof expected)throws IOException{
+    void verifyTransfer(String taskId,java.nio.file.Path local,String fingerprint,TransferProof expected)throws IOException{
         if(expected==null||!binding().equals(expected.storage)||!fingerprint.equals(expected.fingerprint))
             throw new IOException("Transfer storage or task fingerprint differs");
         verifyBinding(local);
@@ -135,6 +135,9 @@ final class SharedCheckpointStorage {
         if(!fingerprint.equals(readSmall(fs,new Path(dir,FINGERPRINT))))throw new IOException("Shared fingerprint mismatch");
         var cp=scan(fs,dir).orElseThrow(()->new IOException("No completed shared checkpoint"));
         if(!expected.equals(proof(fs,cp,fingerprint)))throw new IOException("Destination checkpoint proof differs");
+    }
+    void adoptTransfer(String taskId,java.nio.file.Path local,String fingerprint,TransferProof expected)throws IOException{
+        verifyTransfer(taskId,local,fingerprint,expected);
         persistBinding(local);
         var floor=local.resolve(TRANSFER_FLOOR);
         if(Files.exists(floor)){
