@@ -28,6 +28,20 @@ class OfficialConnectorsYamlTest {
             List.of("catalog.properties.", "properties.", "table.properties.", "hoodie.");
 
     @Test
+    void postgresRouteIncludesDatabaseAndAllStarRocksSourcesAreStrict(){
+        var pg=source("postgres");pg.databaseName="app";
+        var sr=sink("starrocks",d->{d.port=9030;d.loadUrl="localhost:8040";});
+        var t=task("app.public.orders");t.starRocksBuckets=16;
+        String yaml=PipelineYamlBuilder.buildYaml(pg,sr,t);
+        assertTrue(yaml.contains("table-id.include-database: true"));
+        assertTrue(yaml.contains("sink.properties.strict_mode: true"));
+        assertTrue(yaml.contains("sink.properties.max_filter_ratio: 0"));
+        assertTrue(yaml.contains("table.create.num-buckets: 16"));
+        t.starRocksBuckets=0;
+        assertThrows(IllegalArgumentException.class,()->PipelineYamlBuilder.buildYaml(pg,sr,t));
+    }
+
+    @Test
     void officialSinksReceiveOnlyDeclaredOptions() throws Exception {
         var source = source("mysql");
         Map<String, DataSourceConfig> sinks = Map.of(

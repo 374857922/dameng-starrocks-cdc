@@ -763,6 +763,7 @@ public class CdcWebServer {
         copy.schemaChangeEnabled = tpl.schemaChangeEnabled;
         copy.parallelism = tpl.parallelism;
         copy.replicationNum = tpl.replicationNum;
+        copy.starRocksBuckets = tpl.starRocksBuckets;
         copy.flushIntervalMs = tpl.flushIntervalMs;
         copy.snapshotChunkSize = tpl.snapshotChunkSize;
         copy.snapshotChunkSleepMs = tpl.snapshotChunkSleepMs;

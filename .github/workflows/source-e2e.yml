@@ -1,0 +1,111 @@
+name: DataSyncPilot source CDC recovery
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  source:
+    name: CDC ${{ matrix.source }} to ${{ matrix.target }} / ${{ matrix.rows }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - source: mysql
+            target: postgres
+            source_port: 3306
+            target_port: 5432
+            source_ns: dsp_it
+            target_ns: public
+            rows: 100000
+          - source: postgres
+            target: mysql
+            source_port: 5432
+            target_port: 3306
+            source_ns: public
+            target_ns: dsp_it
+            rows: 1000
+          - source: postgres
+            target: mysql
+            source_port: 5432
+            target_port: 3306
+            source_ns: public
+            target_ns: dsp_it
+            rows: 100000
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ephemeral-root-password
+          MYSQL_DATABASE: dsp_it
+          MYSQL_USER: dsp_it
+          MYSQL_PASSWORD: ephemeral-test-password
+        ports: ['3306:3306']
+        options: --health-cmd="mysqladmin ping -h 127.0.0.1 --silent" --health-interval=10s --health-timeout=5s --health-retries=20
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: dsp_it
+          POSTGRES_USER: dsp_it
+          POSTGRES_PASSWORD: ephemeral-test-password
+        ports: ['5432:5432']
+        options: --health-cmd="pg_isready -U dsp_it -d dsp_it" --health-interval=10s --health-timeout=5s --health-retries=20
+    env:
+      CDC_E2E_ALLOW_DDL: "YES"
+      CDC_E2E_SOURCE_TYPE: ${{ matrix.source }}
+      CDC_E2E_TARGET_TYPE: ${{ matrix.target }}
+      CDC_E2E_SOURCE_HOST: 127.0.0.1
+      CDC_E2E_TARGET_HOST: 127.0.0.1
+      CDC_E2E_SOURCE_PORT: ${{ matrix.source_port }}
+      CDC_E2E_TARGET_PORT: ${{ matrix.target_port }}
+      CDC_E2E_SOURCE_DATABASE: dsp_it
+      CDC_E2E_TARGET_DATABASE: dsp_it
+      CDC_E2E_SOURCE_NAMESPACE: ${{ matrix.source_ns }}
+      CDC_E2E_TARGET_NAMESPACE: ${{ matrix.target_ns }}
+      CDC_E2E_SOURCE_USER: dsp_it
+      CDC_E2E_TARGET_USER: dsp_it
+      CDC_E2E_SOURCE_PASSWORD: ephemeral-test-password
+      CDC_E2E_TARGET_PASSWORD: ephemeral-test-password
+      CDC_E2E_BULK_ROWS: ${{ matrix.rows }}
+      CDC_E2E_PHASE_MINUTES: "5"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Enable source replication on isolated containers
+        shell: bash
+        run: |
+          docker exec ${{ job.services.mysql.id }} mysql -uroot -pephemeral-root-password -e "GRANT REPLICATION SLAVE, REPLICATION CLIENT, RELOAD, SHOW DATABASES ON *.* TO 'dsp_it'@'%';"
+          docker exec ${{ job.services.postgres.id }} psql -U dsp_it -d dsp_it -c "ALTER SYSTEM SET wal_level = 'logical'"
+          docker restart ${{ job.services.postgres.id }}
+          for i in $(seq 1 60); do
+            if docker exec ${{ job.services.postgres.id }} pg_isready -U dsp_it -d dsp_it; then break; fi
+            sleep 1
+          done
+          docker exec ${{ job.services.postgres.id }} psql -U dsp_it -d dsp_it -Atc 'SHOW wal_level' | grep -x logical
+      - name: Real packaged CDC snapshot, changes, rollback, kill and restore
+        run: mvn -B -ntp -Pcdc-e2e verify
+      - name: Require executed real recovery test
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          reports=list(Path('target/failsafe-reports').glob('TEST-*DomesticCdcRecoveryIT.xml'))
+          assert len(reports)==1
+          r=ET.parse(reports[0]).getroot()
+          assert int(r.attrib['tests'])>=1 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: source-e2e-${{ matrix.source }}-${{ matrix.rows }}
+          path: target/failsafe-reports/
+          if-no-files-found: warn

@@ -148,7 +148,7 @@ public final class WorkerDispatch implements AutoCloseable {
     private static Map<String,Object> safeMetrics(Object input){
         if(!(input instanceof Map<?,?> map))return Map.of();
         var out=new LinkedHashMap<String,Object>();
-        for(String key:List.of("cpuLoad","processCpuLoad","processors","memoryTotal","memoryFree","heapUsed","heapMax","diskTotal","diskUsable","uptimeMs")){
+        for(String key:List.of("cpuLoad","processCpuLoad","processors","memoryTotal","memoryFree","heapUsed","heapMax","diskTotal","diskUsable","diskLastSuccessAt","uptimeMs")){
             if(map.get(key) instanceof Number n&&Double.isFinite(n.doubleValue())&&n.doubleValue()>=0
                     &&(!key.endsWith("Load")||n.doubleValue()<=1))out.put(key,n);
         }
