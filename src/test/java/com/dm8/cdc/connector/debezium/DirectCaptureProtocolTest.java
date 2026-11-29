@@ -81,52 +81,41 @@ class DirectCaptureProtocolTest {
     }
 
     @Test
-    void kingbaseRejectsTheNextBatchUntilItsCheckpointCompletes() throws IOException {
+    void kingbasePipelinesBatchesAndAcknowledgesOnlyTheCheckpointPrefix() throws IOException {
         var replies = new StringWriter();
-        var protocol = protocol(batch(1, 10, true, "h") + batch(2, 20, true, null) + batch(3, 30, true, null), replies, true);
-        protocol.markDelivered(protocol.read());
-        protocol.markDelivered(protocol.read());
-        var early = protocol.read();
-        assertThrows(IOException.class, () -> protocol.markDelivered(early));
-
-        var waiting = protocol(batch(1, 10, true, "h") + batch(2, 20, true, null), replies, true);
-        waiting.markDelivered(waiting.read());
-        waiting.markDelivered(waiting.read());
-        waiting.snapshot(7);
-        assertTrue(waiting.notifyCompleted(7));
+        var p = protocol(batch(1, 10, true, "h") + batch(2, 20, true, null)
+                + batch(3, 30, true, null), replies, true);
+        p.markDelivered(p.read()); p.markDelivered(p.read());
+        p.snapshot(7);
+        p.markDelivered(p.read()); p.markDelivered(p.read());
+        p.snapshot(8);
+        p.markDelivered(p.read()); // batch 3 still open
+        p.snapshot(9);
+        assertTrue(p.notifyCompleted(7));
         assertEquals("checkpoint 1\n", replies.toString());
-        waiting.markDelivered(waiting.read());
-        waiting.markDelivered(waiting.read());
-        assertEquals("{\"scn\":20}", waiting.snapshot(8).offsetJson());
+        p.notifyAborted(8);
+        assertTrue(p.notifyCompleted(9));
+        assertEquals("checkpoint 1\ncheckpoint 2\n", replies.toString());
+        assertFalse(p.notifyCompleted(8));
+        p.markDelivered(p.read());
+        p.snapshot(10); p.snapshot(11);
+        assertTrue(p.notifyCompleted(11));
+        assertFalse(p.notifyCompleted(10));
+        assertEquals("checkpoint 1\ncheckpoint 2\ncheckpoint 3\n", replies.toString());
     }
 
     @Test
-    void kingbaseSnapshotBatchesFlowFreelyButStreamingStillWaitsForCheckpoint() throws IOException {
+    void kingbaseSnapshotBatchesFlowFreelyAndStreamingUsesCumulativeAck() throws IOException {
         var replies = new StringWriter();
-        var protocol = protocol(snapshotBatch(1, 10, "h1") + snapshotBatch(2, 20, null)
+        var p = protocol(snapshotBatch(1, 10, "h1") + snapshotBatch(2, 20, null)
                 + batch(3, 30, true, null) + batch(4, 40, true, null), replies, true);
-
-        protocol.markDelivered(protocol.read());
-        protocol.markDelivered(protocol.read());
-        protocol.snapshot(1);
-        assertTrue(protocol.notifyCompleted(1));
-        assertEquals("", replies.toString(), "snapshot checkpoints must not wait for a slot acknowledgement");
-
-        protocol.markDelivered(protocol.read());
-        protocol.markDelivered(protocol.read());
-        protocol.snapshot(2);
-        assertTrue(protocol.notifyCompleted(2));
-        assertEquals("", replies.toString());
-
-        protocol.markDelivered(protocol.read());
-        protocol.markDelivered(protocol.read());
-        protocol.snapshot(3);
-        var nextStreamingBatch = protocol.read();
-        assertThrows(IOException.class, () -> protocol.markDelivered(nextStreamingBatch));
-
-        assertTrue(protocol.notifyCompleted(3));
-        assertEquals("checkpoint 3\n", replies.toString());
-        protocol.markDelivered(nextStreamingBatch);
+        p.markDelivered(p.read()); p.markDelivered(p.read()); p.snapshot(1);
+        p.markDelivered(p.read()); p.markDelivered(p.read()); p.snapshot(2);
+        assertTrue(p.notifyCompleted(2)); assertEquals("", replies.toString());
+        p.markDelivered(p.read()); p.markDelivered(p.read()); p.snapshot(3);
+        p.markDelivered(p.read()); p.markDelivered(p.read()); p.snapshot(4);
+        assertTrue(p.notifyCompleted(4));
+        assertEquals("checkpoint 4\n", replies.toString());
     }
 
     @Test

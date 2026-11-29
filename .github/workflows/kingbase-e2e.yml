@@ -2,7 +2,7 @@ name: KingbaseES real CDC acceptance
 on:
   workflow_dispatch:
   push:
-    branches: [fix/source-and-worker-reliability]
+    branches: [fix/source-and-worker-reliability, perf/kingbase-checkpoint-window]
     paths:
       - '.github/workflows/kingbase-e2e.yml'
       - 'deploy/kingbase-ci.sh'

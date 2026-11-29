@@ -17,8 +17,8 @@ import java.util.TreeMap;
  * replays at least everything after it. DM does not wait for checkpoints: its worker keeps offsets only
  * in memory and always restarts from the Flink checkpoint. Kingbase snapshot batches can flow without
  * waiting because its connector suppresses replication-slot LSN flushes until snapshot catch-up completes.
- * Streaming batches remain checkpoint-gated: the worker blocks until this side writes
- * {@code checkpoint <batch>} for the completed checkpoint that contains the batch.
+ * Streaming batches may be in flight concurrently. A completed checkpoint sends a cumulative
+ * {@code checkpoint <batch>} ACK for its last fully delivered batch, never for a later open batch.
  */
 final class DirectCaptureProtocol {
     private static final ObjectMapper JSON = new ObjectMapper().enable(
@@ -44,7 +44,7 @@ final class DirectCaptureProtocol {
     private String lastHistory;
     private long lastBatch;
     private long openBatch;
-    private boolean awaitingAcknowledgement;
+    private long lastAcknowledgedBatch;
     private boolean lastBatchSnapshot;
     private Position deliveredPosition;
 
@@ -146,7 +146,7 @@ final class DirectCaptureProtocol {
         if (frame instanceof Phase) return;
         long batch = frame.batch();
         boolean expected = openBatch != 0 ? batch == openBatch
-                : batch > lastBatch && !awaitingAcknowledgement;
+                : batch > lastBatch;
         if (!expected) throw new IOException("Unexpected DM8 capture batch " + batch);
         if (frame instanceof Change) {
             openBatch = batch;
@@ -156,7 +156,6 @@ final class DirectCaptureProtocol {
             lastBatch = batch;
             deliveredPosition = batchEnd.position();
             lastBatchSnapshot = batchEnd.snapshot();
-            awaitingAcknowledgement = acknowledgeCheckpoints && !lastBatchSnapshot;
         }
     }
 
@@ -178,10 +177,10 @@ final class DirectCaptureProtocol {
         snapshots.headMap(checkpointId, true).clear();
         if (checkpoint == null) return false;
         if (!acknowledgeCheckpoints || checkpoint.snapshot()) return true;
-        if (!awaitingAcknowledgement || checkpoint.batch() != lastBatch) return false;
+        if (checkpoint.batch() <= lastAcknowledgedBatch) return true;
         workerInput.write("checkpoint " + checkpoint.batch() + "\n");
         workerInput.flush();
-        awaitingAcknowledgement = false;
+        lastAcknowledgedBatch = checkpoint.batch();
         return true;
     }
 }
