@@ -46,6 +46,7 @@ jobs:
           mvn -B -ntp clean verify
           python3 deploy/package-runtime.py
           unzip -q target/dist/datasyncpilot-runtime.zip -d target/docker-context
+          python3 deploy/prepare-image-variant.py target/docker-context/datasyncpilot target/docker-core
       - name: Resolve image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - uses: docker/login-action@v3
@@ -54,7 +55,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - uses: docker/setup-buildx-action@v3
-      - id: image
+      - id: full_image
         uses: docker/build-push-action@v6
         with:
           context: target/docker-context/datasyncpilot
@@ -63,36 +64,56 @@ jobs:
           pull: true
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            io.datasyncpilot.edition=full
             org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-      - name: Smoke test published architecture by digest
+      - id: core_image
+        uses: docker/build-push-action@v6
+        with:
+          context: target/docker-core
+          file: target/docker-core/deploy/Dockerfile
+          build-args: DSP_EDITION=core
+          platforms: linux/${{ matrix.arch }}
+          pull: true
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            io.datasyncpilot.edition=core
+            org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Smoke test both image editions by digest
         env:
-          DIGEST: ${{ steps.image.outputs.digest }}
+          FULL_DIGEST: ${{ steps.full_image.outputs.digest }}
+          CORE_DIGEST: ${{ steps.core_image.outputs.digest }}
         run: |
           name="dsp-image-smoke"
           trap 'docker rm -fv "$name" >/dev/null 2>&1 || true' EXIT
-          export CDC_ADMIN_INITIAL_PASSWORD="$(openssl rand -hex 24)"
-          docker run -d --name "$name" -e CDC_ADMIN_INITIAL_PASSWORD -e CDC_WEB_BIND=0.0.0.0 \
-            -p 127.0.0.1::18080 "$IMAGE@$DIGEST" standalone
-          address="$(docker port "$name" 18080/tcp)"
-          ready=false
-          for attempt in {1..30}; do
-            if curl --fail --silent --max-time 3 "http://$address/api/health" |
-              jq -e '.status == "UP"' >/dev/null; then
-              ready=true
-              break
+          for edition in full core; do
+            digest="$FULL_DIGEST"
+            if [[ "$edition" == core ]]; then digest="$CORE_DIGEST"; fi
+            export CDC_ADMIN_INITIAL_PASSWORD="$(openssl rand -hex 24)"
+            docker run -d --name "$name" -e CDC_ADMIN_INITIAL_PASSWORD -e CDC_WEB_BIND=0.0.0.0 \
+              -p 127.0.0.1::18080 "$IMAGE@$digest" standalone
+            address="$(docker port "$name" 18080/tcp)"
+            ready=false
+            for attempt in {1..30}; do
+              if curl --fail --silent --max-time 3 "http://$address/api/health" |
+                jq -e --arg edition "$edition" '.status == "UP" and .edition == $edition' >/dev/null; then
+                ready=true
+                break
+              fi
+              if [[ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]]; then
+                break
+              fi
+              sleep 2
+            done
+            if [[ "$ready" != true ]]; then
+              docker logs "$name"
+              exit 1
             fi
-            if [[ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]]; then
-              break
-            fi
-            sleep 2
+            mkdir -p target/image-digests
+            printf '%s\n' "$digest" > "target/image-digests/$edition-${{ matrix.arch }}.txt"
+            docker rm -fv "$name"
           done
-          if [[ "$ready" != true ]]; then
-            docker logs "$name"
-            exit 1
-          fi
-          mkdir -p target/image-digests
-          printf '%s\n' "$DIGEST" > "target/image-digests/${{ matrix.arch }}.txt"
       - uses: actions/upload-artifact@v4
         with:
           name: digest-${{ matrix.arch }}
@@ -117,15 +138,20 @@ jobs:
         run: |
           set -euo pipefail
           image="ghcr.io/${GITHUB_REPOSITORY,,}"
-          amd64="$(cat digests/amd64.txt)"
-          arm64="$(cat digests/arm64.txt)"
-          tags=(-t "$image:sha-$GITHUB_SHA")
-          if [[ "$GITHUB_REF" == refs/heads/main ]]; then
-            tags+=(-t "$image:main")
-          else
-            tags+=(-t "$image:$GITHUB_REF_NAME")
-          fi
-          docker buildx imagetools create "${tags[@]}" "$image@$amd64" "$image@$arm64"
-          docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" --raw |
-            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]'
-          docker buildx imagetools inspect "$image:sha-$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          for edition in full core; do
+            amd64="$(cat "digests/$edition-amd64.txt")"
+            arm64="$(cat "digests/$edition-arm64.txt")"
+            suffix=""
+            if [[ "$edition" == core ]]; then suffix="-core"; fi
+            revision_tag="$image:sha-$GITHUB_SHA$suffix"
+            tags=(-t "$revision_tag")
+            if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+              tags+=(-t "$image:main$suffix")
+            else
+              tags+=(-t "$image:$GITHUB_REF_NAME$suffix")
+            fi
+            docker buildx imagetools create "${tags[@]}" "$image@$amd64" "$image@$arm64"
+            docker buildx imagetools inspect "$revision_tag" --raw |
+              jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64","arm64"]'
+            docker buildx imagetools inspect "$revision_tag" >> "$GITHUB_STEP_SUMMARY"
+          done

@@ -1,6 +1,8 @@
 # Build context: extracted datasyncpilot-runtime.zip/datasyncpilot (not repository root).
 ARG JAVA_IMAGE=eclipse-temurin:21-jdk-noble
 FROM ${JAVA_IMAGE}
+ARG DSP_EDITION=full
+ENV CDC_IMAGE_EDITION=${DSP_EDITION}
 WORKDIR /opt/datasyncpilot
 RUN groupadd -g 10001 datasync && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin datasync \
     && mkdir -p /var/lib/datasyncpilot /opt/datasyncpilot/vendor \

@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 
@@ -50,6 +51,16 @@ import java.util.concurrent.Semaphore;
  * </ul>
  */
 public class CdcWebServer {
+
+    private static final boolean CORE_IMAGE = "core".equals(System.getenv("CDC_IMAGE_EDITION"));
+    private static final List<String> CORE_DATA_SOURCE_TYPES =
+            List.of("dameng", "kingbase", "mysql", "postgres", "sqlserver", "starrocks");
+
+    private static void requireAvailableDataSourceType(String type) {
+        if (CORE_IMAGE && type != null && !CORE_DATA_SOURCE_TYPES.contains(type.strip().toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("精简版不提供该数据源类型，请使用完整版镜像");
+        }
+    }
 
     private static final Logger LOG = LoggerFactory.getLogger(CdcWebServer.class);
 
@@ -170,7 +181,10 @@ public class CdcWebServer {
         try {
             // Public endpoints
             if ("GET".equals(method) && "/api/health".equals(path)) {
-                sendJson(ex, 200, Map.of("status", "UP"));
+                sendJson(ex, 200, Map.of(
+                        "status", "UP",
+                        "edition", CORE_IMAGE ? "core" : "full",
+                        "allowedDataSourceTypes", CORE_IMAGE ? CORE_DATA_SOURCE_TYPES : List.of()));
                 return;
             }
             if ("GET".equals(method) && "/api/auth/captcha".equals(path)) {
@@ -360,6 +374,7 @@ public class CdcWebServer {
                 requireAdmin(session);
                 PlatformModels.DataSourceConfig ds = readJson(ex, PlatformModels.DataSourceConfig.class);
                 DiagnosticService.validateDataSourceConfig(ds);
+                requireAvailableDataSourceType(ds.type);
                 PlatformModels.DataSourceConfig saved = store.saveDataSource(ds);
                 auditResource = "/api/datasources/" + saved.id;
                 sendJson(ex, 200, maskDataSource(saved));
@@ -379,6 +394,7 @@ public class CdcWebServer {
                     }
                 }
                 DiagnosticService.validateDataSourceConfig(req);
+                requireAvailableDataSourceType(req.type);
                 DiagnosticService.DiagnosticReport report = diagnosticService.checkDataSource(req);
                 sendJson(ex, 200, report);
                 return;

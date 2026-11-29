@@ -324,8 +324,33 @@ function refreshEndpointFields(isEdit = false) {
         !['starrocks', 'doris', 'oceanbase', 'vitess'].includes(type) && !tiDbCdc);
 }
 
-function openDataSourceModal(type, existing = null) {
-    const selType = existing ? existing.type : (type || 'dameng');
+async function openDataSourceModal(type, existing = null) {
+    let capabilities;
+    try {
+        capabilities = await api('/api/health');
+    } catch (error) {
+        showToast(error.message);
+        return;
+    }
+    const core = capabilities.edition === 'core';
+    const supported = new Set(capabilities.allowedDataSourceTypes || []);
+    const select = document.getElementById('ds-type');
+    for (const option of select.options) {
+        const unavailable = core && !supported.has(option.value);
+        option.hidden = unavailable && option.value !== existing?.type;
+        option.disabled = unavailable && option.value !== existing?.type;
+    }
+    const hint = document.getElementById('ds-edition-hint');
+    hint.classList.remove('hidden');
+    hint.textContent = core
+        ? (existing && !supported.has(existing.type)
+            ? '精简版未包含此数据源的连接器。请切换到完整版后使用。'
+            : '精简版支持达梦、金仓、MySQL、PostgreSQL、SQL Server 和 StarRocks。其他类型请使用完整版。')
+        : '完整版 · 可选择全部已配置的数据源类型。';
+    let selType = existing ? existing.type : (type || 'dameng');
+    if (!existing && core && !supported.has(selType)) {
+        selType = select.querySelector('option:not(:disabled)')?.value || '';
+    }
     document.getElementById('ds-modal-title').textContent = existing ? '编辑数据源' : '新增数据源';
     document.getElementById('ds-id').value = existing ? existing.id : '';
     document.getElementById('ds-type').value = selType;

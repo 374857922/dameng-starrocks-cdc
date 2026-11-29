@@ -6,6 +6,21 @@ GitHub Actions 的 **Publish container image** 工作流会在推送 `main`、�
 
 镜像地址为 `ghcr.io/374857922/dameng-starrocks-cdc`。分支构建发布 `:main`，版本标签构建发布对应版本号，构建还会发布 `:sha-<完整提交号>`。生产部署记下 Actions 摘要里的镜像清单 digest，并使用 `镜像@sha256:...` 固定制品。相同提交重新构建时，基础镜像可能更新，提交号标签也可能指向新制品。
 
+同一次构建发布两个版本，两种架构均适用：
+
+| 版本 | 主分支标签 | 版本标签示例 | 包含范围 |
+|---|---|---|---|
+| 完整版 | `main` | `v1.2.3` | 全部随应用分发的连接器 |
+| 精简版 | `main-core` | `v1.2.3-core` | 达梦、金仓、MySQL、PostgreSQL、SQL Server、StarRocks 所需的连接器和运行库 |
+
+精简版保留 Flink 核心、共用库、checkpoint 依赖和独立采集 Worker。达梦、金仓仍需要挂载获授权的厂商插件。控制台在新增数据源时显示当前版本，精简版仅提供内置支持的类型。要运行其他数据库、Kafka 或湖仓任务，请使用完整版。
+
+```bash
+docker pull ghcr.io/374857922/dameng-starrocks-cdc:main-core
+```
+
+使用 Compose 时，把 `DSP_IMAGE` 改为对应标签或镜像 digest。精简版的提交标签为 `sha-<完整提交号>-core`。
+
 工作流使用仓库的 `GITHUB_TOKEN` 写入 GHCR。若已有同名包，请在包设置中给当前仓库授予 Actions 写权限。私有包由部署机用具备读取权限的令牌执行 `docker login ghcr.io`，令牌通过 `--password-stdin` 提供。
 
 容器使用 Eclipse Temurin 21 JDK 的 Ubuntu Noble 镜像，每次构建拉取该维护标签的当前版本。控制台和 Worker 使用 JDK 自带的 HTTP Server，镜像没有 Tomcat。厂商连接器、密码、数据库数据及 checkpoint 不进入镜像。
