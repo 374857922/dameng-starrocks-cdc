@@ -6,6 +6,19 @@ import java.util.List;
 import static org.junit.jupiter.api.Assertions.*;
 
 class CheckpointWindowTest {
+    @Test void validatesCapacityAndReportsPendingUsage() throws Exception {
+        assertEquals(16, CheckpointWindow.setting(null,16,1,128,"window"));
+        assertEquals(64, CheckpointWindow.setting(" 64 ",16,1,128,"window"));
+        for (String bad : List.of("0","129","abc","999999999999"))
+            assertThrows(IllegalArgumentException.class, () -> CheckpointWindow.setting(bad,16,1,128,"window"));
+        var w = new CheckpointWindow<String>(64,65536,192L*1024*1024);
+        for (int n=1;n<=32;n++) w.add(n,List.of("a","b"),1000);
+        assertEquals(32,w.batches()); assertEquals(64,w.records()); assertEquals(32000,w.bytes());
+        w.acknowledge("checkpoint 20");
+        assertEquals(12,w.batches()); assertEquals(24,w.records()); assertEquals(12000,w.bytes());
+        w.acknowledge("checkpoint 32");
+        assertEquals(0,w.records()); assertEquals(0,w.bytes());
+    }
     @Test void cumulativeAckReleasesOnlyConfirmedPrefix() throws Exception {
         var w = new CheckpointWindow<String>(3, 10, 100);
         w.add(2, List.of("a"), 30);

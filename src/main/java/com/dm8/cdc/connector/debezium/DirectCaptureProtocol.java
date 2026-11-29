@@ -22,6 +22,7 @@ import java.util.TreeMap;
  */
 final class DirectCaptureProtocol {
     private static final ObjectMapper JSON = new ObjectMapper().enable(
+            DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
             DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
             DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
 
@@ -30,7 +31,12 @@ final class DirectCaptureProtocol {
     }
 
     record Phase(CaptureProgress.Phase phase) implements Frame {}
-    record Change(long batch, String destination, String key, String value) implements Frame {}
+    record Change(long batch, String destination, String key, String value,
+                  JsonNode keyJson, JsonNode valueJson) implements Frame {
+        Change(long batch, String destination, String key, String value) {
+            this(batch,destination,key,value,null,null);
+        }
+    }
     record Position(String partitionJson, String offsetJson, String schemaHistory) {}
     record BatchEnd(long batch, Position position, boolean snapshot) implements Frame {}
 
@@ -113,6 +119,8 @@ final class DirectCaptureProtocol {
             return switch (node.path("type").asText()) {
                 case "event" -> new Change(id, text(node, "destination", false),
                         text(node, "key", true), text(node, "value", true));
+                case "event-json" -> new Change(id, text(node, "destination", false), null, null,
+                        jsonField(node,"key"), jsonField(node,"value"));
                 case "batch-end" -> {
                     if (node.has("schemaHistory")) {
                         lastHistory = text(node, "schemaHistory", false);
@@ -136,6 +144,12 @@ final class DirectCaptureProtocol {
             // Event payloads can contain sensitive row values.
             throw new IOException("Invalid JSON from DM8 capture worker");
         }
+    }
+
+    private static JsonNode jsonField(JsonNode node,String field) throws IOException {
+        JsonNode value = node.get(field);
+        if (value == null) throw new IOException("Missing JSON capture field: "+field);
+        return value.isNull() ? null : value;
     }
 
     private static String objectJson(JsonNode node, String field) throws IOException {

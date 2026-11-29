@@ -229,6 +229,27 @@ class DamengDebeziumProjectionTest {
 
     /** Observed live: the RestCloud DM connector emits no schema change record for streaming DDL. */
     @Test
+    void rawJsonProjectionMatchesLegacyAndStillDetectsDdl() throws IOException {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper().enable(
+                com.fasterxml.jackson.databind.DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
+        String id = sourceField("ID", "int64", "BIGINT", 19, 0, false);
+        String amount = sourceField("AMOUNT", "string", "DECIMAL", 20, 2, true);
+        String note = sourceField("NOTE", "string", "VARCHAR", 50, null, true);
+        var legacy = envelope("ORDERS", id + "," + amount,
+                "\"op\":\"c\",\"after\":{\"ID\":1,\"AMOUNT\":\"1.23\"}");
+        var raw = new DirectCaptureProtocol.Change(legacy.batch(),legacy.destination(),null,null,null,mapper.readTree(legacy.value()));
+        var a = assertInstanceOf(DataChangeEvent.class,single(projection.convert(legacy)));
+        var b = assertInstanceOf(DataChangeEvent.class,single(projection.convert(raw)));
+        assertEquals(a.after().getLong(0),b.after().getLong(0));
+        assertEquals(a.after().getDecimal(1,20,2),b.after().getDecimal(1,20,2));
+        var changed = envelope("ORDERS",id+","+amount+","+note,
+                "\"op\":\"c\",\"after\":{\"ID\":2,\"AMOUNT\":\"2.00\",\"NOTE\":\"中文\"}");
+        var events=projection.convert(new DirectCaptureProtocol.Change(1,changed.destination(),null,null,null,mapper.readTree(changed.value())));
+        assertInstanceOf(AddColumnEvent.class,events.get(0));
+        assertEquals("中文",assertInstanceOf(DataChangeEvent.class,events.get(1)).after().getString(2).toString());
+    }
+
+    @Test
     void rowSchemaWithSourceTypesDrivesSchemaEvolution() throws IOException {
         String id = sourceField("ID", "int64", "BIGINT", 19, 0, false);
         String amount20 = sourceField("AMOUNT", "string", "DECIMAL", 20, 2, true);

@@ -156,7 +156,28 @@ class DomesticCdcRecoveryIT {
                 }
             } finally {
                 try { if (process != null) stop(process); }
-                finally { Files.deleteIfExists(yaml); }
+                finally {
+                    Files.deleteIfExists(yaml);
+                    if (STRESS) collectWindowMetrics(firstLog,secondLog);
+                }
+            }
+        }
+    }
+
+    private static void collectWindowMetrics(Path... logs) throws IOException {
+        Files.createDirectories(METRICS);
+        Path output=METRICS.resolve("window.log");
+        try (var writer=Files.newBufferedWriter(output)) {
+            for(Path log:logs) if(Files.isRegularFile(log)) {
+                writer.write(log.getFileName().toString());writer.newLine();
+                try(var lines=Files.lines(log)){
+                    for(var iter=lines.iterator();iter.hasNext();){
+                        String line=iter.next();
+                        if(line.startsWith("KINGBASE_WINDOW ") || line.startsWith("Kingbase window config ")){
+                            writer.write(line);writer.newLine();
+                        }
+                    }
+                }
             }
         }
     }
@@ -169,6 +190,8 @@ class DomesticCdcRecoveryIT {
         assertTrue(rows > 300000 + batch);
         // No fresh snapshot can hide an incorrect update. Use untouched keys beyond the churn ranges.
         long first = 301000;
+        int range = Math.min(rows-300000,500000) / batch;
+        long auditBase = 1000L+rows+2L*Math.min(rows/10,100000)+1000;
         src.insert(6, "soak-marker-0", "0.0000");
         long start = System.nanoTime(), committed = 0;
         int revision = 0;
@@ -177,8 +200,9 @@ class DomesticCdcRecoveryIT {
             requireAlive(process, "sustained incremental writes");
             assertTrue(Files.getFileStore(Path.of(".").toAbsolutePath()).getUsableSpace() >= 4L * 1024 * 1024 * 1024,
                     "Runner disk reserve below 4 GiB; stop load instead of filling WAL disk");
-            src.updateSoakBatch(first, batch, ++revision);
-            committed += batch + 1L;
+            revision++;
+            src.updateSoakBatch(first + (long)((revision-1)%range)*batch, batch, revision, auditBase+revision);
+            committed += batch + 2L;
             metric("soak_commit", committed, elapsed(start));
             long targetNanos = start + (long)(committed * 1_000_000_000.0 / rate);
             long remaining = targetNanos - System.nanoTime();
@@ -195,6 +219,7 @@ class DomesticCdcRecoveryIT {
         }
         metric("soak_visible", committed, elapsed(start));
         awaitParity(process, src, dst, "sustained updates full digest");
+        assertEquals(revision, dst.keys(auditBase+1,auditBase+revision+1).size(), "Missing committed transaction audit keys");
         metric("soak_verified", committed, elapsed(start));
     }
 
@@ -416,13 +441,14 @@ class DomesticCdcRecoveryIT {
             }
         }
 
-        void updateSoakBatch(long first, int batch, int revision) throws SQLException {
+        void updateSoakBatch(long first, int batch, int revision, long auditKey) throws SQLException {
             try (var c=open(); var ps=c.prepareStatement("UPDATE "+table+" SET "+body+"=? || CAST("+id+" AS VARCHAR(32)) WHERE "+id+">=? AND "+id+"<?");
                  var marker=c.prepareStatement("UPDATE "+table+" SET "+body+"=? WHERE "+id+"=6")) {
                 c.setAutoCommit(false);
                 ps.setString(1,"soak-"+revision+"-"); ps.setLong(2,first); ps.setLong(3,first+batch);
                 assertEquals(batch,ps.executeUpdate());
                 marker.setString(1,"soak-marker-"+revision); assertEquals(1,marker.executeUpdate());
+                insert(c,auditKey,"soak-audit-"+revision,"1.0000");
                 c.commit();
             }
         }

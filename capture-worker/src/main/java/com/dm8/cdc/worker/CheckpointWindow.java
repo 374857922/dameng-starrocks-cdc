@@ -23,6 +23,18 @@ final class CheckpointWindow<T> {
         this.maxBytes = maxBytes;
     }
 
+    static int setting(String value, int fallback, int min, int max, String name) {
+        if (value == null || value.isBlank()) return fallback;
+        try {
+            int parsed = Integer.parseInt(value.trim());
+            if (parsed >= min && parsed <= max) return parsed;
+        } catch (NumberFormatException ignored) {}
+        throw new IllegalArgumentException(name + " must be between " + min + " and " + max);
+    }
+
+    int batches() { return pending.size(); }
+    long records() { return records; }
+    long bytes() { return bytes; }
     boolean isEmpty() { return pending.isEmpty(); }
     boolean full() { return pending.size() >= maxBatches || records >= maxRecords || bytes >= maxBytes; }
     boolean fits(int count, long size) {

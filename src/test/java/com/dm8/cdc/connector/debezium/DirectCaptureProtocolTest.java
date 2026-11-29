@@ -59,6 +59,23 @@ class DirectCaptureProtocolTest {
     }
 
     @Test
+    void rawJsonFramesPreserveExactDecimalsUnicodeAndRejectMissingOrDuplicateFields() throws IOException {
+        String input = """
+                {"type":"event-json","batch":1,"destination":"kb.public.t","key":{"payload":{"id":1}},"value":{"payload":{"n":1234567890.123456789,"s":"中文"}}}
+                """;
+        var p = protocol(input, new StringWriter(), true);
+        var c = assertInstanceOf(DirectCaptureProtocol.Change.class,p.read());
+        assertNull(c.value());
+        assertEquals(1,c.keyJson().path("payload").path("id").asInt());
+        assertEquals(new java.math.BigDecimal("1234567890.123456789"),c.valueJson().path("payload").path("n").decimalValue());
+        assertEquals("中文",c.valueJson().path("payload").path("s").asText());
+        assertThrows(IOException.class,()->protocol(input.replace(",\"key\":{\"payload\":{\"id\":1}}",""),new StringWriter(),true).read());
+        assertThrows(IOException.class,()->protocol(input.replace("\"id\":1","\"id\":1,\"id\":2"),new StringWriter(),true).read());
+        p.markDelivered(c);
+        assertNull(p.snapshot(1));
+    }
+
+    @Test
     void bufferedFramesPreserveBoundariesUtf8AndRejectTruncatedLargeFrame() throws IOException {
         String big = "{\"type\":\"event\",\"batch\":1,\"destination\":\"test\",\"key\":null,\"value\":\""
                 + "中😀".repeat(5000) + "\"}";

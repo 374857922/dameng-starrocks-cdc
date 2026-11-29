@@ -141,6 +141,15 @@ def report():
         errors.append("source did not generate at least 90% of requested event rate")
     if "soak_visible" in by_phase and "soak_drain" in by_phase:
         summary["catchup_seconds"] = by_phase["soak_visible"]["seconds"] - by_phase["soak_drain"]["seconds"]
+    if "catchup_seconds" in summary:
+        summary["sustained_rate_met"] = summary["catchup_seconds"] <= max(5, 0.05 * int(os.environ["CDC_KB_SOAK_SECONDS"]))
+    summary["window_configuration"] = {key:os.environ.get(key) for key in
+        ("CDC_KB_ACK_MAX_BATCHES","CDC_KB_ACK_MAX_RECORDS","CDC_KB_ACK_MAX_MIB","CDC_KB_RAW_JSON")}
+    window_log = ROOT / "window.log"
+    if window_log.exists():
+        summary["window_samples"] = sum(line.startswith("KINGBASE_WINDOW ") for line in window_log.read_text().splitlines())
+    if not summary.get("window_samples"):
+        errors.append("missing window counters")
     if by_phase.get("snapshot_verified",{}).get("events") != summary["rows"]+3:
         errors.append("snapshot row count mismatch")
     summary["errors"]=errors

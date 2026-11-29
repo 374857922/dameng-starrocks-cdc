@@ -119,7 +119,15 @@ public class DirectCaptureWorker {
         System.setOut(System.err);
         // Only Kingbase receives cumulative ACKs. The engine thread alone marks offsets processed.
         BlockingQueue<String> replies = dameng ? null : new ArrayBlockingQueue<>(64);
-        var window = new CheckpointWindow<RecordChangeEvent<SourceRecord>>(16, 32768, 128L * 1024 * 1024);
+        int maxBatches = dameng ? 16 : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_BATCHES"),16,1,128,"CDC_KB_ACK_MAX_BATCHES");
+        int maxRecords = dameng ? 32768 : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_RECORDS"),32768,4096,131072,"CDC_KB_ACK_MAX_RECORDS");
+        int maxMiB = dameng ? 128 : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_MIB"),128,16,512,"CDC_KB_ACK_MAX_MIB");
+        var window = new CheckpointWindow<RecordChangeEvent<SourceRecord>>(maxBatches,maxRecords,maxMiB*1024L*1024);
+        // Kingbase uses nested JSON instead of JSON-escaped JSON strings; DM keeps its LOB path.
+        boolean rawJson = !dameng && !"false".equalsIgnoreCase(System.getenv("CDC_KB_RAW_JSON"));
+        var windowStats = new WindowStats();
+        if (!dameng) System.err.println("Kingbase window config batches="+maxBatches+" records="+maxRecords
+                +" estimatedMiB="+maxMiB+" rawJson="+rawJson);
         var peer = new Thread(() -> {
             String reason = drainControl(new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)), replies);
             System.err.println("Direct Debezium capture worker stopping: " + reason);
@@ -163,18 +171,20 @@ public class DirectCaptureWorker {
                     // not a JVM object-size guarantee. A single oversized batch is allowed alone.
                     long estimatedBytes = estimateBatchBytes(events);
                     while (!window.fits(events.size(), estimatedBytes)) {
-                        commitAcknowledgement(replies.take(), window, committer);
+                        awaitWindowAck(replies, window, committer, windowStats);
                     }
                     window.add(id, events, estimatedBytes);
-                    writeBatch(protocol, json, converter, null, id, events, sentHistory, true);
+                    windowStats.observe(window);
+                    writeBatch(protocol, json, converter, null, id, events, sentHistory, true, rawJson);
                     drainAcknowledgements(replies, window, committer);
-                    // Short batches indicate sparse traffic; flush their final ACK even if the next
-                    // poll has no records. Heartbeats cover the exactly-full final batch case.
-                    while (!window.isEmpty() && (window.full() || events.size() < 256)) {
-                        commitAcknowledgement(replies.take(), window, committer);
+                    windowStats.report();
+                    // A short batch is not evidence that capture is idle: continue polling until
+                    // the bounded window fills. Heartbeat-only polls still drain the idle prefix.
+                    while (!window.isEmpty() && window.full()) {
+                        awaitWindowAck(replies, window, committer, windowStats);
                     }
                 } else {
-                    writeBatch(protocol, json, converter, dameng ? lob : null, id, events, sentHistory, false);
+                    writeBatch(protocol, json, converter, dameng ? lob : null, id, events, sentHistory, false, rawJson);
                     for (var event : events) committer.markProcessed(event);
                     committer.markBatchFinished();
                 }
@@ -242,6 +252,35 @@ public class DirectCaptureWorker {
             for (var item : values) total += estimateValue(item, depth + 1);
         }
         return total;
+    }
+
+    /** Engine-thread-only window counters. Never expose row values or credentials. */
+    private static final class WindowStats {
+        long waits, waitNanos, peakRecords, peakBytes, peakBatches, lastLog;
+        void observe(CheckpointWindow<?> window) {
+            peakRecords = Math.max(peakRecords,window.records());
+            peakBytes = Math.max(peakBytes,window.bytes());
+            peakBatches = Math.max(peakBatches,window.batches());
+        }
+        void report() {
+            long now = System.nanoTime();
+            if (lastLog != 0 && now-lastLog < TimeUnit.SECONDS.toNanos(5)) return;
+            lastLog = now;
+            System.err.println("KINGBASE_WINDOW waits="+waits+" waitMs="+TimeUnit.NANOSECONDS.toMillis(waitNanos)
+                    +" peakBatches="+peakBatches+" peakRecords="+peakRecords+" peakEstimatedBytes="+peakBytes);
+        }
+    }
+
+    private static void awaitWindowAck(BlockingQueue<String> replies,
+            CheckpointWindow<RecordChangeEvent<SourceRecord>> window,
+            DebeziumEngine.RecordCommitter<RecordChangeEvent<SourceRecord>> committer, WindowStats stats)
+            throws IOException, InterruptedException {
+        long start = System.nanoTime();
+        String reply = replies.take();
+        stats.waits++;
+        stats.waitNanos += System.nanoTime()-start;
+        commitAcknowledgement(reply,window,committer);
+        stats.report();
     }
 
     private static void drainAcknowledgements(BlockingQueue<String> replies,
@@ -335,7 +374,7 @@ public class DirectCaptureWorker {
      */
     private static void writeBatch(PrintStream stream, ObjectMapper json, JsonConverter converter,
                                    DamengLobLookup lob, long id, List<RecordChangeEvent<SourceRecord>> events,
-                                   AtomicReference<String> sentHistory, boolean requiresAck) throws IOException {
+                                   AtomicReference<String> sentHistory, boolean requiresAck, boolean rawJson) throws IOException {
         SourceRecord last = events.get(events.size() - 1).record();
         if (last.sourcePartition() == null || last.sourcePartition().isEmpty()
                 || last.sourceOffset() == null || last.sourceOffset().isEmpty()) {
@@ -354,11 +393,14 @@ public class DirectCaptureWorker {
                 if (value == null) continue;
             }
             var row = new LinkedHashMap<String, Object>();
-            row.put("type", "event");
+            row.put("type", rawJson ? "event-json" : "event");
             row.put("batch", id);
             row.put("destination", record.topic());
-            row.put("key", asJson(converter, record.topic(), record.keySchema(), record.key()));
-            row.put("value", value);
+            String key = asJson(converter, record.topic(), record.keySchema(), record.key());
+            // JsonConverter generates compact, valid JSON. RawValue embeds it without an extra
+            // escaping pass; user strings remain escaped by JsonConverter.
+            row.put("key", rawJson && key != null ? new com.fasterxml.jackson.databind.util.RawValue(key) : key);
+            row.put("value", rawJson && value != null ? new com.fasterxml.jackson.databind.util.RawValue(value) : value);
             stream.println(json.writeValueAsString(row));
         }
         String history = lob == null ? "no-schema-history" : CheckpointHistory.snapshot(last);

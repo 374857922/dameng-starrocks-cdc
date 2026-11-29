@@ -220,10 +220,10 @@ final class DamengDebeziumProjection {
     }
 
     List<Event> convert(DirectCaptureProtocol.Change frame) throws IOException {
-        if (frame.value() == null) return List.of(); // Tombstone following delete.
+        if (frame.value() == null && frame.valueJson() == null) return List.of(); // Tombstone following delete.
         JsonNode value;
         try {
-            value = JSON.readTree(frame.value());
+            value = frame.valueJson() != null ? frame.valueJson() : JSON.readTree(frame.value());
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
             throw new IOException("Invalid Debezium envelope in batch " + frame.batch());
         }
@@ -524,7 +524,8 @@ final class DamengDebeziumProjection {
             JsonNode field = before.get(key);
             if (field == null || field.isNull()) {
                 if (!parsedKey) {
-                    recordKey = frame.key() == null ? null : JSON.readTree(frame.key());
+                    recordKey = frame.keyJson() != null ? frame.keyJson()
+                            : frame.key() == null ? null : JSON.readTree(frame.key());
                     if (recordKey != null && recordKey.has("payload")) recordKey = recordKey.get("payload");
                     parsedKey = true;
                 }
