@@ -325,6 +325,10 @@ public class DirectCaptureWorker {
             if (!last.sourcePartition().equals(record.sourcePartition())) {
                 throw new IOException("DM8 capture batch contains multiple source partitions");
             }
+            // Heartbeat records carry only offset progress, not table changes. Preserve BatchEnd
+            // and require a completed checkpoint before marking them processed.
+            if (lob == null && record.valueSchema() != null
+                    && "io.debezium.connector.common.Heartbeat".equals(record.valueSchema().name())) continue;
             String value = asJson(converter, record.topic(), record.valueSchema(), record.value());
             if (value != null && lob != null) {
                 value = lob.resolve(record, value);
