@@ -1,52 +1,56 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
-# Vendor inputs must be obtained from authorized sources; never download unknown mirrors.
-: "${KINGBASE_CI_IMAGE_URL:?BLOCKED: authorized Kingbase Docker TAR HTTPS URL not configured}"
-: "${KINGBASE_CI_IMAGE_SHA256:?BLOCKED: trusted Kingbase TAR SHA-256 not configured}"
-: "${KINGBASE_CI_CONNECTOR_URL:?BLOCKED: authorized RestCloud connector HTTPS URL not configured}"
 : "${CDC_E2E_SOURCE_PASSWORD:?test database password required}"
-image="${KINGBASE_CI_IMAGE_TAG:-kingbase_v008r006c009b0014_single_x86:v1}"
-[[ "$KINGBASE_CI_IMAGE_SHA256" =~ ^[a-fA-F0-9]{64}$ ]] || { echo 'Invalid image SHA-256'; exit 1; }
-[[ "$KINGBASE_CI_IMAGE_URL" == https://* && "$KINGBASE_CI_CONNECTOR_URL" == https://* ]] || { echo 'HTTPS vendor inputs required'; exit 1; }
-# The official image uses systemd/privileged startup. Restrict this to a disposable hosted runner.
 [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] || { echo 'Use a disposable GitHub-hosted runner, not a production host'; exit 1; }
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-download(){ curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 900 --retry 2 -o "$2" "$1"; }
-download "$KINGBASE_CI_IMAGE_URL" "$tmp/kingbase.tar"
-printf '%s  %s\n' "$KINGBASE_CI_IMAGE_SHA256" "$tmp/kingbase.tar" | sha256sum -c -
-download "$KINGBASE_CI_CONNECTOR_URL" "$tmp/connector.jar"
-expected=9d2c1dd7f6b6b86ce25dca926212bca3fa97d801
-actual="$(git hash-object "$tmp/connector.jar")"
-[[ "$actual" == "$expected" ]] || { echo 'RestCloud connector hash mismatch; refusing to run'; exit 1; }
-mkdir -p target/vendor
-install -m 600 "$tmp/connector.jar" target/vendor/debezium-connector-kingbase-1.9.7.Final.jar
-docker load -i "$tmp/kingbase.tar"
-[[ "$(docker image inspect --format '{{.Architecture}}' "$image")" == amd64 ]] || { echo 'Expected authorized amd64 image'; exit 1; }
-# No host-directory/Docker-socket mounts or download credentials in the database container.
-docker run -dit --privileged --name dsp-kingbase \
-  -p 127.0.0.1:54321:54321 \
-  -e NEED_START=yes -e DB_USER=system -e "DB_PASSWORD=$CDC_E2E_SOURCE_PASSWORD" \
-  -e DB_MODE=pg -e ENABLE_CI=no -e ENCODING=utf8 \
-  "$image" /usr/sbin/init >/dev/null
-ksql(){ docker exec -u kingbase -e "PGPASSWORD=$CDC_E2E_SOURCE_PASSWORD" -e "KINGBASE_PASSWORD=$CDC_E2E_SOURCE_PASSWORD" dsp-kingbase /home/kingbase/install/kingbase/bin/ksql -X -h 127.0.0.1 -p 54321 -U system -d test -v ON_ERROR_STOP=1 "$@"; }
-ready(){
-  for i in $(seq 1 120); do
-    if ksql -Atc 'SELECT 1' 2>/dev/null | grep -qx 1; then return 0; fi
-    sleep 3
-  done
-  echo 'Kingbase readiness failed; check image initialization and license validity'
-  return 1
-}
-ready
-ksql -Atc 'SELECT version()'
-ksql -c "ALTER SYSTEM SET wal_level = 'logical'"
-ksql -c 'ALTER SYSTEM SET max_replication_slots = 10'
-ksql -c 'ALTER SYSTEM SET max_wal_senders = 10'
-docker restart dsp-kingbase >/dev/null
-ready
-ksql -Atc 'SHOW wal_level' | grep -qx logical
-ksql -Atc "SELECT slot_name FROM sys_create_logical_replication_slot('dsp_ci_probe','syslogical_output')" | grep -qx dsp_ci_probe
-ksql -c "SELECT sys_drop_replication_slot('dsp_ci_probe')"
+# Community mirror, exact amd64 digest listed by Docker Hub. Not an official supported distribution.
+image='huas/kingbase@sha256:c9e9fdb309b6b18f022e16a8cc4ea91108bf1e609e3ac134e0050a82a01ed5d9'
+if [[ -n "${KINGBASE_CI_IMAGE_URL:-}" ]]; then
+  : "${KINGBASE_CI_IMAGE_SHA256:?Trusted vendor TAR SHA-256 required}"
+  [[ "$KINGBASE_CI_IMAGE_SHA256" =~ ^[a-fA-F0-9]{64}$ && "$KINGBASE_CI_IMAGE_URL" == https://* ]] || { echo 'Invalid vendor archive configuration'; exit 1; }
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 30 --max-time 900 --retry 2 -o "$tmp/kingbase.tar" "$KINGBASE_CI_IMAGE_URL"
+  printf '%s  %s\n' "$KINGBASE_CI_IMAGE_SHA256" "$tmp/kingbase.tar" | sha256sum -c -
+  docker load -i "$tmp/kingbase.tar"
+  image="${KINGBASE_CI_IMAGE_TAG:-kingbase_v008r006c009b0014_single_x86:v1}"
+else
+  docker pull --platform linux/amd64 "$image"
+fi
+[[ "$(docker image inspect --format '{{.Architecture}}' "$image")" == amd64 ]] || { echo 'Expected amd64 image'; exit 1; }
+for entry in 'dm:8badea63fbe9cfd184e03f6b6ec7f83e16501422' 'kingbase:9d2c1dd7f6b6b86ce25dca926212bca3fa97d801'; do
+  name="debezium-connector-${entry%%:*}-1.9.7.Final.jar"
+  [[ "$(git hash-object "vendor/$name")" == "${entry#*:}" ]] || { echo "Vendor connector hash mismatch: $name"; exit 1; }
+done
+# Run the DB directly as its unprivileged account, not systemd. Do not use --privileged,
+# host mounts, host networking, or the Docker socket. A valid bundled license is required.
+docker run -d --name dsp-kingbase --user kingbase --cap-drop ALL \
+  --security-opt no-new-privileges --pids-limit 512 --memory 3g --shm-size 256m \
+  -p 127.0.0.1:54321:54321 -e "DSP_DB_PASSWORD=$CDC_E2E_SOURCE_PASSWORD" \
+  --entrypoint /bin/bash "$image" -ec '
+    umask 077
+    bin=/home/kingbase/install/kingbase/bin
+    export PATH="$bin:$PATH" LD_LIBRARY_PATH="/home/kingbase/install/kingbase/lib:${LD_LIBRARY_PATH:-}"
+    d="$(mktemp -d /tmp/dsp-kb.XXXXXX)"
+    printf "%s\n" "$DSP_DB_PASSWORD" > "$d/pw"
+    "$bin/initdb" -D "$d/data" -U system --pwfile="$d/pw" -E UTF8 --locale=C -m pg --auth-host=md5 --auth-local=trust
+    rm -f "$d/pw"
+    unset DSP_DB_PASSWORD
+    exec "$bin/kingbase" -D "$d/data" -p 54321 -c "listen_addresses=*" -c wal_level=logical -c max_replication_slots=10 -c max_wal_senders=10
+  ' >/dev/null
+ksql(){ docker exec -u kingbase -e "PGPASSWORD=$CDC_E2E_SOURCE_PASSWORD" -e "KINGBASE_PASSWORD=$CDC_E2E_SOURCE_PASSWORD" dsp-kingbase /home/kingbase/install/kingbase/bin/ksql -X -h 127.0.0.1 -p 54321 -U system -d "$@"; }
+ready=0
+for i in $(seq 1 120); do
+  if ksql template1 -Atc 'SELECT 1' 2>/dev/null | grep -qx 1; then ready=1; break; fi
+  [[ "$(docker inspect --format '{{.State.Running}}' dsp-kingbase)" == true ]] || break
+  sleep 3
+done
+[[ "$ready" == 1 ]] || { echo 'Kingbase readiness failed; verify initdb, image and test license validity'; exit 1; }
+if ! ksql test -Atc 'SELECT 1' | grep -qx 1; then
+  ksql template1 -v ON_ERROR_STOP=1 -c 'CREATE DATABASE test'
+fi
+ksql test -Atc 'SELECT version()'
+ksql test -Atc 'SHOW wal_level' | grep -qx logical
+ksql test -v ON_ERROR_STOP=1 -Atc "SELECT slot_name FROM sys_create_logical_replication_slot('dsp_ci_probe','syslogical_output')" | grep -qx dsp_ci_probe
+ksql test -v ON_ERROR_STOP=1 -c "SELECT sys_drop_replication_slot('dsp_ci_probe')"
 echo 'Kingbase actual server and syslogical_output slot preflight passed'

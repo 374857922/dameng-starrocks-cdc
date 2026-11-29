@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/kingbase-e2e.yml'
       - 'deploy/kingbase-ci.sh'
+      - 'vendor/debezium-connector-kingbase-1.9.7.Final.jar'
 permissions:
   contents: read
 jobs:
@@ -47,12 +48,11 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
-      - name: Verify authorized vendor inputs, start Kingbase and probe logical decoding
+      - name: Start digest-pinned Kingbase container and probe logical decoding
         env:
           KINGBASE_CI_IMAGE_URL: ${{ secrets.KINGBASE_CI_IMAGE_URL }}
           KINGBASE_CI_IMAGE_SHA256: ${{ vars.KINGBASE_CI_IMAGE_SHA256 }}
           KINGBASE_CI_IMAGE_TAG: ${{ vars.KINGBASE_CI_IMAGE_TAG }}
-          KINGBASE_CI_CONNECTOR_URL: ${{ secrets.KINGBASE_CI_CONNECTOR_URL }}
         run: bash deploy/kingbase-ci.sh
       - name: Start pinned StarRocks test instance
         shell: bash
@@ -101,6 +101,9 @@ jobs:
         shell: bash
         run: |
           mkdir -p target/kingbase-ci-diagnostics
+          if docker inspect dsp-kingbase >/dev/null 2>&1; then
+            docker logs --tail 120 dsp-kingbase 2>&1 | sed -E 's/DspCi_Only9_2026!|ephemeral-test-password/[redacted]/g' | tee target/kingbase-ci-diagnostics/container.log || true
+          fi
           for f in /tmp/junit-*/first.log /tmp/junit-*/recovered.log; do
             test -f "$f" || continue
             n="$(basename "$(dirname "$f")")-$(basename "$f")"
