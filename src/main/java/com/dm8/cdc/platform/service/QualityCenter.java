@@ -69,9 +69,7 @@ public final class QualityCenter implements AutoCloseable {
         try {
             Files.createDirectories(file.toAbsolutePath().getParent());
             var parent=file.toAbsolutePath().getParent();
-            tmp=Files.getFileStore(parent).supportsFileAttributeView("posix")?
-                Files.createTempFile(parent,"quality-",".tmp",PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))):
-                Files.createTempFile(parent,"quality-",".tmp");
+            tmp=createTempFile(parent,"quality-",".tmp");
             try(var out=new java.io.FileOutputStream(tmp.toFile())){
                 json.writeValue(out,next);
                 // ObjectMapper closes its output stream by default; force via a separate channel below.
@@ -81,6 +79,10 @@ public final class QualityCenter implements AutoCloseable {
             state=next;
         }catch(IOException e){throw new IllegalStateException("Cannot persist quality state",e);}
         finally{if(tmp!=null)try{Files.deleteIfExists(tmp);}catch(IOException e){LOG.warn("Cannot remove quality temporary file");}}
+    }
+    private static Path createTempFile(Path parent,String prefix,String suffix) throws IOException{
+        try{return Files.createTempFile(parent,prefix,suffix,PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));}
+        catch(UnsupportedOperationException ignored){return Files.createTempFile(parent,prefix,suffix);}
     }
     Context context(String taskId){
         synchronized(store){

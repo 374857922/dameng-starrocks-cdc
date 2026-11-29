@@ -51,9 +51,7 @@ final class NodeLedger implements AutoCloseable {
     private void persist(Map<String,Entry> next) throws IOException{
         if(next.size()>10000)throw new IOException("Execution ledger capacity exceeded");
         Path parent=path.getParent();
-        Path tmp=Files.getFileStore(parent).supportsFileAttributeView("posix")?
-                Files.createTempFile(parent,"execution-",".tmp",PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------"))):
-                Files.createTempFile(parent,"execution-",".tmp");
+        Path tmp=createTempFile(parent,"execution-",".tmp");
         try{
             json.writeValue(tmp.toFile(),next);
             if(Files.size(tmp)>8*1024*1024)throw new IOException("Execution ledger exceeds durable size limit");
@@ -61,6 +59,10 @@ final class NodeLedger implements AutoCloseable {
             Files.move(tmp,path,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
             entries=next;
         }finally{Files.deleteIfExists(tmp);}
+    }
+    private static Path createTempFile(Path parent,String prefix,String suffix) throws IOException{
+        try{return Files.createTempFile(parent,prefix,suffix,PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));}
+        catch(UnsupportedOperationException ignored){return Files.createTempFile(parent,prefix,suffix);}
     }
     @Override public synchronized void close() throws IOException{if(lock.isValid())lock.release();channel.close();}
 }

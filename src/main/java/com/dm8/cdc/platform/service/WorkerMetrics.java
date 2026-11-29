@@ -5,9 +5,18 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Advisory metrics: unsupported counters are omitted, never reported as zero. */
 final class WorkerMetrics {
+    private static final long DISK_REFRESH_MILLIS=30_000;
+    private static final Map<Path,DiskUsage> DISK_USAGE=new ConcurrentHashMap<>();
+    private static final class DiskUsage{
+        volatile long total=-1,usable=-1,updatedAt;
+        final AtomicBoolean probing=new AtomicBoolean();
+    }
+
     static Map<String,Object> snapshot(Path dataDir){
         var out=new LinkedHashMap<String,Object>();
         var runtime=Runtime.getRuntime();
@@ -25,9 +34,25 @@ final class WorkerMetrics {
                 if(os.getFreeMemorySize()>=0)out.put("memoryFree",os.getFreeMemorySize());
             }
         }catch(RuntimeException ignored){}
-        try{
-            var fs=Files.getFileStore(dataDir);out.put("diskTotal",fs.getTotalSpace());out.put("diskUsable",fs.getUsableSpace());
-        }catch(java.io.IOException|RuntimeException ignored){}
+        addDiskUsage(dataDir,out);
         return out;
+    }
+
+    private static void addDiskUsage(Path dataDir,Map<String,Object> out){
+        Path key=dataDir.toAbsolutePath().normalize();
+        DiskUsage usage=DISK_USAGE.computeIfAbsent(key,ignored->new DiskUsage());
+        long now=System.currentTimeMillis();
+        if(now-usage.updatedAt>=DISK_REFRESH_MILLIS&&usage.probing.compareAndSet(false,true)){
+            Thread probe=new Thread(()->{
+                try{
+                    var fs=Files.getFileStore(key);
+                    usage.total=fs.getTotalSpace();usage.usable=fs.getUsableSpace();
+                }catch(java.io.IOException|RuntimeException ignored){}
+                finally{usage.updatedAt=System.currentTimeMillis();usage.probing.set(false);}
+            },"worker-disk-metrics");
+            probe.setDaemon(true);probe.start();
+        }
+        if(usage.total>=0)out.put("diskTotal",usage.total);
+        if(usage.usable>=0)out.put("diskUsable",usage.usable);
     }
 }
