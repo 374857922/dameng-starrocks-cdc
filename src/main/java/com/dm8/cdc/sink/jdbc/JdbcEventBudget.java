@@ -2,7 +2,6 @@ package com.dm8.cdc.sink.jdbc;
 
 import org.apache.flink.cdc.common.data.*;
 import org.apache.flink.cdc.common.data.binary.BinaryRecordData;
-import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.DataChangeEvent;
 import java.io.IOException;
 

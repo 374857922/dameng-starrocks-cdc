@@ -124,7 +124,7 @@ jobs:
   jdbc-integration:
     name: Real JDBC / ${{ matrix.dialect }}
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 180 || 35 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 180 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -197,11 +197,13 @@ jobs:
           PY
       - name: Run concurrent JDBC stress with bounded heap
         env:
-          CDC_STRESS_ROWS: ${{ inputs.stress_rows || '100000' }}
+          CDC_STRESS_ROWS: ${{ inputs.stress_rows || '1000000' }}
           CDC_STRESS_WRITERS: ${{ inputs.stress_writers || '4' }}
-          CDC_STRESS_SOAK_SECONDS: ${{ inputs.soak_seconds || '15' }}
+          CDC_STRESS_SOAK_SECONDS: ${{ inputs.soak_seconds || '60' }}
         run: mvn -B -ntp -Pjdbc-stress -DskipTests=false verify
       - name: Require stress results
+        env:
+          EXPECTED_STRESS_ROWS: ${{ inputs.stress_rows || '1000000' }}
         shell: bash
         run: |
           python3 - <<'PY'
@@ -211,7 +213,12 @@ jobs:
           assert len(reports)==1, reports
           r=ET.parse(reports[0]).getroot()
           assert int(r.attrib['tests'])>=4 and all(int(r.attrib.get(k,'0'))==0 for k in ('failures','errors','skipped')),r.attrib
-          assert Path('target/stress-report.json').is_file()
+          import json,os
+          report=json.loads(Path('target/stress-report.json').read_text())
+          assert report['rows']==int(os.environ.get('EXPECTED_STRESS_ROWS','1000000'))
+          assert report['concurrent']['verifiedRows']==report['rows']-report['rows']//10
+          assert all(name in report for name in ('concurrent','largePayload','reconnect','soak'))
+          print(json.dumps(report,indent=2))
           PY
       - name: Publish stress metrics
         if: always()

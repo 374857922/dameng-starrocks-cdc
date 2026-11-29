@@ -95,6 +95,23 @@ class JdbcEventSinkWriterTest {
     }
 
     @Test
+    void ambiguousCommitNeverRetriesWithinWriter()throws Exception{
+        Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
+                .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
+        driver.failCommit=true;
+        try(var w=writer()){
+            w.write(new CreateTableEvent(TABLE,schema),null);
+            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,1,"value")),null);
+            assertThrows(java.io.IOException.class,()->w.flush(false));
+            assertEquals(0,w.statistics().retries());
+            assertEquals(0,w.statistics().committedEvents());
+            assertThrows(java.io.IOException.class,()->w.flush(false));
+        }
+        assertEquals(1,executed.stream().filter("COMMIT"::equals).count());
+        assertEquals(1,executed.stream().filter(v->v.endsWith("[1, value]")).count());
+    }
+
+    @Test
     void byteBudgetFlushesBeforeOverflowAndRejectsOversizedEvent() throws Exception {
         Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
                 .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
@@ -159,7 +176,7 @@ class JdbcEventSinkWriterTest {
 
     private static final class RecordingDriver implements Driver {
         private final List<String> executed;
-        private boolean rejectBad;
+        private boolean rejectBad,failCommit;
 
         RecordingDriver(List<String> executed) {
             this.executed = executed;
@@ -175,6 +192,7 @@ class JdbcEventSinkWriterTest {
                         case "prepareStatement" -> statement((String) args[0]);
                         case "commit" -> {
                             executed.add("COMMIT");
+                            if(failCommit)throw new java.sql.SQLException("connection lost after commit request","08006");
                             yield null;
                         }
                         case "rollback" -> {
