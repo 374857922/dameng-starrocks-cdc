@@ -51,7 +51,11 @@ public final class WorkerServer implements AutoCloseable {
     public void start(){Runtime.getRuntime().addShutdownHook(new Thread(()->{try{close();}catch(Exception ignored){}}));server.start();}
     int port(){return server.getAddress().getPort();}
     private void dispatch(HttpExchange ex)throws IOException{
-        if("/worker/health".equals(ex.getRequestURI().getPath())){
+        // Reject unauthorized or malformed requests before they can occupy the control queue.
+        String auth=ex.getRequestHeaders().getFirst("Authorization");
+        boolean authenticated=auth!=null&&MessageDigest.isEqual(("Bearer "+token).getBytes(StandardCharsets.UTF_8),auth.getBytes(StandardCharsets.UTF_8));
+        if(!authenticated||!"POST".equals(ex.getRequestMethod())||ex.getRequestURI().getRawQuery()!=null
+                ||"/worker/health".equals(ex.getRequestURI().getPath())){
             handle(ex);return;
         }
         try{

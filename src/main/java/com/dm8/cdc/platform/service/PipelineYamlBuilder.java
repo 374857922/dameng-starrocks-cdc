@@ -235,7 +235,9 @@ public final class PipelineYamlBuilder {
                     .append(task.flushIntervalMs > 0 ? task.flushIntervalMs : 2000)
                     .append("\n");
             sb.append("  sink.buffer-flush.max-bytes: 67108864\n");
-            sb.append("  sink.label-prefix: ").append(yamlScalar(starRocksLabelPrefix(task.id))).append("\n");
+            String labelPrefix=starRocksLabelPrefix(task.id);
+            if(!maskSecrets)labelPrefix+="_"+java.util.UUID.randomUUID().toString().replace("-","").substring(0,16);
+            sb.append("  sink.label-prefix: ").append(yamlScalar(labelPrefix)).append("\n");
             sb.append("  sink.properties.strict_mode: true\n");
             sb.append("  sink.properties.max_filter_ratio: 0\n");
             sb.append("  sink.at-least-once.use-transaction-stream-load: false\n");
@@ -608,7 +610,7 @@ public final class PipelineYamlBuilder {
     }
 
     static String starRocksLabelPrefix(String id){
-        if(id==null||id.isBlank())return "dsp_"+java.util.UUID.randomUUID().toString().replace("-","");
+        if(id==null||id.isBlank())return "dsp_preview";
         try{
             byte[] hash=java.security.MessageDigest.getInstance("SHA-256").digest(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             return "dsp_"+java.util.HexFormat.of().formatHex(hash,0,16);
