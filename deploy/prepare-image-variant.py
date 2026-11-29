@@ -8,13 +8,16 @@ import sys
 CORE_PIPELINE_CONNECTORS = {"mysql", "postgres", "sqlserver", "starrocks"}
 PIPELINE_PREFIX = "flink-cdc-pipeline-connector-"
 SQL_PREFIX = "flink-sql-connector-"
+# MongoDB CDC also bundles the driver classes used by DiagnosticService.
+CORE_SQL_CONNECTOR_PREFIXES = ("flink-sql-connector-mongodb-cdc-",)
 
 
 def is_excluded(name):
     if name.startswith(PIPELINE_PREFIX):
         connector = name.removeprefix(PIPELINE_PREFIX).split("-", 1)[0]
         return connector not in CORE_PIPELINE_CONNECTORS
-    return name.startswith(SQL_PREFIX) and "-cdc-" in name
+    return (name.startswith(SQL_PREFIX) and "-cdc-" in name
+            and not name.startswith(CORE_SQL_CONNECTOR_PREFIXES))
 
 
 def main():

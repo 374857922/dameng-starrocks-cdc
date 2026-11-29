@@ -345,7 +345,7 @@ async function openDataSourceModal(type, existing = null) {
     hint.textContent = core
         ? (existing && !supported.has(existing.type)
             ? '精简版未包含此数据源的连接器。请切换到完整版后使用。'
-            : '精简版支持达梦、金仓、MySQL、PostgreSQL、SQL Server 和 StarRocks。其他类型请使用完整版。')
+            : '精简版支持达梦、金仓、MySQL、PostgreSQL、SQL Server、MongoDB CDC 源和 StarRocks。其他类型请使用完整版。')
         : '完整版 · 可选择全部已配置的数据源类型。';
     let selType = existing ? existing.type : (type || 'dameng');
     if (!existing && core && !supported.has(selType)) {

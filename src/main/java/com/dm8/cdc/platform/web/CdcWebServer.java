@@ -54,7 +54,7 @@ public class CdcWebServer {
 
     private static final boolean CORE_IMAGE = "core".equals(System.getenv("CDC_IMAGE_EDITION"));
     private static final List<String> CORE_DATA_SOURCE_TYPES =
-            List.of("dameng", "kingbase", "mysql", "postgres", "sqlserver", "starrocks");
+            List.of("dameng", "kingbase", "mysql", "postgres", "sqlserver", "mongodb", "starrocks");
 
     private static void requireAvailableDataSourceType(String type) {
         if (CORE_IMAGE && type != null && !CORE_DATA_SOURCE_TYPES.contains(type.strip().toLowerCase(Locale.ROOT))) {

@@ -11,7 +11,7 @@ GitHub Actions 的 **Publish container image** 工作流会在推送 `main`、�
 | 版本 | 主分支标签 | 版本标签示例 | 包含范围 |
 |---|---|---|---|
 | 完整版 | `main` | `v1.2.3` | 全部随应用分发的连接器 |
-| 精简版 | `main-core` | `v1.2.3-core` | 达梦、金仓、MySQL、PostgreSQL、SQL Server、StarRocks 所需的连接器和运行库 |
+| 精简版 | `main-core` | `v1.2.3-core` | 达梦、金仓、MySQL、PostgreSQL、SQL Server、MongoDB CDC 源、StarRocks 所需的连接器和运行库 |
 
 精简版保留 Flink 核心、共用库、checkpoint 依赖和独立采集 Worker。达梦、金仓仍需要挂载获授权的厂商插件。控制台在新增数据源时显示当前版本，精简版仅提供内置支持的类型。要运行其他数据库、Kafka 或湖仓任务，请使用完整版。
 
