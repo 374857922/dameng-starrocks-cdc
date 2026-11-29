@@ -101,6 +101,7 @@ def sample():
                       "wal":wal(),"disk_free_bytes":shutil.disk_usage(".").free}
             with SAMPLES.open("a") as f:
                 f.write(json.dumps(record)+"\n")
+            print("KINGBASE_PROGRESS "+json.dumps(record), flush=True)
         time.sleep(10)
 
 def report():
@@ -108,6 +109,7 @@ def report():
     samples = [json.loads(x) for x in SAMPLES.read_text().splitlines()] if SAMPLES.exists() else []
     by_phase = {p["phase"]:p for p in ps}
     summary = {"rows":int(os.environ["CDC_E2E_BULK_ROWS"]), "requested_events_per_second":int(os.environ["CDC_KB_SOAK_RATE"]), "phases":by_phase,
+               "checkpoint_interval_ms":int(os.environ.get("CDC_CHECKPOINT_INTERVAL_MS","10000")),
                "samples":len(samples), "minimum_disk_free_bytes":min((s["disk_free_bytes"] for s in samples),default=None)}
     errors = []
     for role in ("flink","worker"):
@@ -135,6 +137,10 @@ def report():
             summary[name+"_events_per_second"] = by_phase[name]["events"]/by_phase[name]["seconds"]
     if by_phase.get("soak_drain",{}).get("seconds",0)<int(os.environ["CDC_KB_SOAK_SECONDS"]):
         errors.append("sustained write interval too short")
+    if summary.get("soak_drain_events_per_second",0) < summary["requested_events_per_second"] * 0.90:
+        errors.append("source did not generate at least 90% of requested event rate")
+    if "soak_visible" in by_phase and "soak_drain" in by_phase:
+        summary["catchup_seconds"] = by_phase["soak_visible"]["seconds"] - by_phase["soak_drain"]["seconds"]
     if by_phase.get("snapshot_verified",{}).get("events") != summary["rows"]+3:
         errors.append("snapshot row count mismatch")
     summary["errors"]=errors

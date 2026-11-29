@@ -59,6 +59,21 @@ class DirectCaptureProtocolTest {
     }
 
     @Test
+    void bufferedFramesPreserveBoundariesUtf8AndRejectTruncatedLargeFrame() throws IOException {
+        String big = "{\"type\":\"event\",\"batch\":1,\"destination\":\"test\",\"key\":null,\"value\":\""
+                + "中😀".repeat(5000) + "\"}";
+        String end = batch(1, 10, false, "h");
+        var p = protocol(big + "\n" + end, new StringWriter(), false);
+        var wire = p.read(big.length());
+        assertEquals(big.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1, wire.bytes());
+        assertEquals("中😀".repeat(5000), ((DirectCaptureProtocol.Change) wire.frame()).value());
+        assertInstanceOf(DirectCaptureProtocol.BatchEnd.class, p.read());
+        assertThrows(IOException.class, p::read);
+        assertThrows(IOException.class, () -> protocol(big + "\n", new StringWriter(), false).read(big.length() - 1));
+        assertThrows(IOException.class, () -> protocol(big, new StringWriter(), false).read(big.length()));
+    }
+
+    @Test
     void kingbaseAcknowledgesOnlyTheCompletedCheckpointContainingBatchEnd() throws IOException {
         var replies = new StringWriter();
         var protocol = protocol(EVENTS, replies, true);

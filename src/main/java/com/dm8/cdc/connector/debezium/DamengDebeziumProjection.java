@@ -88,6 +88,37 @@ final class DamengDebeziumProjection {
     }
 
     private final Map<TableId, Table> tables = new LinkedHashMap<>();
+    // One exact envelope schema per captured table, never keyed by untrusted row content or a hash.
+    // This cache is transient; the checkpoint continues to own schema and structural state.
+    private final Map<TableId, EnvelopeMetadata> envelopes = new HashMap<>();
+
+    private static final class EnvelopeMetadata {
+        final JsonNode schema;
+        final Map<String, Map<String, ColumnShape>> structures = new HashMap<>();
+        final Map<String, String> beforeTypes, afterTypes;
+        Table validatedTable;
+        String validatedImage;
+
+        EnvelopeMetadata(JsonNode schema) {
+            this.schema = schema;
+            beforeTypes = logicalTypes(schema, "before");
+            afterTypes = logicalTypes(schema, "after");
+        }
+
+        Map<String, ColumnShape> structure(String image) {
+            if (!structures.containsKey(image)) structures.put(image, rowStructure(schema, image));
+            return structures.get(image);
+        }
+    }
+
+    private EnvelopeMetadata metadata(TableId id, JsonNode schema) {
+        var cached = envelopes.get(id);
+        if (cached == null || !Objects.equals(cached.schema, schema)) {
+            cached = new EnvelopeMetadata(schema);
+            envelopes.put(id, cached);
+        }
+        return cached;
+    }
     private final boolean kingbase;
     /** Serialized {@link #snapshotState()}; null after any schema or structure change. */
     private String cachedState;
@@ -213,17 +244,22 @@ final class DamengDebeziumProjection {
         if (table == null) throw new IOException("Unregistered Debezium source table " + id);
         if ("t".equals(op)) return List.of(new TruncateTableEvent(id));
         List<SchemaChangeEvent> evolved = List.of();
-        Map<String, ColumnShape> rowStructure = rowStructure(envelopeSchema, "d".equals(op) ? "before" : "after");
-        if (rowStructure != null) {
+        var metadata = metadata(id, envelopeSchema);
+        String imageName = "d".equals(op) ? "before" : "after";
+        Map<String, ColumnShape> rowStructure = metadata.structure(imageName);
+        // A repeated exact schema against the exact same table state cannot produce a new DDL diff.
+        // An intervening DDL, changed envelope, or different image always revalidates.
+        if (rowStructure != null && (metadata.validatedTable != table || !imageName.equals(metadata.validatedImage))) {
             try {
                 evolved = diffStructure(id, table, rowStructure, List.of(), true);
             } catch (IllegalArgumentException e) {
                 throw unsupportedDdl(id, frame.batch(), e.getMessage(), "");
             }
+            table = tables.get(id);
+            metadata.validatedTable = table;
+            metadata.validatedImage = imageName;
             if (!evolved.isEmpty()) {
-                // Names only the table and the changed columns; never row values.
                 LOG.info("DM8 schema of {} changed in batch {} (derived from the row schema): {}", id, frame.batch(), evolved);
-                table = tables.get(id);
             }
         }
         try {
@@ -237,13 +273,13 @@ final class DamengDebeziumProjection {
             }
             List<Event> rows = switch (op) {
                 case "r", "c" -> List.of(DataChangeEvent.insertEvent(id, table.generator().generate(
-                        image(table, value.path("after"), false, true, logicalTypes(envelopeSchema, "after")))));
+                        image(table, value.path("after"), false, true, metadata.afterTypes))));
                 case "d" -> List.of(DataChangeEvent.deleteEvent(id,
-                        table.generator().generate(beforeImage(table, value, envelopeSchema, frame, true))));
+                        table.generator().generate(beforeImage(table, value, metadata.beforeTypes, frame, true))));
                 case "u" -> {
-                    Object[] before = beforeImage(table, value, envelopeSchema, frame,
+                    Object[] before = beforeImage(table, value, metadata.beforeTypes, frame,
                             value.path("dm8LobBeforeUnavailable").asBoolean());
-                    Object[] after = image(table, value.path("after"), false, true, logicalTypes(envelopeSchema, "after"));
+                    Object[] after = image(table, value.path("after"), false, true, metadata.afterTypes);
                     if (keyChanged(table, before, after)) {
                         yield List.of(DataChangeEvent.deleteEvent(id, table.generator().generate(before)),
                                 DataChangeEvent.insertEvent(id, table.generator().generate(after)));
@@ -277,6 +313,7 @@ final class DamengDebeziumProjection {
                 throw unsupportedDdl(id, batch, type + " TABLE", ddl);
             }
             try {
+                envelopes.remove(id);
                 List<SchemaChangeEvent> applied = applyStructure(id, table, change.path("table"), snapshot);
                 // Names only the table and the DDL kind; never row values.
                 LOG.info("DM8 table change {} for {} in batch {} (snapshot={}): {} schema change event(s)",
@@ -475,21 +512,28 @@ final class DamengDebeziumProjection {
         return TableId.tableId(parts.get(parts.size() - 2), parts.get(parts.size() - 1));
     }
 
-    private Object[] beforeImage(Table table, JsonNode value, JsonNode envelopeSchema,
+    private Object[] beforeImage(Table table, JsonNode value, Map<String, String> beforeTypes,
                                  DirectCaptureProtocol.Change frame, boolean keyOnlyAllowed) throws IOException {
         JsonNode before = value.path("before");
-        if (!kingbase) return image(table, before, keyOnlyAllowed, false, logicalTypes(envelopeSchema, "before"));
+        if (!kingbase) return image(table, before, keyOnlyAllowed, false, beforeTypes);
 
-        JsonNode recordKey = frame.key() == null ? null : JSON.readTree(frame.key());
-        if (recordKey != null && recordKey.has("payload")) recordKey = recordKey.get("payload");
+        JsonNode recordKey = null;
+        boolean parsedKey = false;
         var keys = JSON.createObjectNode();
         for (String key : table.schema().primaryKeys()) {
             JsonNode field = before.get(key);
-            if (field == null || field.isNull()) field = recordKey == null ? null : recordKey.get(key);
+            if (field == null || field.isNull()) {
+                if (!parsedKey) {
+                    recordKey = frame.key() == null ? null : JSON.readTree(frame.key());
+                    if (recordKey != null && recordKey.has("payload")) recordKey = recordKey.get("payload");
+                    parsedKey = true;
+                }
+                field = recordKey == null ? null : recordKey.get(key);
+            }
             if (field == null || field.isNull()) throw new IllegalArgumentException("missing Kingbase primary key " + key);
             keys.set(key, field);
         }
-        return image(table, keys, true, false, logicalTypes(envelopeSchema, "before"));
+        return image(table, keys, true, false, beforeTypes);
     }
 
     private static boolean keyChanged(Table table, Object[] before, Object[] after) {

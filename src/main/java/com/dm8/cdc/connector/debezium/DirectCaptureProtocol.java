@@ -38,6 +38,9 @@ final class DirectCaptureProtocol {
 
     private final BufferedReader workerOutput;
     private final Writer workerInput;
+    // Reader-thread-owned buffer: one bulk read instead of a synchronized read() per character.
+    private final char[] readBuffer = new char[8192];
+    private int cursor, buffered;
     private final boolean acknowledgeCheckpoints;
     private final NavigableMap<Long, CheckpointPosition> snapshots = new TreeMap<>();
     /** Reader thread only: the worker sends the history only when it changed. */
@@ -66,16 +69,30 @@ final class DirectCaptureProtocol {
 
     WireFrame read(int maxChars) throws IOException {
         // Limit the raw line before parsing, so the first oversized event cannot bypass backpressure.
-        var line = new StringBuilder();
-        int ch;
-        while ((ch = workerOutput.read()) != -1 && ch != '\n') {
-            if (line.length() == maxChars) throw new IOException("DM8 capture frame exceeds its size limit");
-            line.append((char) ch);
+        if (maxChars <= 0) throw new IllegalArgumentException("Frame limit must be positive");
+        StringBuilder line = null;
+        while (true) {
+            if (cursor == buffered) {
+                buffered = workerOutput.read(readBuffer, 0, readBuffer.length);
+                cursor = 0;
+                if (buffered < 0) throw new IOException("DM8 capture worker closed the event pipe");
+                if (buffered == 0) continue;
+            }
+            int start = cursor;
+            while (cursor < buffered && readBuffer[cursor] != '\n') cursor++;
+            int length = cursor - start;
+            if (length > maxChars - (line == null ? 0 : line.length()))
+                throw new IOException("DM8 capture frame exceeds its size limit");
+            if (cursor < buffered) {
+                String text = line == null ? new String(readBuffer, start, length)
+                        : line.append(readBuffer, start, length).toString();
+                cursor++;
+                int bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
+                return new WireFrame(parse(text), bytes);
+            }
+            if (line == null) line = new StringBuilder(Math.min(maxChars, readBuffer.length));
+            line.append(readBuffer, start, length);
         }
-        if (ch == -1) throw new IOException("DM8 capture worker closed the event pipe");
-        String text = line.toString();
-        int bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
-        return new WireFrame(parse(text), bytes);
     }
 
     private Frame parse(String line) throws IOException {

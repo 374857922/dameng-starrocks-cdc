@@ -13,14 +13,22 @@ permissions:
   contents: read
 jobs:
   kingbase:
-    name: Kingbase CDC / ${{ matrix.rows }} rows / ${{ matrix.rate }} events per second
+    name: Kingbase CDC / ${{ matrix.rate }} events/s / CP ${{ matrix.checkpoint }}ms
     runs-on: ubuntu-latest
     timeout-minutes: 70
     strategy:
       fail-fast: false
       matrix:
-        rows: [1000000]
-        rate: [2000, 5000]
+        include:
+          - rows: 1000000
+            rate: 5000
+            checkpoint: 10000
+          - rows: 1000000
+            rate: 5000
+            checkpoint: 3000
+          - rows: 1000000
+            rate: 10000
+            checkpoint: 3000
     env:
       CDC_E2E_ALLOW_DDL: "YES"
       CDC_E2E_SOURCE_TYPE: kingbase
@@ -46,6 +54,7 @@ jobs:
       CDC_KB_SOAK_SECONDS: "60"
       CDC_KB_SOAK_BATCH: "500"
       CDC_KB_SOAK_RATE: ${{ matrix.rate }}
+      CDC_CHECKPOINT_INTERVAL_MS: ${{ matrix.checkpoint }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -153,7 +162,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: kingbase-stress-${{ matrix.rows }}-${{ matrix.rate }}
+          name: kingbase-stress-${{ matrix.rows }}-${{ matrix.rate }}-cp${{ matrix.checkpoint }}
           path: |
             target/failsafe-reports/TEST-*DomesticCdcRecoveryIT.xml
             target/kingbase-ci-diagnostics/
