@@ -201,6 +201,15 @@ jobs:
           CDC_STRESS_WRITERS: ${{ inputs.stress_writers || '4' }}
           CDC_STRESS_SOAK_SECONDS: ${{ inputs.soak_seconds || '60' }}
         run: mvn -B -ntp -Pjdbc-stress -DskipTests=false verify
+      - name: Print stress metrics even when a scenario fails
+        if: always()
+        shell: bash
+        run: |
+          if test -f target/stress-report.json; then
+            cat target/stress-report.json
+          else
+            echo 'Stress report unavailable'
+          fi
       - name: Require stress results
         env:
           EXPECTED_STRESS_ROWS: ${{ inputs.stress_rows || '1000000' }}

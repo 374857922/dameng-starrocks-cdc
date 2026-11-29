@@ -95,6 +95,49 @@ class JdbcEventSinkWriterTest {
     }
 
     @Test
+    void postgresDisconnectedBatchAssertionRetriesOnlyBeforeCommit()throws Exception{
+        Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
+                .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
+        driver.postgresDisconnect=true;
+        try(var w=new JdbcEventSinkWriter(new JdbcSinkConfig("postgres",URL,"u","p",100,60000,false))){
+            w.write(new CreateTableEvent(TABLE,schema),null);
+            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,1,"value")),null);
+            w.flush(false);
+            assertEquals(1,w.statistics().retries());
+            assertEquals(1,w.statistics().committedEvents());
+            assertEquals(0,w.statistics().bufferedEvents());
+        }
+        assertEquals(2,driver.connections);
+        assertEquals(1,executed.stream().filter("COMMIT"::equals).count());
+        assertEquals(1,executed.stream().filter(v->v.endsWith("[1, value]")).count());
+    }
+
+    @Test
+    void unrelatedDriverAssertionFailsClosedAndDoesNotRetry()throws Exception{
+        Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
+                .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
+        driver.unexpectedAssertion=true;
+        try(var w=new JdbcEventSinkWriter(new JdbcSinkConfig("postgres",URL,"u","p",100,60000,false))){
+            w.write(new CreateTableEvent(TABLE,schema),null);
+            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,1,"value")),null);
+            assertThrows(AssertionError.class,()->w.flush(false));
+            assertThrows(java.io.IOException.class,()->w.flush(false));
+            assertEquals(0,w.statistics().retries());
+            assertEquals(0,w.statistics().bufferedEvents());
+        }
+        assertEquals(1,driver.connections);
+        assertFalse(executed.contains("COMMIT"));
+    }
+
+    @Test
+    void failedTransactionSetupDoesNotPublishAutocommitConnection()throws Exception{
+        driver.failSetup=true;
+        assertThrows(java.io.IOException.class,()->new JdbcEventSinkWriter(new JdbcSinkConfig("postgres",URL,"u","p",100,60000,false)));
+        assertEquals(1,driver.closedConnections);
+        assertFalse(executed.contains("COMMIT"));
+    }
+
+    @Test
     void ambiguousCommitNeverRetriesWithinWriter()throws Exception{
         Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
                 .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
@@ -176,7 +219,8 @@ class JdbcEventSinkWriterTest {
 
     private static final class RecordingDriver implements Driver {
         private final List<String> executed;
-        private boolean rejectBad,failCommit;
+        private boolean rejectBad,failCommit,postgresDisconnect,unexpectedAssertion,failSetup;
+        private int connections,closedConnections;
 
         RecordingDriver(List<String> executed) {
             this.executed = executed;
@@ -187,9 +231,14 @@ class JdbcEventSinkWriterTest {
             if (!acceptsURL(url)) {
                 return null;
             }
+            connections++;
+            boolean[] closed={false};
             return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Connection.class},
                     (proxy, method, args) -> switch (method.getName()) {
-                        case "prepareStatement" -> statement((String) args[0]);
+                        case "prepareStatement" -> statement((String) args[0],closed);
+                        case "setAutoCommit" -> {if(failSetup)throw new java.sql.SQLException("setup failed","08006");yield null;}
+                        case "getAutoCommit" -> false;
+                        case "close" -> {closed[0]=true;closedConnections++;yield null;}
                         case "commit" -> {
                             executed.add("COMMIT");
                             if(failCommit)throw new java.sql.SQLException("connection lost after commit request","08006");
@@ -199,12 +248,12 @@ class JdbcEventSinkWriterTest {
                             executed.add("ROLLBACK");
                             yield null;
                         }
-                        case "isClosed" -> false;
+                        case "isClosed" -> closed[0];
                         default -> null;
                     });
         }
 
-        private PreparedStatement statement(String sql) {
+        private PreparedStatement statement(String sql,boolean[] closed) {
             var params = new TreeMap<Integer, Object>();
             var batch = new ArrayList<String>();
             return (PreparedStatement) Proxy.newProxyInstance(getClass().getClassLoader(),
@@ -221,6 +270,13 @@ class JdbcEventSinkWriterTest {
                                 yield null;
                             }
                             case "executeBatch" -> {
+                                if(unexpectedAssertion)throw new AssertionError("unrelated driver failure");
+                                if(postgresDisconnect){
+                                    postgresDisconnect=false;closed[0]=true;
+                                    var failure=new AssertionError("pgStatement.getConnection().getAutoCommit() should not throw");
+                                    failure.setStackTrace(new StackTraceElement[]{new StackTraceElement("org.postgresql.jdbc.BatchResultHandler","isAutoCommit","BatchResultHandler.java",115)});
+                                    throw failure;
+                                }
                                 if (rejectBad && batch.stream().anyMatch(s -> s.endsWith("[2, bad]"))) {
                                     throw new java.sql.SQLException("invalid data", "22001");
                                 }

@@ -63,10 +63,10 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
 
     private Connection connection;
     private boolean failed,closed;
-    private volatile long bufferedBytes,peakBufferedBytes,committedEvents,committedBatches,retries,flushFailures,lastFlushMillis;
+    private volatile long bufferedBytes,peakBufferedBytes,committedEvents,committedBatches,retries,flushFailures,lastFlushMillis,maxFlushMillis;
     private volatile int bufferedEvents;
-    public record Statistics(long bufferedBytes,long peakBufferedBytes,int bufferedEvents,long committedEvents,long committedBatches,long retries,long flushFailures,long lastFlushMillis){}
-    public Statistics statistics(){return new Statistics(bufferedBytes,peakBufferedBytes,bufferedEvents,committedEvents,committedBatches,retries,flushFailures,lastFlushMillis);}
+    public record Statistics(long bufferedBytes,long peakBufferedBytes,int bufferedEvents,long committedEvents,long committedBatches,long retries,long flushFailures,long lastFlushMillis,long maxFlushMillis){}
+    public Statistics statistics(){return new Statistics(bufferedBytes,peakBufferedBytes,bufferedEvents,committedEvents,committedBatches,retries,flushFailures,lastFlushMillis,maxFlushMillis);}
     private void clearBuffer(){buffer.clear();bufferedBytes=0;bufferedEvents=0;}
     private final java.nio.file.Path dlqDirectory;
     private long lastFlushTimeMs = System.currentTimeMillis();
@@ -139,10 +139,18 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
 
     private void openConnection() throws SQLException {
         closeConnectionQuietly();
-        this.connection = DriverManager.getConnection(
-                config.getUrl(), config.getUsername(), config.getPassword());
-        if(config.getFence()!=null)this.connection.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
-        this.connection.setAutoCommit(false);
+        // Publish a connection only after it is fully configured. A failed setAutoCommit
+        // must not leave a reusable autocommit connection after a reconnect attempt.
+        Connection candidate=DriverManager.getConnection(config.getUrl(),config.getUsername(),config.getPassword());
+        try{
+            if(config.getFence()!=null)candidate.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            candidate.setAutoCommit(false);
+            if(candidate.getAutoCommit())throw new SQLException("JDBC connection did not enter transactional mode");
+            this.connection=candidate;
+        }catch(SQLException|RuntimeException|Error e){
+            try{candidate.close();}catch(SQLException close){e.addSuppressed(close);}
+            throw e;
+        }
     }
 
     @Override
@@ -195,13 +203,20 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
 
     private void flushBuffer() throws IOException {
         if (failed) throw new IOException("JDBC sink writer has failed; recover from checkpoint");
+        boolean nonempty=!buffer.isEmpty();
         long start=System.nanoTime();
         try {
             flushBufferInternal();
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException | RuntimeException | Error e) {
+            // Latch unexpected driver errors too. Never flush again on close after a failed write.
             failed = true;flushFailures++;clearBuffer();
             throw e;
-        }finally{lastFlushMillis=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start);}
+        }finally{
+            if(nonempty){
+                lastFlushMillis=java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-start);
+                maxFlushMillis=Math.max(maxFlushMillis,lastFlushMillis);
+            }
+        }
     }
 
     private void flushBufferInternal() throws IOException {
@@ -481,13 +496,30 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         }
     }
 
+    private boolean isDisconnectedPostgresBatch(AssertionError failure){
+        if(!"postgres".equals(dialect.name())||!"pgStatement.getConnection().getAutoCommit() should not throw".equals(failure.getMessage()))
+            return false;
+        boolean knownFrame=java.util.Arrays.stream(failure.getStackTrace()).anyMatch(f->
+                "org.postgresql.jdbc.BatchResultHandler".equals(f.getClassName())&&"isAutoCommit".equals(f.getMethodName()));
+        if(!knownFrame||connection==null)return false;
+        try{return connection.isClosed();}
+        catch(SQLException probe){failure.addSuppressed(probe);return false;}
+    }
+
     private PreparedStatement flushAndCloseBatch(PreparedStatement ps, int count) throws SQLException {
         if (ps == null) {
             return null;
         }
         try {
             if (count > 0) {
-                ps.executeBatch();
+                try{ps.executeBatch();}
+                catch(AssertionError e){
+                    // pgjdbc 42.7.5 BatchResultHandler can mask a disconnected socket with an
+                    // AssertionError when JVM assertions are enabled. Handle only that precise
+                    // failure, only for PostgreSQL, and only with a confirmed closed connection.
+                    if(!isDisconnectedPostgresBatch(e))throw e;
+                    throw new SQLException("PostgreSQL connection closed during uncommitted batch","08006",e);
+                }
             }
         } finally {
             try {

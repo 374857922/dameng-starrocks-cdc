@@ -167,7 +167,7 @@ class JdbcStressIT {
             do{
                 round++;
                 for(int i=1;i<=count;i++)w.write(DataChangeEvent.updateEvent(f.table,row(i,round-1),row(i,round)),null);
-                w.flush(false);maxFlush=Math.max(maxFlush,w.statistics().lastFlushMillis());
+                w.flush(false);maxFlush=Math.max(maxFlush,w.statistics().maxFlushMillis());
                 heapPeak=Math.max(heapPeak,mem.getHeapMemoryUsage().getUsed());
             }while(System.nanoTime()<deadline);
             var stats=w.statistics();
@@ -180,7 +180,7 @@ class JdbcStressIT {
             }
             report.put("soak",Map.of("seconds",(System.nanoTime()-started)/1e9,"rounds",round,"verifiedRows",count,
                     "committedEvents",stats.committedEvents(),"peakSampledHeapBytes",heapPeak,"gcMillis",gcMillis()-gcStart,
-                    "maxSampledFlushMillis",maxFlush,"peakEstimatedWriterBytes",stats.peakBufferedBytes(),"retries",stats.retries()));
+                    "maxFlushMillis",maxFlush,"peakEstimatedWriterBytes",stats.peakBufferedBytes(),"retries",stats.retries()));
         }
     }
     private static long gcMillis(){return java.lang.management.ManagementFactory.getGarbageCollectorMXBeans().stream().mapToLong(b->Math.max(0,b.getCollectionTime())).sum();}

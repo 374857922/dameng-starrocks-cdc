@@ -36,6 +36,7 @@ public class JdbcFlinkSink implements Sink<Event> {
         metrics.gauge("retries",()->writer.statistics().retries());
         metrics.gauge("flushFailures",()->writer.statistics().flushFailures());
         metrics.gauge("lastFlushMillis",()->writer.statistics().lastFlushMillis());
+        metrics.gauge("maxFlushMillis",()->writer.statistics().maxFlushMillis());
         return writer;
     }
 }
