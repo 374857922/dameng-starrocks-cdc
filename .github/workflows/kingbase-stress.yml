@@ -51,6 +51,13 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: maven
+      - name: Reclaim unused SDK disk on disposable Linux runner
+        shell: bash
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          # Only preinstalled, unrelated SDKs; retain Java, Maven, Docker and runner tooling.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+          df -h
       - name: Check runner disk and RAM
         shell: bash
         run: |
@@ -59,7 +66,7 @@ jobs:
           avail=$(df -Pk . | awk 'NR==2 {print $4}')
           need=12582912
           if [ "$CDC_E2E_BULK_ROWS" -eq 10000000 ]; then need=20971520; fi
-          test "$avail" -ge "$need"
+          test "$avail" -ge "$need" || { echo "Insufficient disk after SDK cleanup: ${avail} KiB < ${need} KiB"; exit 1; }
       - name: Start digest-pinned Kingbase container and probe logical decoding
         env:
           KINGBASE_CI_IMAGE_URL: ${{ secrets.KINGBASE_CI_IMAGE_URL }}

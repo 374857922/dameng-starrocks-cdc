@@ -34,19 +34,25 @@ def lsn(value):
     hi, lo = value.split("/")
     return (int(hi, 16) << 32) + int(lo, 16)
 
+WAL_QUERY = None
+
 def wal():
-    for view in ("pg_replication_slots", "sys_replication_slots"):
-        for current in ("pg_current_wal_lsn", "sys_current_wal_lsn", "pg_current_xlog_location", "sys_current_xlog_location"):
-            data = ksql(f"SELECT slot_name,active,restart_lsn,confirmed_flush_lsn,{current}() FROM {view} WHERE slot_name LIKE 'dbz_kb_%'")
-            if data is None:
-                continue
-            rows = []
-            for line in data.splitlines():
-                name, active, restart, confirmed, now = line.split("|")
-                rows.append({"slot": name, "active": active == "t",
-                             "retained_bytes": max(0, lsn(now)-lsn(restart)) if restart else None,
-                             "unconfirmed_bytes": max(0, lsn(now)-lsn(confirmed)) if confirmed else None})
-            return rows
+    global WAL_QUERY
+    candidates = [WAL_QUERY] if WAL_QUERY else [(view,current)
+        for view in ("pg_replication_slots", "sys_replication_slots")
+        for current in ("pg_current_wal_lsn", "sys_current_wal_lsn", "pg_current_xlog_location", "sys_current_xlog_location")]
+    for view,current in candidates:
+        data = ksql(f"SELECT slot_name,active,restart_lsn,confirmed_flush_lsn,{current}() FROM {view} WHERE slot_name LIKE 'dbz_kb_%'")
+        if data is None:
+            continue
+        WAL_QUERY = (view,current)
+        rows = []
+        for line in data.splitlines():
+            name, active, restart, confirmed, now = line.split("|")
+            rows.append({"slot": name, "active": active == "t",
+                         "retained_bytes": max(0, lsn(now)-lsn(restart)) if restart else None,
+                         "unconfirmed_bytes": max(0, lsn(now)-lsn(confirmed)) if confirmed else None})
+        return rows
     return None
 
 def jvms():
@@ -76,8 +82,16 @@ def phases():
     if not PHASE.exists():
         return []
     with PHASE.open() as f:
-        return [dict(ts=int(t), phase=p, events=int(n), seconds=float(s))
-                for t,p,n,s in csv.reader(f) if all((t,p,n,s))]
+        result = []
+        for row in csv.reader(f):
+            if len(row) != 4 or not all(row):
+                continue
+            t,p,n,s = row
+            try:
+                result.append(dict(ts=int(t), phase=p, events=int(n), seconds=float(s)))
+            except ValueError:
+                continue
+        return result
 
 def sample():
     while True:
