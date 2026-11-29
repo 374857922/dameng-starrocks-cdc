@@ -99,32 +99,32 @@ public final class FlinkRecovery {
      */
     public static Optional<RetainedCheckpoint> newestComplete(Path dir) throws IOException {
         Path root = dir.toAbsolutePath().normalize();
-        List<RetainedCheckpoint> complete = new ArrayList<>();
-        for (Path jobDir : jobDirectories(root)) {
-            List<Path> checkpoints;
-            try (Stream<Path> children = Files.list(jobDir)) {
-                checkpoints = children.toList();
-            } catch (NoSuchFileException removed) {
-                continue;
-            }
-            for (Path chk : checkpoints) {
-                Matcher m = CHECKPOINT_DIR.matcher(chk.getFileName().toString());
-                Path metadata = chk.resolve(METADATA_FILE);
-                if (!m.matches() || !Files.isDirectory(chk)) {
-                    continue;
-                }
-                try {
-                    if (Files.isRegularFile(metadata) && Files.size(metadata) > 0) {
-                        complete.add(new RetainedCheckpoint(Long.parseLong(m.group(1)), chk,
-                                Files.getLastModifiedTime(metadata).toMillis()));
+        if(!Files.isDirectory(root))return Optional.empty();
+        RetainedCheckpoint best=null;
+        int scanned=0;
+        var order=Comparator.comparingLong(RetainedCheckpoint::completedAt).thenComparingLong(RetainedCheckpoint::id);
+        try(Stream<Path> jobs=Files.list(root)){
+            for(var jobIt=jobs.iterator();jobIt.hasNext();){
+                Path job=jobIt.next();
+                if(++scanned>100000)throw new IOException("Local checkpoint scan exceeds 100000 entries; inspect retention");
+                if(!Files.isDirectory(job)||!JOB_DIR.matcher(job.getFileName().toString()).matches())continue;
+                try(Stream<Path> children=Files.list(job)){
+                    for(var it=children.iterator();it.hasNext();){
+                        Path chk=it.next();
+                        if(++scanned>100000)throw new IOException("Local checkpoint scan exceeds 100000 entries; inspect retention");
+                        Matcher m=CHECKPOINT_DIR.matcher(chk.getFileName().toString());Path metadata=chk.resolve(METADATA_FILE);
+                        if(!m.matches()||m.group(1).length()>18||!Files.isDirectory(chk))continue;
+                        try{
+                            if(Files.isRegularFile(metadata)&&Files.size(metadata)>0){
+                                var candidate=new RetainedCheckpoint(Long.parseLong(m.group(1)),chk,Files.getLastModifiedTime(metadata).toMillis());
+                                if(best==null||order.compare(candidate,best)>0)best=candidate;
+                            }
+                        }catch(NoSuchFileException removed){/* discarded by Flink */}
                     }
-                } catch (NoSuchFileException subsumed) {
-                    // Flink discarded this checkpoint between listing and reading it.
-                }
+                }catch(NoSuchFileException removed){/* discarded by Flink */}
             }
-        }
-        return complete.stream().max(Comparator.comparingLong(RetainedCheckpoint::completedAt)
-                .thenComparingLong(RetainedCheckpoint::id));
+        }catch(UncheckedIOException e){throw e.getCause();}
+        return Optional.ofNullable(best);
     }
 
     /** 删除目录及其全部内容；目录不存在时不做任何事。 */

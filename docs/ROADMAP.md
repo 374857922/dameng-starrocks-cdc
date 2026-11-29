@@ -21,3 +21,5 @@ V0.4.3 foundation: real stateful shared-checkpoint restore test and PostgreSQL t
 V0.4.4: opt-in managed PostgreSQL-only fenced JDBC jobs, lease renewal/loss cancellation, actual stale writer/metadata rejection tests. No automatic migration, no StarRocks/other dialect fences, no cross-controller consensus. Validate actual source connector recovery and controlled failover before expanding.
 
 V0.4.5: administrator-driven stopped-worker migration protocol, predecessor attempt CAS, checkpoint metadata proof and durable migration intent with retry. No offline takeover or automatic failover. Real cross-process CDC migration and StarRocks fencing remain.
+
+V0.4.6: bounded JDBC event payload/batch, writer telemetry, unknown commit fail-stop, bounded local checkpoint scan, real JDBC concurrent stress/LOB/disconnect/soak with configurable volume; bulk domestic CDC acceptance harness with bounded-memory digest. Million/10M, licensed DM/Kingbase/StarRocks and 24h production-scale testing are not yet certified.
