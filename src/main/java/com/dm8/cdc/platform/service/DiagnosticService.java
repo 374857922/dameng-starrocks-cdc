@@ -127,10 +127,11 @@ public class DiagnosticService {
                 return checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password);
             case "mariadb":
             case "mysql":
-                return checkMySql(ds.host, ds.port, ds.databaseName, ds.username, ds.password);
+                return checkMySql(ds.host, ds.port, ds.databaseName, ds.username, ds.password, serverTimeZone(ds));
             case "postgres":
             case "postgresql":
-                return checkPostgres(ds.host, ds.port, ds.databaseName, ds.username, ds.password);
+                return checkPgCompatible("postgres", "PostgreSQL", ds.host, ds.port,
+                        ds.databaseName==null||ds.databaseName.isBlank()?"postgres":ds.databaseName, ds.username, ds.password,serverTimeZone(ds));
             case "sqlserver":
                 return checkSqlServer(ds.host, ds.port, ds.databaseName, ds.username, ds.password);
             case "kingbase":
@@ -322,6 +323,7 @@ public class DiagnosticService {
         if (ds == null) {
             throw new IllegalArgumentException("数据源配置不能为空");
         }
+        serverTimeZone(ds);
         SourceConnectorManager.validateSelection(ds);
         validateConnectionSettings(ds);
     }
@@ -420,6 +422,19 @@ public class DiagnosticService {
         }
     }
 
+    public static String serverTimeZone(PlatformModels.DataSourceConfig ds){
+        String zone=ds.serverTimeZone==null||ds.serverTimeZone.isBlank()?"Asia/Shanghai":ds.serverTimeZone.trim();
+        if(zone.length()>100||!zone.matches("[A-Za-z0-9_+:/-]+"))throw new IllegalArgumentException("Invalid server time zone");
+        try{java.time.ZoneId.of(zone);}
+        catch(java.time.DateTimeException e){throw new IllegalArgumentException("Invalid server time zone: "+zone,e);}
+        return zone;
+    }
+    private static String jdbcZone(String zone){
+        return "Asia/Shanghai".equals(zone)?zone:java.net.URLEncoder.encode(zone,java.nio.charset.StandardCharsets.UTF_8);
+    }
+    static boolean matchesOffset(String zone,long actualSeconds,java.time.Instant instant){
+        return java.time.ZoneId.of(zone).getRules().getOffset(instant).getTotalSeconds()==actualSeconds;
+    }
     public static String buildJdbcUrl(PlatformModels.DataSourceConfig ds) {
         validateDataSourceConfig(ds);
         String host = ds.host.trim();
@@ -441,13 +456,13 @@ public class DiagnosticService {
             case "mariadb":
             case "mysql":
                 return String.format(
-                        "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false&allowUrlInLocalInfile=false&autoDeserialize=false&rewriteBatchedStatements=true&serverTimezone=Asia/Shanghai&characterEncoding=utf8",
-                        host, ds.port, db);
+                        "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false&allowUrlInLocalInfile=false&autoDeserialize=false&rewriteBatchedStatements=true&serverTimezone=%s&characterEncoding=utf8",
+                        host, ds.port, db,jdbcZone(serverTimeZone(ds)));
             case "doris":
             case "starrocks":
                 return String.format(
-                        "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false&autoDeserialize=false&serverTimezone=Asia/Shanghai",
-                        host, ds.port, db);
+                        "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false&autoDeserialize=false&serverTimezone=%s",
+                        host, ds.port, db,jdbcZone(serverTimeZone(ds)));
             case "postgres":
             case "postgresql":
                 return String.format(
@@ -633,11 +648,14 @@ public class DiagnosticService {
 
     public DiagnosticReport checkMySql(
             String host, int port, String dbName, String username, String password) {
+        return checkMySql(host,port,dbName,username,password,"Asia/Shanghai");
+    }
+    private DiagnosticReport checkMySql(String host,int port,String dbName,String username,String password,String zone){
         DiagnosticReport report = new DiagnosticReport();
         report.type = "mysql";
         String jdbcUrl = String.format(
-                "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai",
-                host, port, dbName == null ? "" : dbName.trim());
+                "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=%s",
+                host, port, dbName == null ? "" : dbName.trim(),jdbcZone(zone));
 
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
                 Statement st = conn.createStatement()) {
@@ -648,6 +666,18 @@ public class DiagnosticService {
             }
             report.checks.add(new CheckItem("connectivity", "MySQL JDBC 连通性与版本", "PASS", "MySQL " + report.version,
                     "成功连接 MySQL", null));
+
+            try(ResultSet tz=st.executeQuery("SELECT @@global.time_zone, @@session.time_zone, @@system_time_zone, TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW())")){
+                if(tz.next()){
+                    long offset=tz.getLong(4);
+                    boolean match=!tz.wasNull()&&matchesOffset(zone,offset,java.time.Instant.now());
+                    report.checks.add(new CheckItem("server_time_zone","MySQL 服务端时区",match?"PASS":"FAIL",
+                            "global="+tz.getString(1)+", session="+tz.getString(2)+", system="+tz.getString(3)+", offset="+offset+"s",
+                            match?"当前偏移与配置 "+zone+" 一致（仍须核实 DST 规则）":"请配置实际数据库时区，不要为适配任务修改生产数据库全局时区",null));
+                }
+            }catch(SQLException e){
+                report.checks.add(new CheckItem("server_time_zone","MySQL 服务端时区","WARN","UNKNOWN","无法读取实际时区，启动前请核实配置",null));
+            }
 
             Map<String, String> vars = new LinkedHashMap<>();
             try (ResultSet rs = st.executeQuery(
@@ -739,6 +769,9 @@ public class DiagnosticService {
 
     private DiagnosticReport checkPgCompatible(
             String type, String displayName, String host, int port, String dbName, String username, String password) {
+        return checkPgCompatible(type,displayName,host,port,dbName,username,password,"Asia/Shanghai");
+    }
+    private DiagnosticReport checkPgCompatible(String type,String displayName,String host,int port,String dbName,String username,String password,String zone){
         DiagnosticReport report = new DiagnosticReport();
         report.type = type;
         String jdbcUrl = "kingbase".equals(type)
@@ -755,6 +788,13 @@ public class DiagnosticService {
             report.checks.add(new CheckItem("connectivity", displayName + " JDBC 连通性与版本", "PASS", report.version,
                     "成功连接 " + displayName, null));
 
+            try{
+                String actual=querySingleString(st,"SHOW TimeZone");
+                report.checks.add(new CheckItem("server_time_zone",displayName+" 会话时区","PASS",
+                        actual,"CDC 配置="+zone+"；数据库会话时区为参考信息，需按时间字段语义核对",null));
+            }catch(SQLException e){
+                report.checks.add(new CheckItem("server_time_zone",displayName+" 会话时区","WARN","UNKNOWN","无法读取会话时区",null));
+            }
             String walLevel = querySingleString(st, "SHOW wal_level");
             boolean walOk = "logical".equalsIgnoreCase(walLevel);
             report.checks.add(

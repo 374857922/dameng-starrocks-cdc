@@ -82,6 +82,8 @@ jobs:
       CDC_E2E_TARGET_HOST: 127.0.0.1
       CDC_E2E_SOURCE_PORT: ${{ matrix.source_port }}
       CDC_E2E_TARGET_PORT: ${{ matrix.target_port }}
+      CDC_E2E_SOURCE_TIME_ZONE: UTC
+      CDC_E2E_TARGET_TIME_ZONE: UTC
       CDC_E2E_SOURCE_DATABASE: dsp_it
       CDC_E2E_TARGET_DATABASE: dsp_it
       CDC_E2E_SOURCE_NAMESPACE: ${{ matrix.source_ns }}
@@ -132,7 +134,7 @@ jobs:
         shell: bash
         run: |
           label="dsp_ci_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
-          load(){ curl --fail-with-body --max-time 60 --location-trusted -u root:ephemeral-test-password -H "label:$label" -H 'column_separator:,' -H 'strict_mode:true' -H 'max_filter_ratio:0' -T "$1" http://127.0.0.1:8030/api/dsp_it/readiness/_stream_load; }
+          load(){ curl --fail-with-body --max-time 60 --location-trusted -u root:ephemeral-test-password -H "label:$label" -H 'Expect: 100-continue' -H 'column_separator:,' -H 'strict_mode:true' -H 'max_filter_ratio:0' -T "$1" http://127.0.0.1:8030/api/dsp_it/readiness/_stream_load; }
           printf '2,100\n' > first-load.csv
           printf '2,999\n' > duplicate-load.csv
           load first-load.csv > first-load.json

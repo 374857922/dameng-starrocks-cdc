@@ -813,6 +813,7 @@ public class CdcWebServer {
         m.put("loadUrl", ds.loadUrl);
         m.put("uri", ds.uri);
         m.put("databaseName", ds.databaseName);
+        m.put("serverTimeZone", DiagnosticService.serverTimeZone(ds));
         m.put("username", ds.username);
         m.put("password", ds.password != null && !ds.password.isEmpty() ? "******" : "");
         m.put("description", ds.description);

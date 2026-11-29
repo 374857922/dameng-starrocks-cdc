@@ -665,6 +665,8 @@ public class TaskRunnerService {
         m.put("loadUrl", ds.loadUrl);
         m.put("uri", ds.uri);
         m.put("databaseName", ds.databaseName);
+        String zone=DiagnosticService.serverTimeZone(ds);
+        if(!"Asia/Shanghai".equals(zone))m.put("serverTimeZone",zone);
         return m;
     }
 

@@ -139,6 +139,7 @@ class DomesticCdcRecoveryIT {
         ds.databaseName = required(prefix + "_DATABASE");
         ds.username = required(prefix + "_USER");
         ds.password = required(prefix + "_PASSWORD");
+        ds.serverTimeZone=System.getenv().getOrDefault("CDC_E2E_"+prefix+"_TIME_ZONE","Asia/Shanghai");
         if ("starrocks".equals(ds.type)) ds.loadUrl = required(prefix + "_LOAD_URL");
         DiagnosticService.validateDataSourceConfig(ds);
         return ds;

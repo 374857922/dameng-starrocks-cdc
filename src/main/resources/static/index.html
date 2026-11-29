@@ -391,6 +391,10 @@
                         <input type="text" id="ds-loadurl" placeholder="127.0.0.1:8040">
                     </div>
                 </div>
+                <div class="form-group">
+                    <label for="ds-timezone">数据库时区（如 Asia/Shanghai、UTC、Europe/Berlin）</label>
+                    <input type="text" id="ds-timezone" value="Asia/Shanghai" maxlength="100" required>
+                </div>
                 <div class="form-group hidden" id="ds-uri-group">
                     <label id="ds-uri-label" for="ds-uri">仓库路径</label>
                     <input type="text" id="ds-uri" placeholder="hdfs://namenode:8020/warehouse 或 /data/warehouse">

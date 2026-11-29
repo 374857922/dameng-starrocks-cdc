@@ -29,6 +29,7 @@ public final class PlatformModels {
         public String loadUrl; // StarRocks Stream Load HTTP endpoint (e.g. 127.0.0.1:8040)
         public String uri; // Lakehouse warehouse path or MaxCompute endpoint
         public String databaseName; // DM8 database name (default DAMENG)
+        public String serverTimeZone = "Asia/Shanghai";
         public String username;
         public String password;
         public String description;

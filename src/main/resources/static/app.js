@@ -343,6 +343,7 @@ function openDataSourceModal(type, existing = null) {
         document.getElementById('ds-user').value = existing.username;
     }
     refreshEndpointFields(!!existing);
+    document.getElementById('ds-timezone').value=existing?.serverTimeZone || 'Asia/Shanghai';
     document.getElementById('ds-pass').value = existing ? '******' : '';
     document.getElementById('ds-desc').value = existing ? (existing.description || '') : '';
     document.getElementById('ds-inline-diag').classList.add('hidden');
@@ -364,6 +365,7 @@ function collectDataSourceForm() {
         host: document.getElementById('ds-host').value.trim(),
         port: parseInt(document.getElementById('ds-port').value, 10) || 0,
         databaseName: document.getElementById('ds-dbname').value.trim(),
+        serverTimeZone: document.getElementById('ds-timezone').value.trim(),
         loadUrl: document.getElementById('ds-sr-load-group').classList.contains('hidden') ? '' : document.getElementById('ds-loadurl').value.trim(),
         uri: URI_TYPES.includes(document.getElementById('ds-type').value) ? document.getElementById('ds-uri').value.trim() : '',
         username: document.getElementById('ds-user').value.trim(),

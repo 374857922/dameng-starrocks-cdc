@@ -136,7 +136,7 @@ public final class PipelineYamlBuilder {
             sb.append("  tables: ").append(yamlScalar(String.join(",", sourceTables))).append("\n");
             sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
             sb.append("  schema-change.enabled: ").append(task.schemaChangeEnabled).append("\n");
-            sb.append("  server-time-zone: Asia/Shanghai\n");
+            sb.append("  server-time-zone: ").append(DiagnosticService.serverTimeZone(src)).append("\n");
 
         }
 
@@ -368,7 +368,7 @@ public final class PipelineYamlBuilder {
         sb.append("  database-name: ").append(yamlScalar(src.databaseName.trim())).append("\n");
         sb.append("  tables: ").append(yamlScalar(String.join(",", tables))).append("\n");
         sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
-        sb.append("  server-time-zone: Asia/Shanghai\n");
+        sb.append("  server-time-zone: ").append(DiagnosticService.serverTimeZone(src)).append("\n");
     }
 
     private static void appendVitessSource(StringBuilder sb, PlatformModels.DataSourceConfig src, String password,
