@@ -135,10 +135,21 @@ public class DirectCaptureWorker {
         var nextBatch = new AtomicLong();
         var sentHistory = new AtomicReference<String>();
         var failure = new AtomicReference<Throwable>();
-        DebeziumEngine.ChangeConsumer<RecordChangeEvent<SourceRecord>> capture = (events, committer) -> {
-            if (events.isEmpty()) return;
-            long id = nextBatch.incrementAndGet();
+        DebeziumEngine.ChangeConsumer<RecordChangeEvent<SourceRecord>> capture = (polled, committer) -> {
+            if (polled.isEmpty()) return;
+            // RestCloud Kingbase 1.9.7 may resume incorrectly from a synthetic heartbeat's
+            // commit-only LSN. Heartbeats wake the engine to drain ACKs, but do not participate
+            // in BatchEnd, markProcessed or slot confirmation. The last real record is the
+            // recovery boundary (including when a poll contains rows followed by a heartbeat).
+            var events = dameng ? polled : kingbaseDataEvents(polled);
+            long id = 0;
             try {
+                if (events.isEmpty()) {
+                    drainAcknowledgements(replies, window, committer);
+                    while (!window.isEmpty()) commitAcknowledgement(replies.take(), window, committer);
+                    return;
+                }
+                id = nextBatch.incrementAndGet();
                 var offset = events.get(events.size() - 1).record().sourceOffset();
                 boolean requiresAck = !dameng && (offset == null || !Boolean.TRUE.equals(offset.get("snapshot")));
                 if (!dameng) drainAcknowledgements(replies, window, committer);
@@ -191,6 +202,16 @@ public class DirectCaptureWorker {
             metricsPoller.shutdownNow();
         }
         if (failure.get() != null) throw new IOException(connector + " Debezium capture failed", failure.get());
+    }
+
+    static boolean isHeartbeat(SourceRecord record) {
+        return record.valueSchema() != null
+                && "io.debezium.connector.common.Heartbeat".equals(record.valueSchema().name());
+    }
+
+    static List<RecordChangeEvent<SourceRecord>> kingbaseDataEvents(List<RecordChangeEvent<SourceRecord>> events) {
+        if (events.stream().noneMatch(event -> isHeartbeat(event.record()))) return events;
+        return events.stream().filter(event -> !isHeartbeat(event.record())).toList();
     }
 
     /**
@@ -325,10 +346,8 @@ public class DirectCaptureWorker {
             if (!last.sourcePartition().equals(record.sourcePartition())) {
                 throw new IOException("DM8 capture batch contains multiple source partitions");
             }
-            // Heartbeat records carry only offset progress, not table changes. Preserve BatchEnd
-            // and require a completed checkpoint before marking them processed.
-            if (lob == null && record.valueSchema() != null
-                    && "io.debezium.connector.common.Heartbeat".equals(record.valueSchema().name())) continue;
+            if (lob == null && isHeartbeat(record))
+                throw new IOException("Kingbase heartbeat escaped the wakeup-only filter");
             String value = asJson(converter, record.topic(), record.valueSchema(), record.value());
             if (value != null && lob != null) {
                 value = lob.resolve(record, value);

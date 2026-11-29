@@ -118,6 +118,8 @@ class DomesticCdcRecoveryIT {
                 awaitParity(process, src, dst, "streaming CRUD and rollback");
                 metric("streaming_verified", 2L * burst + 2, elapsed(streamStart));
                 if (STRESS) sustainedUpdates(process, src, dst, bulkRows);
+                int idleSeconds = setting("CDC_E2E_IDLE_BEFORE_CRASH_SECONDS",0,0,120);
+                for (int i=0;i<idleSeconds;i++) { requireAlive(process,"idle before crash"); Thread.sleep(1000); }
                 long committedObservedAt = System.currentTimeMillis();
                 var checkpoint = awaitCheckpoint(process, checkpoints, committedObservedAt, null);
                 metric("offline", 0, 0);
@@ -278,7 +280,25 @@ class DomesticCdcRecoveryIT {
             Thread.sleep(2000);
         }
         // Do not dump row images (including large CLOB values) into the test report.
-        fail(phase+": expected rows="+expected.count()+", observed rows="+observed+"; digest may differ");
+        // The fixture is synthetic. Report only primary key presence, never row payloads.
+        var sentinels = new ArrayList<String>();
+        for (long key : new long[]{1,2,3,4,5,6,98,99}) {
+            boolean a=src.hasKey(key), b=dst.hasKey(key);
+            if (a!=b) sentinels.add(key+":source="+a+",target="+b);
+        }
+        var missing = new ArrayList<Long>();
+        var extra = new ArrayList<Long>();
+        long max=Math.max(src.maxKey(),dst.maxKey());
+        assertTrue(max<=12000000L,"Fixture key outside bounded range");
+        for(long start=0;start<=max && missing.size()+extra.size()<20;start+=8192){
+            var a=src.keys(start,start+8192);
+            var b=dst.keys(start,start+8192);
+            for(long key:a)if(!b.contains(key)&&missing.size()<20)missing.add(key);
+            for(long key:b)if(!a.contains(key)&&extra.size()<20)extra.add(key);
+        }
+        fail(phase+": expected rows="+expected.count()+", observed rows="+observed
+                +"; sentinel mismatches="+sentinels+"; missing target keys="+missing+"; extra target keys="+extra
+                +"; digest may differ");
     }
 
     private static FlinkRecovery.RetainedCheckpoint awaitCheckpoint(Process process, Path root, long after,
@@ -444,6 +464,28 @@ class DomesticCdcRecoveryIT {
                     if(count%1000!=0){upd.executeBatch();del.executeBatch();c.commit();}
                 }catch(SQLException e){c.rollback();throw e;}
             }
+        }
+
+        boolean hasKey(long key) throws SQLException {
+            return keys(key,key+1).contains(key);
+        }
+
+        long maxKey() throws SQLException {
+            try(var c=open();var st=c.createStatement()){
+                st.setQueryTimeout(30);
+                try(var rs=st.executeQuery("SELECT MAX("+id+") FROM "+table)){
+                    assertTrue(rs.next());return rs.getLong(1);
+                }
+            }
+        }
+
+        java.util.Set<Long> keys(long first,long end) throws SQLException {
+            var result=new java.util.TreeSet<Long>();
+            try(var c=open();var ps=c.prepareStatement("SELECT "+id+" FROM "+table+" WHERE "+id+">=? AND "+id+"<?")){
+                ps.setQueryTimeout(30);ps.setLong(1,first);ps.setLong(2,end);
+                try(var rs=ps.executeQuery()){while(rs.next())result.add(rs.getLong(1));}
+            }
+            return result;
         }
 
         long count()throws SQLException{
