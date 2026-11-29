@@ -90,9 +90,29 @@ final class CaptureWorker implements Serializable {
         if (!level.matches("trace|debug|info|warn|error|off")) {
             throw new IllegalStateException("CDC_DM_DEBEZIUM_LOG_LEVEL 只能是 trace/debug/info/warn/error/off");
         }
-        return List.of(java, "-Xmx" + heapMb(System.getenv("CDC_CAPTURE_WORKER_HEAP_MB")) + "m",
-                "-Dorg.slf4j.simpleLogger.log.io.debezium.connector.dm=" + level,
-                "-cp", classpath, MAIN_CLASS, config.toString());
+        var command = new java.util.ArrayList<String>();
+        command.add(java);
+        command.add("-Xmx" + heapMb(System.getenv("CDC_CAPTURE_WORKER_HEAP_MB")) + "m");
+        command.addAll(queueSizingJvmOptions());
+        command.addAll(List.of("-Dorg.slf4j.simpleLogger.log.io.debezium.connector.dm=" + level,
+                "-cp", classpath, MAIN_CLASS, config.toString()));
+        return List.copyOf(command);
+    }
+
+    /**
+     * Debezium 1.9.7 ObjectSizeCalculator walks private fields when queue byte accounting is enabled.
+     * Java 17 otherwise rejects access to HashMap, strings and common JDBC/Kafka value types.
+     * Open only the relevant JDK packages in the isolated worker JVM, never in the Flink parent.
+     */
+    static List<String> queueSizingJvmOptions() {
+        return List.of("--add-opens=java.base/java.util=ALL-UNNAMED",
+                "--add-opens=java.base/java.lang=ALL-UNNAMED",
+                "--add-opens=java.base/java.math=ALL-UNNAMED",
+                "--add-opens=java.base/java.time=ALL-UNNAMED",
+                "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED",
+                "--add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED",
+                "--add-opens=java.sql/java.sql=ALL-UNNAMED");
     }
 
     static int heapMb(String value) {

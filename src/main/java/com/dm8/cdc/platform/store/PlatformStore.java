@@ -223,6 +223,7 @@ public class PlatformStore {
             copy.loadUrl = ds.loadUrl;
             copy.uri = ds.uri;
             copy.databaseName = ds.databaseName;
+            copy.serverTimeZone = ds.serverTimeZone;
             copy.username = ds.username;
             copy.password = crypto.encrypt(ds.password);
             copy.description = ds.description;

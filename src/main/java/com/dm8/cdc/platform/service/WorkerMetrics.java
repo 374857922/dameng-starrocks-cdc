@@ -13,7 +13,7 @@ final class WorkerMetrics {
     private static final long DISK_REFRESH_MILLIS=30_000;
     private static final Map<Path,DiskUsage> DISK_USAGE=new ConcurrentHashMap<>();
     private static final class DiskUsage{
-        volatile long total=-1,usable=-1,updatedAt;
+        volatile long total=-1,usable=-1,updatedAt,lastSuccessAt;
         final AtomicBoolean probing=new AtomicBoolean();
     }
 
@@ -46,13 +46,15 @@ final class WorkerMetrics {
             Thread probe=new Thread(()->{
                 try{
                     var fs=Files.getFileStore(key);
-                    usage.total=fs.getTotalSpace();usage.usable=fs.getUsableSpace();
+                    long total=fs.getTotalSpace(),usable=fs.getUsableSpace();usage.total=total;usage.usable=usable;usage.lastSuccessAt=System.currentTimeMillis();
                 }catch(java.io.IOException|RuntimeException ignored){}
                 finally{usage.updatedAt=System.currentTimeMillis();usage.probing.set(false);}
             },"worker-disk-metrics");
             probe.setDaemon(true);probe.start();
         }
-        if(usage.total>=0)out.put("diskTotal",usage.total);
-        if(usage.usable>=0)out.put("diskUsable",usage.usable);
+        boolean fresh=usage.lastSuccessAt>0&&now-usage.lastSuccessAt<=90000;
+        if(usage.lastSuccessAt>0)out.put("diskLastSuccessAt",usage.lastSuccessAt);
+        if(fresh&&usage.total>=0)out.put("diskTotal",usage.total);
+        if(fresh&&usage.usable>=0)out.put("diskUsable",usage.usable);
     }
 }

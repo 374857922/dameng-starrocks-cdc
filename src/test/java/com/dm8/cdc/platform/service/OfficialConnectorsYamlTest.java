@@ -28,6 +28,46 @@ class OfficialConnectorsYamlTest {
             List.of("catalog.properties.", "properties.", "table.properties.", "hoodie.");
 
     @Test
+    void serverTimeZoneIsValidatedAndIncludedInPositionIdentity(){
+        var src=source("mysql");src.databaseName="app";
+        var dst=sink("mysql",d->d.databaseName="target");
+        var t=task("app.orders");
+        String original=TaskRunnerService.positionFingerprint(t,src,dst);
+        src.serverTimeZone=null;
+        assertEquals(original,TaskRunnerService.positionFingerprint(t,src,dst));
+        src.serverTimeZone="UTC";
+        assertTrue(PipelineYamlBuilder.buildYaml(src,dst,t).contains("server-time-zone: UTC"));
+        assertTrue(DiagnosticService.buildJdbcUrl(src).contains("serverTimezone=UTC"));
+        assertFalse(original.equals(TaskRunnerService.positionFingerprint(t,src,dst)));
+        var instant=java.time.Instant.parse("2026-01-01T00:00:00Z");
+        assertTrue(DiagnosticService.matchesOffset("UTC",0,instant));
+        assertFalse(DiagnosticService.matchesOffset("Asia/Shanghai",0,instant));
+        assertTrue(DiagnosticService.matchesOffset("Asia/Shanghai",28800,instant));
+        src.serverTimeZone="+08:00";
+        assertTrue(DiagnosticService.buildJdbcUrl(src).contains("serverTimezone=%2B08%3A00"));
+        src.serverTimeZone="UTC&allowLoadLocalInfile=true";
+        assertThrows(IllegalArgumentException.class,()->DiagnosticService.buildJdbcUrl(src));
+        src.serverTimeZone="Invalid/Zone";
+        assertThrows(IllegalArgumentException.class,()->PipelineYamlBuilder.buildYaml(src,dst,t));
+    }
+
+    @Test
+    void postgresRouteIncludesDatabaseAndAllStarRocksSourcesAreStrict(){
+        var pg=source("postgres");pg.databaseName="app";
+        var sr=sink("starrocks",d->{d.port=9030;d.loadUrl="localhost:8040";});
+        var t=task("app.public.orders");t.id="fixture-task";t.starRocksBuckets=16;
+        assertEquals(PipelineYamlBuilder.starRocksLabelPrefix(t.id),PipelineYamlBuilder.starRocksLabelPrefix(t.id));
+        assertFalse(PipelineYamlBuilder.starRocksLabelPrefix(t.id).equals(PipelineYamlBuilder.starRocksLabelPrefix("other-task")));
+        String yaml=PipelineYamlBuilder.buildYaml(pg,sr,t);
+        assertTrue(yaml.contains("table-id.include-database: true"));
+        assertTrue(yaml.contains("sink.properties.strict_mode: true"));
+        assertTrue(yaml.contains("sink.properties.max_filter_ratio: 0"));
+        assertTrue(yaml.contains("table.create.num-buckets: 16"));
+        t.starRocksBuckets=0;
+        assertThrows(IllegalArgumentException.class,()->PipelineYamlBuilder.buildYaml(pg,sr,t));
+    }
+
+    @Test
     void officialSinksReceiveOnlyDeclaredOptions() throws Exception {
         var source = source("mysql");
         Map<String, DataSourceConfig> sinks = Map.of(

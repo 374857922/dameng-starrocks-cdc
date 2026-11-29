@@ -21,6 +21,32 @@ class WorkerServerTest {
             .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body))).build();
         return HttpClient.newHttpClient().send(req,HttpResponse.BodyHandlers.ofString());
     }
+    @Test void blockedControlBodyDoesNotBlockHealth()throws Exception{
+        try(var server=new WorkerServer(dir,0,"test",TOKEN,2);
+            var socket=new java.net.Socket()){
+            server.start();socket.connect(new java.net.InetSocketAddress("127.0.0.1",server.port()));
+            var out=socket.getOutputStream();
+            out.write(("POST /worker/start HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer "+TOKEN
+                    +"\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{").getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+            out.flush();Thread.sleep(100);
+            assertTimeout(java.time.Duration.ofSeconds(3),()->{
+                assertEquals(200,post(server,"health",TOKEN,java.util.Map.of()).statusCode());
+            });
+        }
+    }
+    @Test void cancelLostStartConsumesAttemptAndRejectsDelayedPredecessor()throws Exception{
+        String attempt=UUID.randomUUID().toString(),next=UUID.randomUUID().toString();
+        try(var server=new WorkerServer(dir,0,"test",TOKEN,2)){
+            server.start();
+            var cancel=new WorkerDispatch.CancelStartRequest("lost",attempt,null);
+            assertEquals(200,post(server,"cancel-start",TOKEN,cancel).statusCode());
+            var delayed=post(server,"start",TOKEN,new WorkerDispatch.StartRequest("lost",attempt,null,null,null));
+            assertEquals(200,delayed.statusCode());assertEquals("STOPPED",JSON.readTree(delayed.body()).get("status").asText());
+            assertEquals(200,post(server,"start",TOKEN,new WorkerDispatch.StartRequest("lost",next,null,null,null,attempt)).statusCode());
+            assertEquals(409,post(server,"cancel-start",TOKEN,cancel).statusCode());
+            assertEquals(409,post(server,"start",TOKEN,new WorkerDispatch.StartRequest("lost",attempt,null,null,null)).statusCode());
+        }
+    }
     @Test void actualWorkerEndpointRequiresTokenAndPersistsAttempt()throws Exception{
         String attempt=UUID.randomUUID().toString();
         var req=new WorkerDispatch.StartRequest("task-1",attempt,null,null,null);

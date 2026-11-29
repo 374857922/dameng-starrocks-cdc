@@ -21,7 +21,9 @@ public final class WorkerServer implements AutoCloseable {
     private final int capacity;
     private final Path dataDir;
     private final HttpServer server;
-    private final ExecutorService executor=Executors.newFixedThreadPool(8);
+    private final ExecutorService executor=Executors.newFixedThreadPool(4);
+    private final ExecutorService control=new ThreadPoolExecutor(1,1,0L,TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(32),r->{var t=new Thread(r,"worker-control");t.setDaemon(true);return t;},new ThreadPoolExecutor.AbortPolicy());
     private final ObjectMapper json=new ObjectMapper();
     private boolean closed;
 
@@ -43,11 +45,28 @@ public final class WorkerServer implements AutoCloseable {
             runner=new TaskRunnerService(store,new DiagnosticService(),dir.resolve("checkpoints"),shared);
             server=HttpServer.create(new InetSocketAddress("127.0.0.1",port),0);
             server.setExecutor(executor);
-            server.createContext("/worker/",this::handle);
-        }catch(IOException|RuntimeException e){ledger.close();executor.shutdownNow();throw e;}
+            server.createContext("/worker/",this::dispatch);
+        }catch(IOException|RuntimeException e){ledger.close();executor.shutdownNow();control.shutdownNow();throw e;}
     }
     public void start(){Runtime.getRuntime().addShutdownHook(new Thread(()->{try{close();}catch(Exception ignored){}}));server.start();}
     int port(){return server.getAddress().getPort();}
+    private void dispatch(HttpExchange ex)throws IOException{
+        // Reject unauthorized or malformed requests before they can occupy the control queue.
+        String auth=ex.getRequestHeaders().getFirst("Authorization");
+        boolean authenticated=auth!=null&&MessageDigest.isEqual(("Bearer "+token).getBytes(StandardCharsets.UTF_8),auth.getBytes(StandardCharsets.UTF_8));
+        if(!authenticated||!"POST".equals(ex.getRequestMethod())||ex.getRequestURI().getRawQuery()!=null
+                ||"/worker/health".equals(ex.getRequestURI().getPath())){
+            handle(ex);return;
+        }
+        try{
+            control.execute(()->{
+                try{handle(ex);}catch(IOException ignored){ex.close();}
+            });
+        }catch(RejectedExecutionException overloaded){
+            ex.getResponseHeaders().set("Cache-Control","no-store");
+            ex.sendResponseHeaders(503,-1);ex.close();
+        }
+    }
     private void handle(HttpExchange ex) throws IOException {
         int code=200;Object response;
         try{
@@ -63,6 +82,7 @@ public final class WorkerServer implements AutoCloseable {
                 String path=ex.getRequestURI().getPath();
                 if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions(),"metrics",WorkerMetrics.snapshot(dataDir),"transferProtocol",1,"sharedStorageIdentity",runner.sharedStorageIdentity());
                 else if("/worker/start".equals(path))response=startTask(json.readValue(body,WorkerDispatch.StartRequest.class));
+                else if("/worker/cancel-start".equals(path))response=cancelStart(json.readValue(body,WorkerDispatch.CancelStartRequest.class));
                 else if("/worker/transfer-preview".equals(path))response=transferPreview(json.readValue(body,WorkerDispatch.SealRequest.class));
                 else if("/worker/transfer-ready".equals(path))response=transferReady(json.readValue(body,WorkerDispatch.AdoptRequest.class));
                 else if("/worker/seal".equals(path))response=seal(json.readValue(body,WorkerDispatch.SealRequest.class));
@@ -122,6 +142,20 @@ public final class WorkerServer implements AutoCloseable {
             failed.put("errorMessage","Worker start rejected; inspect node logs and configuration");
             return failed;
         }
+    }
+    private synchronized Map<String,Object> cancelStart(WorkerDispatch.CancelStartRequest req)throws Exception{
+        validate(req.taskId(),req.attempt());
+        var prior=ledger.get(req.taskId());
+        if(ledger.get("sealed:"+req.taskId())!=null||ledger.get("incoming:"+req.taskId())!=null&&ledger.get("adopt-ready:"+req.taskId())==null)
+            throw new IllegalStateException("Task transfer prevents start cancellation");
+        if(prior!=null&&prior.attempt().equals(req.attempt())){
+            runner.stopTask(req.taskId());return status(req.taskId());
+        }
+        if(!Objects.equals(prior==null?null:prior.attempt(),req.previousAttempt())
+                ||!WorkerDispatch.terminal(status(req.taskId())))throw new IllegalStateException("Cannot prove previous execution stopped");
+        // Consume this exact attempt without launching. Delayed start becomes a no-op.
+        ledger.put(req.taskId(),new NodeLedger.Entry(id,req.attempt()));
+        return status(req.taskId());
     }
     private synchronized Map<String,Object> transferPreview(WorkerDispatch.SealRequest req)throws IOException{
         validate(req.taskId(),req.attempt());
@@ -186,7 +220,7 @@ public final class WorkerServer implements AutoCloseable {
     }
     @Override public synchronized void close() throws IOException{
         if(closed)return;closed=true;
-        server.stop(0);executor.shutdownNow();runner.shutdownAll();
+        server.stop(0);executor.shutdownNow();control.shutdownNow();runner.shutdownAll();
         // If a local Flink writer has not stopped, hold the OS lock until this JVM actually exits.
         if(runner.embeddedExecutionsStopped())ledger.close();
     }

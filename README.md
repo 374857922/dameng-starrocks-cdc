@@ -147,7 +147,7 @@ source:
 
 ### 部署 RestCloud 连接器
 
-`mvn package` 同时构建采集进程 `capture-worker/`（独立 Maven 工程，Debezium 1.9.7），输出到平台 JAR 旁的 `target/capture-worker/`（`capture-worker.jar` 和 `lib/`）。RestCloud 连接器 JAR 不随源码分发，部署时从 RestCloud 发行包 `restcloud-cdc/lib/` 复制到平台 JAR 旁的 `vendor/` 目录（源码目录下为 `target/vendor/`）；`mvn clean` 保留该目录：
+`mvn package` 同时构建采集进程 `capture-worker/`（独立 Maven 工程，Debezium 1.9.7），输出到平台 JAR 旁的 `target/capture-worker/`（`capture-worker.jar` 和 `lib/`）。当前私有仓库的 `vendor/` 中保存了从同账号 `restcloud-etl-v4.3` 复制的两个原版 RestCloud 连接器，Maven 自动复制到 `target/vendor/`，不加入 Flink 主类路径，也不随公开运行包发布。使用者须具备厂商授权；外部部署可从授权发行包复制至平台 JAR 旁的 `vendor/`。`mvn clean` 保留 `target/vendor/`：
 
 | 连接器 | 文件 | Git blob 哈希 |
 |---|---|---|

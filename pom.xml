@@ -502,6 +502,34 @@
                 </configuration>
             </plugin>
 
+            <!-- Keep proprietary connector JARs isolated from the Flink application classpath. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-resources-plugin</artifactId>
+                <version>3.3.1</version>
+                <executions>
+                    <execution>
+                        <id>stage-private-vendor-connectors</id>
+                        <phase>generate-resources</phase>
+                        <goals><goal>copy-resources</goal></goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/vendor</outputDirectory>
+                            <overwrite>true</overwrite>
+                            <resources>
+                                <resource>
+                                    <directory>${project.basedir}/vendor</directory>
+                                    <filtering>false</filtering>
+                                    <includes>
+                                        <include>debezium-connector-dm-1.9.7.Final.jar</include>
+                                        <include>debezium-connector-kingbase-1.9.7.Final.jar</include>
+                                    </includes>
+                                </resource>
+                            </resources>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+
             <!-- Copy runtime dependencies so .bat scripts launch instantly -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

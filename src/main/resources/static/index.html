@@ -391,6 +391,10 @@
                         <input type="text" id="ds-loadurl" placeholder="127.0.0.1:8040">
                     </div>
                 </div>
+                <div class="form-group">
+                    <label for="ds-timezone">数据库时区（如 Asia/Shanghai、UTC、Europe/Berlin）</label>
+                    <input type="text" id="ds-timezone" value="Asia/Shanghai" maxlength="100" required>
+                </div>
                 <div class="form-group hidden" id="ds-uri-group">
                     <label id="ds-uri-label" for="ds-uri">仓库路径</label>
                     <input type="text" id="ds-uri" placeholder="hdfs://namenode:8020/warehouse 或 /data/warehouse">
@@ -533,6 +537,10 @@
                     <div class="form-group">
                         <label>StarRocks 副本数 (replication_num)</label>
                         <input type="number" id="task-replica" value="1" min="1" max="3">
+                    </div>
+                    <div class="form-group">
+                        <label>StarRocks 建表 Bucket 数（仅新表）</label>
+                        <input type="number" id="task-starrocks-buckets" value="4" min="1" max="128">
                     </div>
                     <div class="form-group">
                         <label>远程计算集群地址 host:port (留空使用内置引擎；仅管理员可设置)</label>

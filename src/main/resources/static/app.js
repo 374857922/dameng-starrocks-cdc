@@ -343,6 +343,7 @@ function openDataSourceModal(type, existing = null) {
         document.getElementById('ds-user').value = existing.username;
     }
     refreshEndpointFields(!!existing);
+    document.getElementById('ds-timezone').value=existing?.serverTimeZone || 'Asia/Shanghai';
     document.getElementById('ds-pass').value = existing ? '******' : '';
     document.getElementById('ds-desc').value = existing ? (existing.description || '') : '';
     document.getElementById('ds-inline-diag').classList.add('hidden');
@@ -364,6 +365,7 @@ function collectDataSourceForm() {
         host: document.getElementById('ds-host').value.trim(),
         port: parseInt(document.getElementById('ds-port').value, 10) || 0,
         databaseName: document.getElementById('ds-dbname').value.trim(),
+        serverTimeZone: document.getElementById('ds-timezone').value.trim(),
         loadUrl: document.getElementById('ds-sr-load-group').classList.contains('hidden') ? '' : document.getElementById('ds-loadurl').value.trim(),
         uri: URI_TYPES.includes(document.getElementById('ds-type').value) ? document.getElementById('ds-uri').value.trim() : '',
         username: document.getElementById('ds-user').value.trim(),
@@ -619,6 +621,7 @@ async function openTaskModal(taskId) {
     document.getElementById('task-sink-batch-mib').value=existing?.sinkBatchMaxMiB ?? 8;
     document.getElementById('task-sink-event-mib').value=existing?.sinkEventMaxMiB ?? 32;
     document.getElementById('task-replica').value = existing ? (existing.replicationNum || 1) : 1;
+    document.getElementById('task-starrocks-buckets').value=existing?.starRocksBuckets ?? 4;
     const remoteFlink = document.getElementById('task-remote-flink');
     remoteFlink.value = existing ? (existing.remoteFlinkCluster || '') : '';
     remoteFlink.disabled = state.user?.role !== 'ADMIN';
@@ -809,6 +812,7 @@ function collectTaskForm() {
         autoCreateTable: document.getElementById('task-auto-create-table').checked,
         ignoreDropColumn: document.getElementById('task-ignore-drop-col').checked,
         replicationNum: parseInt(document.getElementById('task-replica').value, 10) || 1,
+        starRocksBuckets: Number(document.getElementById('task-starrocks-buckets').value),
         schemaChangeEnabled: document.getElementById('task-schema-evolve').checked,
         cityTagColumn: document.getElementById('task-city-col').value.trim(),
         cityTagValue: document.getElementById('task-city-val').value.trim(),

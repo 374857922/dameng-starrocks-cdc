@@ -29,6 +29,7 @@ public final class PlatformModels {
         public String loadUrl; // StarRocks Stream Load HTTP endpoint (e.g. 127.0.0.1:8040)
         public String uri; // Lakehouse warehouse path or MaxCompute endpoint
         public String databaseName; // DM8 database name (default DAMENG)
+        public String serverTimeZone = "Asia/Shanghai";
         public String username;
         public String password;
         public String description;
@@ -55,6 +56,7 @@ public final class PlatformModels {
         public boolean schemaChangeEnabled = true;
         public int parallelism = 1;
         public int replicationNum = 1;
+        public int starRocksBuckets = 4;
         public long flushIntervalMs = 2000L;
         /** 达梦 8 大表全量快照主键分片大小（默认 10 万行/片，0 表示关闭分片） */
         public int snapshotChunkSize = 100000;

@@ -41,7 +41,7 @@ class DomesticCdcRecoveryIT {
     @Timeout(value = 240, unit = TimeUnit.MINUTES)
     void snapshotStreamingRollbackAndForcedProcessRecovery() throws Exception {
         assertEquals("YES", System.getenv("CDC_E2E_ALLOW_DDL"), "Use only isolated databases and explicitly authorize fixture DDL");
-        var source = config("SOURCE", List.of("dameng", "kingbase"));
+        var source = config("SOURCE", List.of("dameng", "kingbase", "mysql", "postgres"));
         var target = config("TARGET", List.of("starrocks", "mysql", "postgres"));
         String token = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         String sourceNamespace = identifier(required("SOURCE_NAMESPACE"));
@@ -66,7 +66,7 @@ class DomesticCdcRecoveryIT {
             var task = new SyncTaskConfig();
             task.id = token;
             task.name = "DataSyncPilot acceptance " + token;
-            task.tables = List.of(src.namespace + "." + src.leaf);
+            task.tables = List.of(("postgres".equals(source.type)?source.databaseName+".":"")+src.namespace+"."+src.leaf);
             task.targetDatabase = dst.namespace;
             task.customMappings = Map.of(task.tables.get(0), dst.namespace + "." + dst.leaf);
             task.lowerCaseTableName = false;
@@ -133,12 +133,13 @@ class DomesticCdcRecoveryIT {
         var ds = new DataSourceConfig();
         ds.type = required(prefix + "_TYPE");
         if (!allowed.contains(ds.type)) throw new IllegalArgumentException("Unsupported " + prefix + " dialect");
-        if ("SOURCE".equals(prefix)) ds.captureEngine = "debezium";
+        if ("SOURCE".equals(prefix)&&List.of("dameng","kingbase").contains(ds.type)) ds.captureEngine = "debezium";
         ds.host = required(prefix + "_HOST");
         ds.port = Integer.parseInt(required(prefix + "_PORT"));
         ds.databaseName = required(prefix + "_DATABASE");
         ds.username = required(prefix + "_USER");
         ds.password = required(prefix + "_PASSWORD");
+        ds.serverTimeZone=System.getenv().getOrDefault("CDC_E2E_"+prefix+"_TIME_ZONE","Asia/Shanghai");
         if ("starrocks".equals(ds.type)) ds.loadUrl = required(prefix + "_LOAD_URL");
         DiagnosticService.validateDataSourceConfig(ds);
         return ds;
@@ -266,7 +267,7 @@ class DomesticCdcRecoveryIT {
             String columns = id + " BIGINT NOT NULL, " + body + " " + text + ", " + amount + " DECIMAL(18,4)";
             String sql = "CREATE TABLE " + table + " (" + columns;
             if ("starrocks".equals(config.type)) {
-                sql += ") PRIMARY KEY (" + id + ") DISTRIBUTED BY HASH(" + id + ") BUCKETS 1 PROPERTIES (\"replication_num\"=\"1\")";
+                sql += ") PRIMARY KEY (" + id + ") DISTRIBUTED BY HASH(" + id + ") BUCKETS 4 PROPERTIES (\"replication_num\"=\"1\")";
             } else {
                 sql += ", PRIMARY KEY (" + id + "))";
                 if ("mysql".equals(config.type)) sql += " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
@@ -274,6 +275,7 @@ class DomesticCdcRecoveryIT {
             try (var conn = open(); var st = conn.createStatement()) {
                 st.execute(sql);
                 owned = true;
+                if(List.of("postgres","kingbase").contains(config.type))st.execute("ALTER TABLE "+table+" REPLICA IDENTITY FULL");
             }
         }
 

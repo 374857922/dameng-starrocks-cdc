@@ -102,7 +102,14 @@ final class DirectCaptureProtocol {
                     } else if (lastHistory == null) {
                         throw new IOException("First DM8 capture batch has no schema history");
                     }
-                    boolean snapshot = node.path("sourceOffset").path("snapshot").asBoolean(false);
+                    // The producer owns the ACK decision. For old workers, match the old
+                    // Java Boolean.TRUE comparison exactly (never coerce strings).
+                    var ack = node.get("requiresCheckpointAck");
+                    if(ack!=null&&!ack.isBoolean())throw new IOException("Invalid checkpoint ACK flag");
+                    boolean snapshot = ack==null
+                            ? node.path("sourceOffset").path("snapshot").isBoolean()&&node.path("sourceOffset").path("snapshot").booleanValue()
+                            : !ack.booleanValue();
+                    if(!acknowledgeCheckpoints&&ack!=null&&ack.booleanValue())throw new IOException("Unexpected capture ACK requirement");
                     yield new BatchEnd(id, new Position(
                             objectJson(node, "sourcePartition"), objectJson(node, "sourceOffset"), lastHistory), snapshot);
                 }

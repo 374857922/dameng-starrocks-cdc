@@ -136,7 +136,7 @@ public final class PipelineYamlBuilder {
             sb.append("  tables: ").append(yamlScalar(String.join(",", sourceTables))).append("\n");
             sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
             sb.append("  schema-change.enabled: ").append(task.schemaChangeEnabled).append("\n");
-            sb.append("  server-time-zone: Asia/Shanghai\n");
+            sb.append("  server-time-zone: ").append(DiagnosticService.serverTimeZone(src)).append("\n");
 
         }
 
@@ -165,6 +165,7 @@ public final class PipelineYamlBuilder {
                 String pgSlot = sanitizeSlot("flink_cdc_" + (task.id != null ? task.id : "pg"));
                 sb.append("  slot.name: ").append(yamlScalar(pgSlot)).append("\n");
                 sb.append("  decoding.plugin.name: \"pgoutput\"\n");
+                sb.append("  table-id.include-database: true\n");
                 break;
             case "kingbase":
                 if (!"initial".equals(startupMode) || task.parallelism > 1
@@ -234,15 +235,17 @@ public final class PipelineYamlBuilder {
                     .append(task.flushIntervalMs > 0 ? task.flushIntervalMs : 2000)
                     .append("\n");
             sb.append("  sink.buffer-flush.max-bytes: 67108864\n");
-            if (Set.of("dameng-debezium", "kingbase-debezium").contains(sourceConnector)) {
-                sb.append("  sink.properties.strict_mode: true\n");
-                sb.append("  sink.properties.max_filter_ratio: 0\n");
-            }
+            String labelPrefix=starRocksLabelPrefix(task.id);
+            if(!maskSecrets)labelPrefix+="_"+java.util.UUID.randomUUID().toString().replace("-","").substring(0,16);
+            sb.append("  sink.label-prefix: ").append(yamlScalar(labelPrefix)).append("\n");
+            sb.append("  sink.properties.strict_mode: true\n");
+            sb.append("  sink.properties.max_filter_ratio: 0\n");
             sb.append("  sink.at-least-once.use-transaction-stream-load: false\n");
             sb.append("  table.create.properties.replication_num: ")
                     .append(Math.max(1, task.replicationNum))
                     .append("\n");
-            sb.append("  table.create.num-buckets: 4\n");
+            if(task.starRocksBuckets<1||task.starRocksBuckets>128)throw new IllegalArgumentException("StarRocks buckets must be 1–128");
+            sb.append("  table.create.num-buckets: ").append(task.starRocksBuckets).append("\n");
         } else {
             // Universal multi-dialect JDBC Pipeline Sink (mysql / postgres / sqlserver /
             // dameng / kingbase)
@@ -365,7 +368,7 @@ public final class PipelineYamlBuilder {
         sb.append("  database-name: ").append(yamlScalar(src.databaseName.trim())).append("\n");
         sb.append("  tables: ").append(yamlScalar(String.join(",", tables))).append("\n");
         sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
-        sb.append("  server-time-zone: Asia/Shanghai\n");
+        sb.append("  server-time-zone: ").append(DiagnosticService.serverTimeZone(src)).append("\n");
     }
 
     private static void appendVitessSource(StringBuilder sb, PlatformModels.DataSourceConfig src, String password,
@@ -606,6 +609,13 @@ public final class PipelineYamlBuilder {
         return lastDot >= 0 ? full.substring(lastDot + 1) : full;
     }
 
+    static String starRocksLabelPrefix(String id){
+        if(id==null||id.isBlank())return "dsp_preview";
+        try{
+            byte[] hash=java.security.MessageDigest.getInstance("SHA-256").digest(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return "dsp_"+java.util.HexFormat.of().formatHex(hash,0,16);
+        }catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}
+    }
     private static String normalizedType(String type, String defaultType) {
         String normalized = type == null ? defaultType : type.trim().toLowerCase(Locale.ROOT);
         return "postgresql".equals(normalized) ? "postgres" : normalized;
