@@ -24,6 +24,7 @@ public final class WorkerDispatch implements AutoCloseable {
     public record SealRequest(String taskId,String attempt,String fingerprint){}
     public record AdoptRequest(String taskId,String attempt,String fingerprint,SharedCheckpointStorage.TransferProof proof){}
     public record TaskRequest(String taskId,String attempt){}
+    public record CancelStartRequest(String taskId,String attempt,String previousAttempt){}
     private record Node(NodeConfig config,URI uri,String token){}
     private volatile Map<String,Node> nodes=Map.of();
     private final Path registryFile;
@@ -179,9 +180,14 @@ public final class WorkerDispatch implements AutoCloseable {
         String attempt=UUID.randomUUID().toString();
         var request=new StartRequest(task.id,attempt,task,src,sink,previous==null?null:previous.attempt());
         if(json.writeValueAsBytes(request).length>1024*1024)throw new IllegalArgumentException("Worker request exceeds 1 MiB");
-        ledger.put(task.id,new NodeLedger.Entry(n.config.id,attempt));
+        ledger.putAll(Map.of(task.id,new NodeLedger.Entry(n.config.id,attempt),
+                "start-intent:"+task.id,new NodeLedger.Entry(n.config.id,previous==null?"NONE":previous.attempt())));
         // An ambiguous network result is UNKNOWN, never a retry on a different node.
-        try{return annotate(call(n,"start",request),n.config.id);}
+        try{
+            var result=annotate(call(n,"start",request),n.config.id);
+            if(!"UNKNOWN".equals(result.get("status")))ledger.remove("start-intent:"+task.id);
+            return result;
+        }
         catch(Exception e){return unknown(n.config.id);}
     }
     public synchronized Map<String,Object> migrate(String task,String destination,String fingerprint)throws IOException{
@@ -236,7 +242,16 @@ public final class WorkerDispatch implements AutoCloseable {
         if(ledger.get("migration:"+task)!=null)return status(task);
         var e=ledger.get(task);
         if(e==null)return null;
-        try{return annotate(call(required(e.node()),"stop",new TaskRequest(task,e.attempt())),e.node());}
+        try{
+            var pending=ledger.get("start-intent:"+task);
+            Map<String,Object> result;
+            if(pending!=null){
+                result=annotate(call(required(e.node()),"cancel-start",new CancelStartRequest(task,e.attempt(),
+                        "NONE".equals(pending.attempt())?null:pending.attempt())),e.node());
+                if(terminal(result))ledger.remove("start-intent:"+task);
+            }else result=annotate(call(required(e.node()),"stop",new TaskRequest(task,e.attempt())),e.node());
+            return result;
+        }
         catch(Exception ex){return unknown(e.node());}
     }
     public synchronized Map<String,Object> reset(String task){
@@ -256,7 +271,7 @@ public final class WorkerDispatch implements AutoCloseable {
         return Map.of("status","UNKNOWN","workerNode",node,"executionMode","WORKER","positionManaged",true,
                 "errorMessage","Worker execution not confirmed; no automatic migration or duplicate start","logs",List.of());
     }
-    private static boolean longOperation(String action){return Set.of("start","stop","seal","adopt","transfer-preview","transfer-ready").contains(action);}
+    private static boolean longOperation(String action){return Set.of("start","stop","cancel-start","seal","adopt","transfer-preview","transfer-ready").contains(action);}
     private Map<String,Object> call(Node n,String action,Object body) throws IOException,InterruptedException{
         var req=HttpRequest.newBuilder(n.uri.resolve("worker/"+action)).timeout(Duration.ofSeconds(longOperation(action)?40:5))
                 .header("Authorization","Bearer "+n.token).header("Content-Type","application/json")

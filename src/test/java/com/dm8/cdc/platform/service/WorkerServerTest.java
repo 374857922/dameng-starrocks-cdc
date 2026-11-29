@@ -21,6 +21,19 @@ class WorkerServerTest {
             .POST(HttpRequest.BodyPublishers.ofString(JSON.writeValueAsString(body))).build();
         return HttpClient.newHttpClient().send(req,HttpResponse.BodyHandlers.ofString());
     }
+    @Test void cancelLostStartConsumesAttemptAndRejectsDelayedPredecessor()throws Exception{
+        String attempt=UUID.randomUUID().toString(),next=UUID.randomUUID().toString();
+        try(var server=new WorkerServer(dir,0,"test",TOKEN,2)){
+            server.start();
+            var cancel=new WorkerDispatch.CancelStartRequest("lost",attempt,null);
+            assertEquals(200,post(server,"cancel-start",TOKEN,cancel).statusCode());
+            var delayed=post(server,"start",TOKEN,new WorkerDispatch.StartRequest("lost",attempt,null,null,null));
+            assertEquals(200,delayed.statusCode());assertEquals("STOPPED",JSON.readTree(delayed.body()).get("status").asText());
+            assertEquals(200,post(server,"start",TOKEN,new WorkerDispatch.StartRequest("lost",next,null,null,null,attempt)).statusCode());
+            assertEquals(409,post(server,"cancel-start",TOKEN,cancel).statusCode());
+            assertEquals(409,post(server,"start",TOKEN,new WorkerDispatch.StartRequest("lost",attempt,null,null,null)).statusCode());
+        }
+    }
     @Test void actualWorkerEndpointRequiresTokenAndPersistsAttempt()throws Exception{
         String attempt=UUID.randomUUID().toString();
         var req=new WorkerDispatch.StartRequest("task-1",attempt,null,null,null);

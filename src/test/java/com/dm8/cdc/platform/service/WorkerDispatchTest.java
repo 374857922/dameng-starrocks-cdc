@@ -56,7 +56,7 @@ class WorkerDispatchTest {
                         response=Map.of("nodeId",id,"status",status);
                     }else{
                         if(attempt==null||!attempt.equals(body.get("attempt").asText())){ex.sendResponseHeaders(409,-1);return;}
-                        if(action.endsWith("/stop"))status="STOPPED";
+                        if(action.endsWith("/stop")||action.endsWith("/cancel-start"))status="STOPPED";
                         response=Map.of("nodeId",id,"status",status);
                     }
                     byte[] bytes=JSON.writeValueAsBytes(response);ex.sendResponseHeaders(200,bytes.length);

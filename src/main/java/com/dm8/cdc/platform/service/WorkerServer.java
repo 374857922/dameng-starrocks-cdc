@@ -63,6 +63,7 @@ public final class WorkerServer implements AutoCloseable {
                 String path=ex.getRequestURI().getPath();
                 if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions(),"metrics",WorkerMetrics.snapshot(dataDir),"transferProtocol",1,"sharedStorageIdentity",runner.sharedStorageIdentity());
                 else if("/worker/start".equals(path))response=startTask(json.readValue(body,WorkerDispatch.StartRequest.class));
+                else if("/worker/cancel-start".equals(path))response=cancelStart(json.readValue(body,WorkerDispatch.CancelStartRequest.class));
                 else if("/worker/transfer-preview".equals(path))response=transferPreview(json.readValue(body,WorkerDispatch.SealRequest.class));
                 else if("/worker/transfer-ready".equals(path))response=transferReady(json.readValue(body,WorkerDispatch.AdoptRequest.class));
                 else if("/worker/seal".equals(path))response=seal(json.readValue(body,WorkerDispatch.SealRequest.class));
@@ -122,6 +123,20 @@ public final class WorkerServer implements AutoCloseable {
             failed.put("errorMessage","Worker start rejected; inspect node logs and configuration");
             return failed;
         }
+    }
+    private synchronized Map<String,Object> cancelStart(WorkerDispatch.CancelStartRequest req)throws Exception{
+        validate(req.taskId(),req.attempt());
+        var prior=ledger.get(req.taskId());
+        if(ledger.get("sealed:"+req.taskId())!=null||ledger.get("incoming:"+req.taskId())!=null&&ledger.get("adopt-ready:"+req.taskId())==null)
+            throw new IllegalStateException("Task transfer prevents start cancellation");
+        if(prior!=null&&prior.attempt().equals(req.attempt())){
+            runner.stopTask(req.taskId());return status(req.taskId());
+        }
+        if(!Objects.equals(prior==null?null:prior.attempt(),req.previousAttempt())
+                ||!WorkerDispatch.terminal(status(req.taskId())))throw new IllegalStateException("Cannot prove previous execution stopped");
+        // Consume this exact attempt without launching. Delayed start becomes a no-op.
+        ledger.put(req.taskId(),new NodeLedger.Entry(id,req.attempt()));
+        return status(req.taskId());
     }
     private synchronized Map<String,Object> transferPreview(WorkerDispatch.SealRequest req)throws IOException{
         validate(req.taskId(),req.attempt());

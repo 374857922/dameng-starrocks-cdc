@@ -130,6 +130,20 @@ class DirectCaptureProtocolTest {
     }
 
     @Test
+    void producerAckFlagIsAuthoritativeAndLegacyStringDoesNotBypassGate()throws IOException{
+        var replies=new StringWriter();
+        String old=snapshotBatch(1,10,"h").replace("\"snapshot\":true","\"snapshot\":\"true\"");
+        var p=protocol(old,replies,true);
+        p.markDelivered(p.read());p.markDelivered(p.read());p.snapshot(1);
+        assertTrue(p.notifyCompleted(1));assertEquals("checkpoint 1\n",replies.toString());
+        var out=new StringWriter();
+        String explicit=snapshotBatch(1,10,"h").replace("\"snapshot\":true}","\"snapshot\":true},\"requiresCheckpointAck\":true");
+        var q=protocol(explicit,out,true);
+        q.markDelivered(q.read());q.markDelivered(q.read());q.snapshot(1);
+        assertTrue(q.notifyCompleted(1));assertEquals("checkpoint 1\n",out.toString());
+    }
+
+    @Test
     void damengStreamsWithoutAcknowledgementAndCheckpointsTheLastDeliveredBatchEnd() throws IOException {
         var replies = new StringWriter();
         // Batch 2 carries no events (all dropped by the worker); batch 4 is still open at the barrier.
