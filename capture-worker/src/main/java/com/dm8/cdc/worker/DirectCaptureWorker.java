@@ -139,8 +139,12 @@ public class DirectCaptureWorker {
                 writeBatch(protocol, json, converter, dameng ? lob : null, id, events, sentHistory);
                 // DM offsets live only in this process and every restart seeds them from the Flink checkpoint,
                 // whose position is the last BatchEnd delivered before the barrier, so DM needs no wait here.
-                // Kingbase confirms its replication slot on commit, which must follow the checkpoint.
-                if (!dameng) requireCheckpointReply(replies, id);
+                // Kingbase's connector ignores LSN flush requests until initial snapshot catch-up is complete.
+                // Snapshot offsets can therefore flow continuously; once the final snapshot record transitions
+                // to streaming, every batch still waits for the checkpoint that contains its position.
+                var offset = events.get(events.size() - 1).record().sourceOffset();
+                boolean kingbaseSnapshot = !dameng && offset != null && Boolean.TRUE.equals(offset.get("snapshot"));
+                if (!dameng && !kingbaseSnapshot) requireCheckpointReply(replies, id);
             } catch (IOException e) {
                 failure.compareAndSet(null, e);
                 throw new InterruptedException("Capture peer disconnected or rejected batch " + id);

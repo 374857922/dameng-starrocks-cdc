@@ -15,9 +15,10 @@ import java.util.TreeMap;
  *
  * <p>Every checkpoint stores the position of the last BatchEnd delivered before its barrier, so recovery
  * replays at least everything after it. DM does not wait for checkpoints: its worker keeps offsets only
- * in memory and always restarts from the Flink checkpoint, so it streams batch after batch. Kingbase must
- * confirm its replication slot only after the checkpoint holding the batch completes; its worker blocks
- * after each batch until this side writes {@code checkpoint <batch>} to its control pipe.
+ * in memory and always restarts from the Flink checkpoint. Kingbase snapshot batches can flow without
+ * waiting because its connector suppresses replication-slot LSN flushes until snapshot catch-up completes.
+ * Streaming batches remain checkpoint-gated: the worker blocks until this side writes
+ * {@code checkpoint <batch>} for the completed checkpoint that contains the batch.
  */
 final class DirectCaptureProtocol {
     private static final ObjectMapper JSON = new ObjectMapper().enable(
@@ -31,17 +32,20 @@ final class DirectCaptureProtocol {
     record Phase(CaptureProgress.Phase phase) implements Frame {}
     record Change(long batch, String destination, String key, String value) implements Frame {}
     record Position(String partitionJson, String offsetJson, String schemaHistory) {}
-    record BatchEnd(long batch, Position position) implements Frame {}
+    record BatchEnd(long batch, Position position, boolean snapshot) implements Frame {}
+
+    private record CheckpointPosition(long batch, boolean snapshot) {}
 
     private final BufferedReader workerOutput;
     private final Writer workerInput;
     private final boolean acknowledgeCheckpoints;
-    private final NavigableMap<Long, Long> snapshots = new TreeMap<>();
+    private final NavigableMap<Long, CheckpointPosition> snapshots = new TreeMap<>();
     /** Reader thread only: the worker sends the history only when it changed. */
     private String lastHistory;
     private long lastBatch;
     private long openBatch;
     private boolean awaitingAcknowledgement;
+    private boolean lastBatchSnapshot;
     private Position deliveredPosition;
 
     DirectCaptureProtocol(BufferedReader workerOutput, Writer workerInput, boolean acknowledgeCheckpoints) {
@@ -98,8 +102,9 @@ final class DirectCaptureProtocol {
                     } else if (lastHistory == null) {
                         throw new IOException("First DM8 capture batch has no schema history");
                     }
+                    boolean snapshot = node.path("sourceOffset").path("snapshot").asBoolean(false);
                     yield new BatchEnd(id, new Position(
-                            objectJson(node, "sourcePartition"), objectJson(node, "sourceOffset"), lastHistory));
+                            objectJson(node, "sourcePartition"), objectJson(node, "sourceOffset"), lastHistory), snapshot);
                 }
                 default -> throw new IOException("Unknown DM8 capture frame type");
             };
@@ -139,16 +144,20 @@ final class DirectCaptureProtocol {
         if (frame instanceof Change) {
             openBatch = batch;
         } else {
+            var batchEnd = (BatchEnd) frame;
             openBatch = 0;
             lastBatch = batch;
-            deliveredPosition = ((BatchEnd) frame).position();
-            awaitingAcknowledgement = acknowledgeCheckpoints;
+            deliveredPosition = batchEnd.position();
+            lastBatchSnapshot = batchEnd.snapshot();
+            awaitingAcknowledgement = acknowledgeCheckpoints && !lastBatchSnapshot;
         }
     }
 
     /** The position of the last BatchEnd delivered before this checkpoint's barrier. */
     Position snapshot(long checkpointId) {
-        if (deliveredPosition != null) snapshots.put(checkpointId, lastBatch);
+        if (deliveredPosition != null) {
+            snapshots.put(checkpointId, new CheckpointPosition(lastBatch, lastBatchSnapshot));
+        }
         return deliveredPosition;
     }
 
@@ -158,12 +167,12 @@ final class DirectCaptureProtocol {
 
     /** Returns whether the completed checkpoint holds a capture position. */
     boolean notifyCompleted(long checkpointId) throws IOException {
-        Long batch = snapshots.get(checkpointId);
+        CheckpointPosition checkpoint = snapshots.get(checkpointId);
         snapshots.headMap(checkpointId, true).clear();
-        if (batch == null) return false;
-        if (!acknowledgeCheckpoints) return true;
-        if (!awaitingAcknowledgement || batch != lastBatch) return false;
-        workerInput.write("checkpoint " + batch + "\n");
+        if (checkpoint == null) return false;
+        if (!acknowledgeCheckpoints || checkpoint.snapshot()) return true;
+        if (!awaitingAcknowledgement || checkpoint.batch() != lastBatch) return false;
+        workerInput.write("checkpoint " + checkpoint.batch() + "\n");
         workerInput.flush();
         awaitingAcknowledgement = false;
         return true;

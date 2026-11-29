@@ -28,6 +28,10 @@ class DirectCaptureProtocolTest {
                 + (history == null ? "" : ",\"schemaHistory\":\"" + history + "\"") + "}\n";
     }
 
+    private static String snapshotBatch(long id, long scn, String history) {
+        return batch(id, scn, true, history).replace("\"scn\":" + scn, "\"scn\":" + scn + ",\"snapshot\":true");
+    }
+
     private static DirectCaptureProtocol protocol(String input, StringWriter replies, boolean acknowledge) {
         return new DirectCaptureProtocol(new BufferedReader(new StringReader(input)), replies, acknowledge);
     }
@@ -94,6 +98,35 @@ class DirectCaptureProtocolTest {
         waiting.markDelivered(waiting.read());
         waiting.markDelivered(waiting.read());
         assertEquals("{\"scn\":20}", waiting.snapshot(8).offsetJson());
+    }
+
+    @Test
+    void kingbaseSnapshotBatchesFlowFreelyButStreamingStillWaitsForCheckpoint() throws IOException {
+        var replies = new StringWriter();
+        var protocol = protocol(snapshotBatch(1, 10, "h1") + snapshotBatch(2, 20, null)
+                + batch(3, 30, true, null) + batch(4, 40, true, null), replies, true);
+
+        protocol.markDelivered(protocol.read());
+        protocol.markDelivered(protocol.read());
+        protocol.snapshot(1);
+        assertTrue(protocol.notifyCompleted(1));
+        assertEquals("", replies.toString(), "snapshot checkpoints must not wait for a slot acknowledgement");
+
+        protocol.markDelivered(protocol.read());
+        protocol.markDelivered(protocol.read());
+        protocol.snapshot(2);
+        assertTrue(protocol.notifyCompleted(2));
+        assertEquals("", replies.toString());
+
+        protocol.markDelivered(protocol.read());
+        protocol.markDelivered(protocol.read());
+        protocol.snapshot(3);
+        var nextStreamingBatch = protocol.read();
+        assertThrows(IOException.class, () -> protocol.markDelivered(nextStreamingBatch));
+
+        assertTrue(protocol.notifyCompleted(3));
+        assertEquals("checkpoint 3\n", replies.toString());
+        protocol.markDelivered(nextStreamingBatch);
     }
 
     @Test
