@@ -10,6 +10,7 @@ import org.apache.flink.cdc.common.data.DecimalData;
 import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
 import org.apache.flink.cdc.common.data.TimeData;
 import org.apache.flink.cdc.common.data.TimestampData;
+import com.dm8.cdc.util.Utf8TextLimit;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.AddColumnEvent;
 import org.apache.flink.cdc.common.event.AlterColumnTypeEvent;
@@ -123,23 +124,31 @@ final class DamengDebeziumProjection {
     /** Serialized {@link #snapshotState()}; null after any schema or structure change. */
     private String cachedState;
     private final long stringMaxBytes;
+    private final boolean truncateOversizedStrings;
+    private long truncatedStrings;
 
     DamengDebeziumProjection(Map<TableId, Schema> schemas) {
         this(schemas, false, 0);
     }
 
     DamengDebeziumProjection(Map<TableId, Schema> schemas, boolean kingbase, long stringMaxBytes) {
-        this(kingbase, stringMaxBytes);
+        this(schemas, kingbase, stringMaxBytes, false);
+    }
+
+    DamengDebeziumProjection(Map<TableId, Schema> schemas, boolean kingbase, long stringMaxBytes,
+                             boolean truncateOversizedStrings) {
+        this(kingbase, stringMaxBytes, truncateOversizedStrings);
         schemas.forEach((id, schema) -> {
             requireSupported(id, schema);
             tables.put(id, new Table(schema, null));
         });
     }
 
-    private DamengDebeziumProjection(boolean kingbase, long stringMaxBytes) {
+    private DamengDebeziumProjection(boolean kingbase, long stringMaxBytes, boolean truncateOversizedStrings) {
         if (stringMaxBytes < 0) throw new IllegalArgumentException("debezium.string-max-bytes must not be negative");
         this.kingbase = kingbase;
         this.stringMaxBytes = stringMaxBytes;
+        this.truncateOversizedStrings = truncateOversizedStrings;
     }
 
     /** Fails before the job starts when the projection cannot convert a column of this table. */
@@ -193,11 +202,16 @@ final class DamengDebeziumProjection {
 
     /** Restores a projection from {@link #snapshotState()}. */
     static DamengDebeziumProjection restore(String state, boolean kingbase, long stringMaxBytes) throws IOException {
+        return restore(state, kingbase, stringMaxBytes, false);
+    }
+
+    static DamengDebeziumProjection restore(String state, boolean kingbase, long stringMaxBytes,
+                                           boolean truncateOversizedStrings) throws IOException {
         JsonNode root = JSON.readTree(state);
         if (root == null || root.path("version").asInt() != STATE_VERSION) {
             throw new IOException("Unsupported Debezium projection state version");
         }
-        var projection = new DamengDebeziumProjection(kingbase, stringMaxBytes);
+        var projection = new DamengDebeziumProjection(kingbase, stringMaxBytes, truncateOversizedStrings);
         for (JsonNode node : root.path("tables")) {
             String namespace = node.path("namespace").isTextual() ? node.get("namespace").textValue() : null;
             String schemaName = node.path("schema").isTextual() ? node.get("schema").textValue() : null;
@@ -586,8 +600,17 @@ final class DamengDebeziumProjection {
                     || column.getType().getTypeRoot() == DataTypeRoot.VARCHAR)) {
                 long bytes = utf8Length(value.textValue(), stringMaxBytes);
                 if (bytes > stringMaxBytes) {
-                    oversized = column.getName();
-                    oversizedBytes = bytes;
+                    if (truncateOversizedStrings && !key) {
+                        row[i] = BinaryStringData.fromString(Utf8TextLimit.prefix(value.textValue(), stringMaxBytes).text());
+                        long count = ++truncatedStrings;
+                        if (count == 1 || count % 10_000 == 0) {
+                            LOG.warn("Truncated oversized Debezium text: column={}, originalBytes={}, byteLimit={}, count={}",
+                                    column.getName(), bytes, stringMaxBytes, count);
+                        }
+                    } else {
+                        oversized = column.getName();
+                        oversizedBytes = bytes;
+                    }
                 }
             }
         }

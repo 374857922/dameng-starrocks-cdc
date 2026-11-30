@@ -642,6 +642,7 @@ async function openTaskModal(taskId) {
     document.getElementById('task-flush-ms').value = existing ? (existing.flushIntervalMs || 2000) : 2000;
     document.getElementById('task-chunk-size').value = existing && existing.snapshotChunkSize !== undefined ? existing.snapshotChunkSize : 100000;
     document.getElementById('task-chunk-sleep-ms').value = existing && existing.snapshotChunkSleepMs !== undefined ? existing.snapshotChunkSleepMs : 0;
+    updateStarRocksTextOption(existing?.truncateOversizedStarRocksText);
     document.getElementById('task-sink-batch-size').value = existing && existing.sinkBatchSize ? existing.sinkBatchSize : 1000;
     document.getElementById('task-sink-batch-mib').value=existing?.sinkBatchMaxMiB ?? 8;
     document.getElementById('task-sink-event-mib').value=existing?.sinkEventMaxMiB ?? 32;
@@ -681,6 +682,16 @@ async function openTaskModal(taskId) {
         loadSourceTablesForTask(),
         loadSinkDatabasesForTask(existing ? existing.targetDatabase : 'ods_test')
     ]);
+}
+
+function updateStarRocksTextOption(value) {
+    const source = state.dataSources.find(d => d.id === document.getElementById('task-source-id').value);
+    const sink = state.dataSources.find(d => d.id === document.getElementById('task-sink-id').value);
+    const checkbox = document.getElementById('task-truncate-starrocks-text');
+    const available = sink?.type === 'starrocks' &&
+        (source?.type === 'kingbase' || (source?.type === 'dameng' && source.captureEngine === 'debezium'));
+    checkbox.disabled = !available;
+    checkbox.checked = available && value !== false;
 }
 
 function toggleSpecificScn() {
@@ -822,6 +833,8 @@ function collectTaskForm() {
         dlqEnabled: document.getElementById('task-dlq').checked,
         allowKeyless: document.getElementById('task-allow-keyless').checked,
         postgresFencing: document.getElementById('task-postgres-fence').checked,
+        truncateOversizedStarRocksText: document.getElementById('task-truncate-starrocks-text').disabled
+            ? null : document.getElementById('task-truncate-starrocks-text').checked,
         targetDatabase: document.getElementById('task-target-db').value,
         tablePrefix: document.getElementById('task-prefix').value.trim(),
         lowerCaseTableName: document.getElementById('task-lower-case').checked,
@@ -1196,7 +1209,7 @@ function openParity(id) {
     }
     document.getElementById('parity-result').textContent = '';
     document.getElementById('heal-parity').disabled = true;
-    document.getElementById('heal-parity').classList.remove('hidden');
+    document.getElementById('heal-parity').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('quality-save').disabled = state.user.role !== 'ADMIN';
     document.getElementById('quality-history').textContent = '';
     document.getElementById('quality-plans').replaceChildren();
@@ -1223,7 +1236,7 @@ async function runParity(heal) {
         }
         payload.keys = state.parityRun.keys;
         payload.previewId = state.parityRun.previewId;
-        if (!confirm('提交 ' + payload.keys.length + ' 条记录的补数申请？需由另一管理员审批，执行时仍须停写。')) return;
+        if (!confirm('直接补数 ' + payload.keys.length + ' 条记录？请确认相关同步任务及外部写入已停止。StarRocks 可能部分提交。')) return;
     }
     const checkButton = document.getElementById('check-parity');
     const healButton = document.getElementById('heal-parity');
@@ -1233,20 +1246,20 @@ async function runParity(heal) {
     state.parityRun = null;
     state.parityReport = null;
     document.getElementById('export-parity').disabled = true;
-    result.textContent = heal ? '正在提交审批…' : '正在对账…';
+    result.textContent = heal ? '正在补数并复核…' : '正在对账…';
     try {
-        const data = await api('/api/tasks/' + encodeURIComponent(task) + (heal ? '/repair-plans' : '/parity'),
-            { method: 'POST', body: JSON.stringify(payload) });
+        const data = await api('/api/tasks/' + encodeURIComponent(task) + (heal ? '/heal' : '/parity'),
+            { method: 'POST', body: JSON.stringify(heal ? {previewId: payload.previewId, keys: payload.keys, confirmQuiesced: true} : payload) });
         if (task !== state.parityTask) return;
         if (heal) {
-            result.textContent = '补数申请已创建：' + data.id + '，等待另一管理员审批。';
+            result.textContent = '补数完成：新增 ' + data.result.inserted + ' 条，更新 ' + data.result.updated + ' 条，校验通过 ' + data.result.verified + ' 条。';
             await loadQuality(false);
             return;
         }
         const repairable = data.keys.filter(row => row.state !== 'TARGET_ONLY' && row.expected);
         const keys = repairable.map(row => row.key);
         state.parityRun = { task, scope: JSON.stringify(payload), keys, previewId: data.previewId };
-        healButton.disabled = keys.length === 0 || !data.previewId;
+        healButton.disabled = state.user.role !== 'ADMIN' || keys.length === 0 || !data.previewId;
         const {previewId, previewExpiresAt, ...report}=data;
         state.parityReport = { task, scope: payload, generatedAt: new Date().toISOString(),
             ...report, keys: data.keys.map(({key, state}) => ({key, state})) };
@@ -1260,6 +1273,9 @@ async function runParity(heal) {
         result.textContent = [`源 ${data.sourceRows} 行 · 目标 ${data.targetRows} 行 · 差异 ${data.differences} 条`,
             `目标缺失 ${data.missingTarget} · 仅目标存在 ${data.targetOnly} · 内容差异 ${data.changed}`,
             data.differences > data.keys.length ? '差异明细达到数量或主键长度预算，仅展示前部分记录。' : '',
+            data.truncationEnabled
+                ? `截断规则：源端 ${data.truncatedSourceRows} 行含超限文本，其中 ${data.matchedAfterTruncation} 行按截断规则一致。`
+                : '',
             data.segmentsTruncated ? '分段详情达到上限；总计仍包含所有扫描行。' : '',
             '运行期间的结果仅供诊断，补数必须停写。', ...details, ...checksums].filter(Boolean).join('\n');
     } catch (error) {
@@ -1305,8 +1321,7 @@ async function loadQuality(loadSettings) {
         const pre=document.createElement('pre');pre.textContent=p.keys.join('\n');
         detail.append(summary,pre);box.append(label,detail);
         if(state.user.role==='ADMIN'){
-            const actions=p.state==='PENDING'&&p.requester.toLowerCase()!==state.user.username.toLowerCase()?['approve','reject']:
-                p.state==='APPROVED'?['execute']:[];
+            const actions = p.state === 'APPROVED' ? ['execute'] : [];
             for(const action of actions){
                 const btn=document.createElement('button');btn.className='btn btn-outline btn-sm';
                 btn.textContent={approve:'批准',reject:'拒绝',execute:'执行补数'}[action];
@@ -1475,6 +1490,7 @@ document.getElementById('ds-type').addEventListener('change', () => onDataSource
 document.getElementById('ds-capture-engine').addEventListener('change',
     () => refreshEndpointFields(!!document.getElementById('ds-id').value));
 document.getElementById('task-source-id').addEventListener('change', () => {
+    updateStarRocksTextOption();
     state.selectedTables.clear();
     state.editingTablePrimaryKeys = {};
     state.tableColumns.clear();
@@ -1483,7 +1499,10 @@ document.getElementById('task-source-id').addEventListener('change', () => {
     refreshMappingTables();
     loadSourceTablesForTask();
 });
-document.getElementById('task-sink-id').addEventListener('change', () => loadSinkDatabasesForTask());
+document.getElementById('task-sink-id').addEventListener('change', () => {
+    updateStarRocksTextOption();
+    loadSinkDatabasesForTask();
+});
 document.getElementById('task-startup-mode').addEventListener('change', toggleSpecificScn);
 document.getElementById('table-search').addEventListener('input', renderTaskTablePicker);
 

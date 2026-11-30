@@ -119,7 +119,7 @@ Linux / macOS：
 
 ```bash
 java -Xmx2g \
-  -cp 'target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar:target/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar:target/runtime-libs/*' \
+  -cp 'target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar:target/runtime-libs/flink-cdc-flink2-compat-3.7.0-2.2.jar:target/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar:target/runtime-libs/*' \
   com.dm8.cdc.app.DamengToStarRocksApp \
   --yaml config/dameng-to-starrocks.yaml \
   --checkpoint-dir data/cli-checkpoints/dameng-to-starrocks

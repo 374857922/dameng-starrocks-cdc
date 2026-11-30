@@ -1,5 +1,7 @@
 package com.dm8.cdc.platform.service;
 
+import com.dm8.cdc.util.Utf8TextLimit;
+
 import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
 import com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig;
 import com.dm8.cdc.sink.jdbc.JdbcDialect;
@@ -36,7 +38,8 @@ public final class ParityService {
     public record Segment(String firstKey, String lastKey, long sourceRows, long targetRows,
             String sourceChecksum, String targetChecksum) {}
     public record Result(long sourceRows, long targetRows, long differences, List<Difference> keys,
-            List<Segment> segments, long missingTarget, long targetOnly, long changed, boolean segmentsTruncated) {}
+            List<Segment> segments, long missingTarget, long targetOnly, long changed, boolean segmentsTruncated,
+            boolean truncationEnabled, long truncatedSourceRows, long matchedAfterTruncation) {}
     public record RepairResult(int inserted, int updated, int unchangedOrMissing, int verified) {}
 
     public List<String> columns(DataSourceConfig source, String name) throws SQLException {
@@ -62,6 +65,7 @@ public final class ParityService {
             long sourceRows = 0;
             long targetRows = 0;
             long failures = 0, missing = 0, extra = 0, changed = 0;
+            long truncatedRows = 0, matchedAfterTruncation = 0;
             boolean truncated = false, differencesTruncated = false;
             int differenceKeyChars = 0, segmentKeyChars = 0;
             for (Row src = left.next(), dst = right.next(); src != null || dst != null;) {
@@ -91,6 +95,10 @@ public final class ParityService {
                         } else differencesTruncated = true;
                     }
                     if (hasSrc) {
+                        if (src.truncated) {
+                            truncatedRows++;
+                            if (!differs) matchedAfterTruncation++;
+                        }
                         srcCount++;
                         srcDigest.update(src.hash);
                         src = left.next();
@@ -110,7 +118,8 @@ public final class ParityService {
                             HexFormat.of().formatHex(srcDigest.digest()), HexFormat.of().formatHex(dstDigest.digest())));
                 } else truncated = true;
             }
-            return new Result(sourceRows, targetRows, failures, differences, segments, missing, extra, changed, truncated);
+            return new Result(sourceRows, targetRows, failures, differences, segments, missing, extra, changed, truncated,
+                    pair.truncateSourceText, truncatedRows, matchedAfterTruncation);
         }
     }
 
@@ -225,7 +234,7 @@ public final class ParityService {
         static String decimal(BigDecimal value) { return value.stripTrailingZeros().toPlainString(); }
     }
 
-    private record Row(Key key, byte[] hash, Object[] values) {}
+    private record Row(Key key, byte[] hash, Object[] values, boolean truncated) {}
 
     private static MessageDigest digest() {
         try {
@@ -292,6 +301,19 @@ public final class ParityService {
         return retain ? value.toString() : null;
     }
 
+    private static Object reconciliationText(MessageDigest field, Reader reader, boolean retain,
+                                              int[] budget, boolean truncate, boolean[] truncatedRow)
+            throws IOException {
+        if (!truncate || reader == null) return textHash(field, reader, retain, budget);
+        var prefix = Utf8TextLimit.prefix(reader, Utf8TextLimit.STARROCKS_MAX_BYTES);
+        truncatedRow[0] |= prefix.truncated();
+        field.update((byte) 1);
+        field.update(prefix.text().getBytes(StandardCharsets.UTF_8));
+        if (!retain) return null;
+        consumeBudget(prefix.text().length(), prefix.text().length() * 2, budget);
+        return prefix.text();
+    }
+
     private static Object binaryHash(MessageDigest md, InputStream in, boolean retain, int[] budget) throws IOException {
         if (in == null) { md.update((byte)0); return null; }
         md.update((byte)2);
@@ -317,11 +339,13 @@ public final class ParityService {
         private final List<KeyKind> keyKinds;
         private final int[] types;
         private final boolean retain;
+        private final boolean truncateText;
 
-        Cursor(PreparedStatement statement, List<KeyKind> keyKinds, boolean retain) throws SQLException {
+        Cursor(PreparedStatement statement, List<KeyKind> keyKinds, boolean retain, boolean truncateText) throws SQLException {
             this.statement = statement;
             this.keyKinds = keyKinds;
             this.retain = retain;
+            this.truncateText = truncateText;
             try {
                 this.rows = statement.executeQuery();
                 var meta = rows.getMetaData();
@@ -349,6 +373,7 @@ public final class ParityService {
             previous = key;
             Object[] values = retain ? new Object[types.length] : null;
             int[] budget = { MAX_REPAIR_ROW };
+            boolean[] truncatedRow = {false};
             var md = digest();
             for (int i=0;i<types.length;i++) {
                 if (i < parts.size()) {
@@ -362,7 +387,7 @@ public final class ParityService {
                     switch (types[i]) {
                         case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR,
                                 Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB -> {
-                            try (var reader = rows.getCharacterStream(i+1)) { value=textHash(field,reader,retain,budget); }
+                            try (var reader = rows.getCharacterStream(i+1)) { value=reconciliationText(field,reader,retain,budget,truncateText,truncatedRow); }
                         }
                         case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> {
                             try (var in=rows.getBinaryStream(i+1)) { value=binaryHash(field,in,retain,budget); }
@@ -370,7 +395,7 @@ public final class ParityService {
                         default -> {
                             value=rows.getObject(i+1);
                             if (value instanceof Clob clob) {
-                                try (var reader=clob.getCharacterStream()) { value=textHash(field,reader,retain,budget); }
+                                try (var reader=clob.getCharacterStream()) { value=reconciliationText(field,reader,retain,budget,truncateText,truncatedRow); }
                                 finally { clob.free(); }
                             } else if (value instanceof Blob blob) {
                                 try (var in=blob.getBinaryStream()) { value=binaryHash(field,in,retain,budget); }
@@ -386,7 +411,7 @@ public final class ParityService {
                 md.update(field.digest());
                 if (retain) values[i]=value;
             }
-            return new Row(key, md.digest(), values);
+            return new Row(key, md.digest(), values, truncatedRow[0]);
         }
 
         @Override public void close() throws SQLException { statement.close(); }
@@ -447,6 +472,7 @@ public final class ParityService {
         private final List<String> targetColumns = new ArrayList<>();
         private final List<KeyKind> keyKinds;
         private final String proofScope;
+        private final boolean truncateSourceText;
         private final String timeColumn;
         private final Timestamp from;
         private final Timestamp to;
@@ -458,6 +484,9 @@ public final class ParityService {
             if ("doris".equalsIgnoreCase(dst.type) || ConnectorTypes.NON_JDBC_SINKS.contains(dst.type)) {
                 throw new IllegalArgumentException("该目标连接器暂不支持数据库对账或补数");
             }
+            String captureType = "kingbase".equalsIgnoreCase(src.type) ? "kingbase-debezium"
+                    : "dameng".equalsIgnoreCase(src.type) && "debezium".equals(src.captureEngine) ? "dameng-debezium" : "";
+            truncateSourceText = PipelineYamlBuilder.truncateStarRocksText(task, captureType, dst.type);
             String table = request.table;
             if (table == null || task.tables == null || !task.tables.contains(table)) {
                 throw new IllegalArgumentException("请选择任务中明确配置的源表");
@@ -512,7 +541,7 @@ public final class ParityService {
                 keyKinds = verifyKey(source, sourceColumns.subList(0, keys.size()));
                 if (!keyKinds.equals(verifyKey(target, targetColumns.subList(0, keys.size()))))
                     throw new IllegalArgumentException("源与目标主键类型不兼容");
-                proofScope = TaskRunnerService.positionFingerprint(task,src,dst) + "|" + table
+                proofScope = TaskRunnerService.positionFingerprint(task,src,dst) + (truncateSourceText ? "|utf8-prefix-v1" : "") + "|" + table
                         + "|" + Objects.toString(request.timeColumn,"") + "|" + Objects.toString(request.from,"")
                         + "|" + Objects.toString(request.to,"") + "|" + sourceColumns + "|" + targetColumns;
                 if (timeColumn != null) {
@@ -649,7 +678,7 @@ public final class ParityService {
                 if(key!=null) for(Object value:key.parts) statement.setObject(param++,value);
                 if(scoped && from!=null) statement.setTimestamp(param++,from);
                 if(scoped && to!=null) statement.setTimestamp(param,to);
-                return new Cursor(statement,keyKinds,retain);
+                return new Cursor(statement,keyKinds,retain,left && truncateSourceText);
             } catch(SQLException|RuntimeException e) {
                 statement.close(); throw e;
             }

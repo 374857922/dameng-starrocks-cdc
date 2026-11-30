@@ -14,5 +14,5 @@ port="${2:-$default_port}"
 data="${3:-$default_data}"
 umask 077
 # JAVA_TOOL_OPTIONS is handled directly by the JVM (heap, TLS trust store, etc).
-exec java -Xmx"${CDC_JVM_HEAP:-2g}" -cp "$jar:$libs/flink-cdc-runtime-3.7.0-2.2.jar:$libs/*" \
+exec java -Xmx"${CDC_JVM_HEAP:-2g}" -cp "$jar:$libs/flink-cdc-flink2-compat-3.7.0-2.2.jar:$libs/flink-cdc-runtime-3.7.0-2.2.jar:$libs/*" \
     com.dm8.cdc.app.DamengToStarRocksApp "$flag" --port "$port" --data-dir "$data"

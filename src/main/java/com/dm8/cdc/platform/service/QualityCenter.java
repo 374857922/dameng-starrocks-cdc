@@ -44,6 +44,7 @@ public final class QualityCenter implements AutoCloseable {
     public record PlanView(String id,String taskId,String requester,String approver,long createdAt,long expiresAt,
                            String state,String table,String timeColumn,String from,String to,List<String> keys,ParityService.RepairResult result){}
     public record PlanInput(String previewId,List<String> keys){}
+    public record DirectRepairInput(String previewId, List<String> keys, boolean confirmQuiesced) {}
     public record ManualPreview(String previewId,long previewExpiresAt,ParityService.Result result){}
     record Preview(String taskId,String actor,String fingerprint,long expiresAt,ParityService.Request request){}
     public record State(List<Schedule> schedules,List<Report> reports,List<Plan> plans){}
@@ -293,8 +294,22 @@ public final class QualityCenter implements AutoCloseable {
         p=transition(p,approved?"APPROVED":"REJECTED",actor,null);replace(p);return view(p);
     }
     public synchronized ParityService.Request claimRepair(String taskId,String id,boolean confirmed){
+        return claimRepair(taskId, id, confirmed, "APPROVED");
+    }
+
+    public record DirectRepairClaim(String planId, ParityService.Request request) {}
+
+    public synchronized DirectRepairClaim claimDirectRepair(String taskId, String actor, DirectRepairInput input) {
+        if (input == null || !input.confirmQuiesced())
+            throw new IllegalArgumentException("请确认已停止相关任务和外部写入");
+        var plan = createFromPreview(taskId, actor, new PlanInput(input.previewId(), input.keys()));
+        return new DirectRepairClaim(plan.id(), claimRepair(taskId, plan.id(), true, "PENDING"));
+    }
+
+    private ParityService.Request claimRepair(String taskId, String id, boolean confirmed, String requiredState) {
         var p=get(taskId,id);
-        if(!confirmed||!"APPROVED".equals(view(p).state))throw new IllegalStateException("补数须已审批且确认停写");
+        if (!confirmed || !requiredState.equals(view(p).state))
+            throw new IllegalStateException("补数记录已失效或未确认停写");
         if(!context(taskId).fingerprint.equals(p.fingerprint))throw new IllegalStateException("任务配置已变化");
         replace(transition(p,"EXECUTING",p.approver,null));
         var r=p.request;return new ParityService.Request(r.table(),r.timeColumn(),r.from(),r.to(),r.keys(),r.expected(),true);

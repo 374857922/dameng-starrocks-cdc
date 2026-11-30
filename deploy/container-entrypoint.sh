@@ -11,5 +11,5 @@ cd /var/lib/datasyncpilot
 if [ ! -w . ]; then echo 'State volume is not writable by UID 10001' >&2; exit 1; fi
 export CDC_DLQ_DIR=/var/lib/datasyncpilot/dlq
 base=/opt/datasyncpilot/target
-exec java "-Xmx${CDC_JVM_HEAP:-2g}" -cp "$base/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar:$base/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar:$base/runtime-libs/*" \
+exec java "-Xmx${CDC_JVM_HEAP:-2g}" -cp "$base/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar:$base/runtime-libs/flink-cdc-flink2-compat-3.7.0-2.2.jar:$base/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar:$base/runtime-libs/*" \
   com.dm8.cdc.app.DamengToStarRocksApp "$flag" --port "$port" --data-dir /var/lib/datasyncpilot

@@ -20,5 +20,5 @@ if not exist "target\runtime-libs" (
   echo Deploy the complete Maven-built runtime bundle first.
   exit /b 1
 )
-java -Xmx%CDC_JVM_HEAP% -cp "target\flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar;target\runtime-libs\flink-cdc-runtime-3.7.0-2.2.jar;target\runtime-libs\*" com.dm8.cdc.app.DamengToStarRocksApp %FLAG% --port "%PORT%" --data-dir "%DATA%"
+java -Xmx%CDC_JVM_HEAP% -cp "target\flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar;target\runtime-libs\flink-cdc-flink2-compat-3.7.0-2.2.jar;target\runtime-libs\flink-cdc-runtime-3.7.0-2.2.jar;target\runtime-libs\*" com.dm8.cdc.app.DamengToStarRocksApp %FLAG% --port "%PORT%" --data-dir "%DATA%"
 exit /b %errorlevel%

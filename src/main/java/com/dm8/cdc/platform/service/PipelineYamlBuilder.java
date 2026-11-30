@@ -26,6 +26,15 @@ import java.util.regex.Pattern;
  * </ul>
  */
 public final class PipelineYamlBuilder {
+    private static boolean supportsStarRocksTextLimit(String sourceConnector, String sinkType) {
+        return "starrocks".equalsIgnoreCase(sinkType)
+                && Set.of("dameng-debezium", "kingbase-debezium").contains(sourceConnector);
+    }
+
+    static boolean truncateStarRocksText(PlatformModels.SyncTaskConfig task, String sourceConnector, String sinkType) {
+        return supportsStarRocksTextLimit(sourceConnector, sinkType)
+                && !Boolean.FALSE.equals(task.truncateOversizedStarRocksText);
+    }
 
     private PipelineYamlBuilder() {
     }
@@ -195,9 +204,12 @@ public final class PipelineYamlBuilder {
             default:
                 break;
         }
-        if ("starrocks".equals(sinkType) && Set.of("dameng-debezium", "kingbase-debezium").contains(sourceConnector)) {
+        if (supportsStarRocksTextLimit(sourceConnector, sinkType)) {
             // StarRocks auto-created STRING columns are VARCHAR(1048576) bytes; fail with table/column/key instead.
-            sb.append("  debezium.string-max-bytes: 1048576\n");
+            sb.append("  debezium.string-max-bytes: ").append(com.dm8.cdc.util.Utf8TextLimit.STARROCKS_MAX_BYTES).append("\n");
+            if (truncateStarRocksText(task, sourceConnector, sinkType)) {
+                sb.append("  debezium.truncate-oversized-strings: true\n");
+            }
         }
 
         // -------- SINK --------

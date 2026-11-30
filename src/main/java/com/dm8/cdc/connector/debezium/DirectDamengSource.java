@@ -38,6 +38,7 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
     private final CaptureWorker worker;
     private final String identity;
     private final long stringMaxBytes;
+    private final boolean truncateOversizedStrings;
 
     /** Settings that name the capture target; a checkpoint is valid only for the same values. */
     private static final List<String> TARGET_SETTINGS = List.of("capture.connector", "name",
@@ -45,16 +46,17 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             "slot.name", "plugin.name");
 
     DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, CaptureWorker worker) {
-        this(settings, schemas, worker, 0);
+        this(settings, schemas, worker, 0, false);
     }
 
     DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, CaptureWorker worker,
-                       long stringMaxBytes) {
+                       long stringMaxBytes, boolean truncateOversizedStrings) {
         if (stringMaxBytes < 0) throw new IllegalArgumentException("debezium.string-max-bytes must not be negative");
         this.settings = Map.copyOf(settings);
         this.schemas = Map.copyOf(schemas);
         this.worker = worker;
         this.stringMaxBytes = stringMaxBytes;
+        this.truncateOversizedStrings = truncateOversizedStrings;
         // Identity = connector + connection target + captured tables. Column structure is not part of
         // it: the checkpointed projection state and Debezium history carry it, so comments or DDL do
         // not invalidate a restored checkpoint.
@@ -73,10 +75,10 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
     /** A fresh projection from the catalog schemas, or the one checkpointed with the position. */
     DamengDebeziumProjection newProjection(String state) {
         boolean kingbase = "kingbase".equals(settings.get("capture.connector"));
-        if (state == null) return new DamengDebeziumProjection(schemas, kingbase, stringMaxBytes);
+        if (state == null) return new DamengDebeziumProjection(schemas, kingbase, stringMaxBytes, truncateOversizedStrings);
         DamengDebeziumProjection projection;
         try {
-            projection = DamengDebeziumProjection.restore(state, kingbase, stringMaxBytes);
+            projection = DamengDebeziumProjection.restore(state, kingbase, stringMaxBytes, truncateOversizedStrings);
         } catch (IOException e) {
             throw new IllegalStateException("Cannot restore DM8 Debezium projection state from checkpoint", e);
         }

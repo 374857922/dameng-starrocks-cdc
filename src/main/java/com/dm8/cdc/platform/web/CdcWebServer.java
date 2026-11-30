@@ -638,44 +638,56 @@ public class CdcWebServer {
                     if ("approve".equals(parts[3]) || "reject".equals(parts[3])) {
                         sendJson(ex, 200, quality.approve(taskId,planId,session.username,"approve".equals(parts[3])));return;
                     }
-                    if ("execute".equals(parts[3])) {
-                        Map<String,Boolean> body=readJson(ex,new TypeReference<>() {});
-                        if (!paritySlots.tryAcquire()) { sendJson(ex,429,Map.of("error","对账繁忙"));return; }
-                        try {
-                            Object result;
-                            synchronized(taskRunnerService) {
-                                var task=requireTask(taskId);
-                                if(task.postgresFencing)throw new IllegalStateException("Fenced task repair requires dedicated fenced repair transaction; currently disabled");
-                                var source=requireDataSource(task.sourceId);
-                                var sink=requireDataSource(task.sinkId);
-                                for(var candidate:store.listTasks()) {
-                                    var candidateSink=store.findDataSource(candidate.sinkId);
-                                    var candidateSource=store.findDataSource(candidate.sourceId);
-                                    if(!task.sinkId.equals(candidate.sinkId)&&!task.sourceId.equals(candidate.sourceId)
-                                            &&!sameDatabaseEndpoint(sink,candidateSink)&&!sameDatabaseEndpoint(source,candidateSink)
-                                            &&!sameDatabaseEndpoint(sink,candidateSource))continue;
-                                    String status=String.valueOf(taskRunnerService.getRuntimeStatus(candidate.id).get("status"));
-                                    if(TaskRunnerService.isActive(status))throw new IllegalStateException("请先停止相关同步作业");
-                                }
-                                var request=quality.claimRepair(taskId,planId,body!=null&&Boolean.TRUE.equals(body.get("confirmQuiesced")));
-                                ParityService.RepairResult repaired;
-                                try {
-                                    if(store.findTask(taskId)!=task||store.findDataSource(task.sourceId)!=source
-                                            ||store.findDataSource(task.sinkId)!=sink)
-                                        throw new IllegalStateException("任务或数据源配置已变化");
-                                    repaired=parity.repair(source,sink,task,request);
-                                }catch(Exception e) {
-                                    quality.finishRepair(taskId,planId,null);
-                                    throw new IllegalStateException("补数未确认完成，禁止重复执行该计划；请重新对账检查目标数据",e);
-                                }
-                                result=quality.finishRepair(taskId,planId,repaired);
-                            }
-                            sendJson(ex,200,result);return;
-                        }finally{paritySlots.release();}
-                    }
                 }
-                if (parts.length == 2 && "heal".equals(parts[1]) && "POST".equals(method)) {
-                    sendJson(ex, 409, Map.of("error","直接补数已禁用，请使用审批计划")); return;
+                boolean directRepair = parts.length == 2 && "heal".equals(parts[1]) && "POST".equals(method);
+                boolean legacyRepair = parts.length == 4 && "repair-plans".equals(parts[1])
+                        && "execute".equals(parts[3]) && "POST".equals(method);
+                if (directRepair || legacyRepair) {
+                    requireAdmin(session);
+                    var directInput = directRepair ? readJson(ex, QualityCenter.DirectRepairInput.class) : null;
+                    Map<String,Boolean> body = directRepair ? null : readJson(ex, new TypeReference<>() {});
+                    if (!paritySlots.tryAcquire()) { sendJson(ex,429,Map.of("error","对账繁忙"));return; }
+                    try {
+                        Object result;
+                        synchronized(taskRunnerService) {
+                            var task=requireTask(taskId);
+                            if(task.postgresFencing)throw new IllegalStateException("Fenced task repair requires dedicated fenced repair transaction; currently disabled");
+                            var source=requireDataSource(task.sourceId);
+                            var sink=requireDataSource(task.sinkId);
+                            for(var candidate:store.listTasks()) {
+                                var candidateSink=store.findDataSource(candidate.sinkId);
+                                var candidateSource=store.findDataSource(candidate.sourceId);
+                                if(!task.sinkId.equals(candidate.sinkId)&&!task.sourceId.equals(candidate.sourceId)
+                                        &&!sameDatabaseEndpoint(sink,candidateSink)&&!sameDatabaseEndpoint(source,candidateSink)
+                                        &&!sameDatabaseEndpoint(sink,candidateSource))continue;
+                                String status=String.valueOf(taskRunnerService.getRuntimeStatus(candidate.id).get("status"));
+                                if(TaskRunnerService.isActive(status))throw new IllegalStateException("请先停止相关同步作业");
+                            }
+                            String planId;
+                            ParityService.Request request;
+                            if (directRepair) {
+                                var claim = quality.claimDirectRepair(taskId, session.username, directInput);
+                                planId = claim.planId();
+                                request = claim.request();
+                            } else {
+                                planId = parts[2];
+                                request = quality.claimRepair(taskId, planId,
+                                        body != null && Boolean.TRUE.equals(body.get("confirmQuiesced")));
+                            }
+                            ParityService.RepairResult repaired;
+                            try {
+                                if(store.findTask(taskId)!=task||store.findDataSource(task.sourceId)!=source
+                                        ||store.findDataSource(task.sinkId)!=sink)
+                                    throw new IllegalStateException("任务或数据源配置已变化");
+                                repaired=parity.repair(source,sink,task,request);
+                            }catch(Exception e) {
+                                quality.finishRepair(taskId,planId,null);
+                                throw new IllegalStateException("补数未确认完成，禁止重复执行该计划；请重新对账检查目标数据",e);
+                            }
+                            result=quality.finishRepair(taskId,planId,repaired);
+                        }
+                        sendJson(ex,200,result);return;
+                    }finally{paritySlots.release();}
                 }
                 if (parts.length == 2 && "parity".equals(parts[1]) && "POST".equals(method)) {
                     var request=readJson(ex,ParityService.Request.class);

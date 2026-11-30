@@ -47,6 +47,10 @@ jobs:
           python3 deploy/package-runtime.py
           unzip -q target/dist/datasyncpilot-runtime.zip -d target/docker-context
           python3 deploy/prepare-image-variant.py target/docker-context/datasyncpilot target/docker-core
+      - name: Verify core connector linkage before building images
+        run: |
+          libs=target/docker-core/target/runtime-libs
+          java -cp "target/docker-core/target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar:$libs/flink-cdc-flink2-compat-3.7.0-2.2.jar:$libs/flink-cdc-runtime-3.7.0-2.2.jar:$libs/*" deploy/CoreRuntimeProbe.java
       - name: Resolve image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - uses: docker/login-action@v3

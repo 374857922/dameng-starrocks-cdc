@@ -35,3 +35,5 @@ bash deploy/verify-release-bundle.sh /path/to/staged-runtime > /path/to/release.
 独立进程冒烟补测通过。使用当前已打包的 JAR、临时数据目录和本机端口分别启动 Master 与 Worker。停止并重启 Master 时，原 Worker 健康接口持续可用。停止并重启 Worker 时，原 Master 健康接口持续可用，Worker 使用原数据目录和节点 ID 恢复健康响应。该轮未运行 CDC 作业，验证范围为进程生命周期与健康接口。测试进程及临时目录已清理。
 
 随后补测双 Worker 的认证、重启和隔离冒烟，通过。使用本地 PostgreSQL → 内网 StarRocks 独立临时库完成端到端回归，1,003 行快照约 13.6 秒并通过内容校验。增量和回滚验证通过，强杀采集 JVM 后从 checkpoint 2 恢复并完成 checkpoint 4，测试临时库及复制槽已清理。这次未单独切断 Stream Load 网络，也未在独立 Worker 上挂载 CDC 作业重启。告警投递按本轮范围跳过。
+
+精简版运行包回归补测：裁剪对应的 Flink SPI 注册，并在启动类路径中优先加载 Flink 2 兼容层，避免 MongoDB 内嵌 API 抢占 StarRocks 写入器所需的接口。使用本地 PostgreSQL 和 DM8 容器与内网 StarRocks 的独立临时库分别运行同一端到端用例。两条链路各 1,003 行快照通过内容校验，耗时约 14.7 秒和 16.5 秒。增量、事务回滚、强杀 JVM、离线变更及恢复后对账全部通过，PostgreSQL 从 checkpoint 3 恢复到 4，DM8 从 checkpoint 4 恢复到 7。测试完成后清理临时库、fixture 及 PostgreSQL 测试复制槽。该轮未覆盖其他源端的实库链路或千万行规模。

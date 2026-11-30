@@ -11,12 +11,12 @@ The read-only check uses two ordered JDBC cursors, merges canonical keys and has
 
 ## Repair safety
 
-Check first. The returned difference entries include a content/configuration proof for source-present rows. A repair request must include `keys`, `expected` (key to proof), and `confirmQuiesced: true` along with exactly the same scope. Admin only; all external writers and relevant jobs must be stopped by the operator. The server preflights all entries then rechecks each immediately before write. Proofs are content guards, not signed approval tokens. Target-only entries are never removed. JDBC target writes run in one transaction and each row is read back before commit; StarRocks writes one row at a time and may partially commit on error. On any failure, rerun a full comparison. There is no automatic rollback for external writers, no distributed lock and no cross-database atomic commit.
+Check first. The returned difference entries include a content/configuration proof for source-present rows. The direct repair API accepts `previewId`, selected `keys`, and `confirmQuiesced: true`. The server uses its own preview scope and expected hashes. Admin only; all external writers and relevant jobs must be stopped by the operator. The server preflights all entries then rechecks each immediately before write. Proofs are content guards, not signed approval tokens. Target-only entries are never removed. JDBC target writes run in one transaction and each row is read back before commit; StarRocks writes one row at a time and may partially commit on error. On any failure, rerun a full comparison. There is no automatic rollback for external writers, no distributed lock and no cross-database atomic commit.
 
 Repair materializes one row at a time (4 MiB binary or 4M UTF-16 code units per field, 16 MiB aggregate text/binary budget). Oversize repair fails rather than truncates. The result includes inserted/updated/verified counts. For critical deployments, perform independent backup and verification before resuming sync.
 
 ## Remaining gates
 
-Test DM8/Kingbase/StarRocks collation, LOB drivers, physical PK metadata and write conversion in licensed environments. Add durable report history, expiring signed/owned preview plans, approval roles, scheduled incremental comparison, metrics/alerts, external writer coordination and timestamp/SCN-aligned consistency boundaries. No automatic target-only deletion.
+Test DM8/Kingbase/StarRocks collation, LOB drivers, physical PK metadata and write conversion in licensed environments. Add durable report history, scheduled incremental comparison, metrics/alerts, external writer coordination and timestamp/SCN-aligned consistency boundaries. No automatic target-only deletion.
 
-V0.3.1 API update: direct `/heal` is disabled. Use the server-issued manual preview ID and approved repair plan described in [QUALITY_CENTER.md](QUALITY_CENTER.md); internal ParityService still performs the content checks and read-back verification.
+Administrators can execute direct repair from a fresh manual preview. See [QUALITY_CENTER.md](QUALITY_CENTER.md) for the request and execution history.

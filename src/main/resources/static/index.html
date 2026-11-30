@@ -609,6 +609,7 @@
                         自动演进</label>
                     <label class="inline-check"><input type="checkbox" id="task-ignore-drop-col" checked> 安全演进：自动拦截
                         DROP COLUMN（防单源删列影响汇聚表）</label>
+                    <label class="inline-check"><input type="checkbox" id="task-truncate-starrocks-text"> 达梦或金仓 → StarRocks：截断超过 1 MiB 的非主键文本（目标正文会缩短）</label>
                     <label class="inline-check"><input type="checkbox" id="task-auto-create-table" checked> JDBC 目标自动建表（目标库已预建分区表建议取消）</label>
                     <label class="inline-check"><input type="checkbox" id="task-lower-case" checked> 目标表名自动转为小写</label>
                 </div>
@@ -650,13 +651,13 @@
                 <pre class="code-box" id="quality-history"></pre>
             </details>
             <details open>
-                <summary>补数审批计划（申请与审批需不同账号）</summary>
+                <summary>补数执行记录</summary>
                 <div id="quality-plans"></div>
             </details>
             <div class="modal-footer">
                 <button class="btn btn-outline" data-action="export-parity" id="export-parity" disabled>导出对账报告</button>
                 <button class="btn btn-outline" data-action="check-parity" id="check-parity">开始对账</button>
-                <button class="btn btn-primary" data-action="heal-parity" id="heal-parity" disabled>申请补数</button>
+                <button class="btn btn-primary" data-action="heal-parity" id="heal-parity" disabled>直接补数</button>
             </div>
         </div>
     </div>

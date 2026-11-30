@@ -48,6 +48,7 @@ public final class PlatformModels {
         public Map<String, String> customMappings = new LinkedHashMap<>();
         public Map<String, Map<String, String>> tableColumns = new LinkedHashMap<>();
         public boolean dlqEnabled;
+        public Boolean truncateOversizedStarRocksText; // null uses the route default
         public boolean postgresFencing; // opt-in managed PostgreSQL lease, fixed schema only
         public boolean allowKeyless; // explicit opt-in; duplicates and broad deletes are possible
         public String startupMode = "initial"; // initial, latest-offset, specific-offset

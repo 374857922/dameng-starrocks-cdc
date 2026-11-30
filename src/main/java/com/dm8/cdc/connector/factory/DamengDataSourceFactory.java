@@ -57,6 +57,7 @@ public class DamengDataSourceFactory implements DataSourceFactory {
         optional.add(DamengDataSourceOptions.SCHEMA_CHANGE_ENABLED);
         optional.add(DamengDataSourceOptions.SERVER_TIME_ZONE);
         optional.add(DamengDataSourceOptions.DEBEZIUM_STRING_MAX_BYTES);
+        optional.add(DamengDataSourceOptions.DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS);
         return optional;
     }
 

@@ -114,6 +114,12 @@ public final class DamengDataSourceOptions {
                         .defaultValue("Asia/Shanghai")
                         .withDescription("Session time zone of the Dameng 8 server.");
 
+        public static final ConfigOption<Boolean> DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS = ConfigOptions
+                        .key("debezium.truncate-oversized-strings")
+                        .booleanType()
+                        .defaultValue(false)
+                        .withDescription("Explicitly truncate oversized non-key text values at a UTF-8 boundary.");
+
         public static final ConfigOption<Long> DEBEZIUM_STRING_MAX_BYTES = ConfigOptions
                         .key("debezium.string-max-bytes")
                         .longType()

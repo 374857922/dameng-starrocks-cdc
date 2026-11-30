@@ -269,7 +269,8 @@ class DomesticCdcRecoveryIT {
         assertTrue(Files.isRegularFile(jar) && Files.isRegularFile(runtime), "Run the packaged verify lifecycle");
         String javaExecutable = Path.of(System.getProperty("java.home"), "bin",
                 System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win") ? "java.exe" : "java").toString();
-        String cp = String.join(File.pathSeparator, jar.toString(), runtime.toString(), libs.resolve("*").toString());
+        String cp = String.join(File.pathSeparator, jar.toString(), libs.resolve("flink-cdc-flink2-compat-3.7.0-2.2.jar").toString(),
+                runtime.toString(), libs.resolve("*").toString());
         writePrivate(log, "");
         var builder = new ProcessBuilder(javaExecutable, "-Xmx2g", "-Dfile.encoding=UTF-8", "-cp", cp, "com.dm8.cdc.app.DamengToStarRocksApp",
                 "--yaml", yaml.toString(), "--checkpoint-dir", checkpoints.toString());

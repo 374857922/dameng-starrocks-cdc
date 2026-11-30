@@ -17,6 +17,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static com.dm8.cdc.connector.config.DamengDataSourceOptions.DEBEZIUM_STRING_MAX_BYTES;
+import static com.dm8.cdc.connector.config.DamengDataSourceOptions.DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS;
 import static com.dm8.cdc.kingbase.KingbaseDataSourceOptions.*;
 
 public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
@@ -27,6 +28,7 @@ public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
     @Override public Set<ConfigOption<?>> optionalOptions() {
         Set<ConfigOption<?>> options = new HashSet<>(KingbaseMetadataAccessor.optionalOptions());
         options.add(DEBEZIUM_STRING_MAX_BYTES);
+        options.add(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS);
         return options;
     }
 
@@ -82,7 +84,7 @@ public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
         settings.put("table.include.list", schemas.keySet().stream()
                 .map(table -> Pattern.quote(table.getSchemaName() + "." + table.getTableName()))
                 .collect(Collectors.joining(",")));
-        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes);
+        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes, config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS));
         return new DataSource() {
             @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
             @Override public MetadataAccessor getMetadataAccessor() { return metadata; }

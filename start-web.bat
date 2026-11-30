@@ -14,4 +14,4 @@ if not exist "target\runtime-libs" (
     if errorlevel 1 exit /b 1
 )
 echo [INFO] 启动 DataSyncPilot 多源异构实时数据同步平台 (http://localhost:%PORT%)...
-java -Xmx2g -cp "target\flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar;target\runtime-libs\flink-cdc-runtime-3.7.0-2.2.jar;target\runtime-libs\*" com.dm8.cdc.app.DamengToStarRocksApp --web --port %PORT%
+java -Xmx2g -cp "target\flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar;target\runtime-libs\flink-cdc-flink2-compat-3.7.0-2.2.jar;target\runtime-libs\flink-cdc-runtime-3.7.0-2.2.jar;target\runtime-libs\*" com.dm8.cdc.app.DamengToStarRocksApp --web --port %PORT%

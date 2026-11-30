@@ -84,7 +84,7 @@ class QualityCenterTest {
         var clock=new MutableClock();
         try(var q=center(store,clock)){
             var result=new ParityService.Result(1,0,1,List.of(new ParityService.Difference("1","MISSING_TARGET","a".repeat(64))),
-                    List.of(),1,0,0,false);
+                    List.of(),1,0,0,false,false,0,0);
             var preview=q.rememberPreview(q.context(task.id),"operator",request(),result);
             var input=new QualityCenter.PlanInput(preview.previewId(),List.of("1"));
             assertThrows(IllegalStateException.class,()->q.createFromPreview(task.id,"other",input));
