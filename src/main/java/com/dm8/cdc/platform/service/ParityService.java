@@ -15,6 +15,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.*;
 import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 public final class ParityService {
@@ -694,7 +695,16 @@ public final class ParityService {
                 statement.setQueryTimeout(120);
                 int index = 1;
                 for (Row row : rows) {
-                    for (Object value : row.values) statement.setObject(index++, value);
+                    for (Object value : row.values) {
+                        // Connector/J can omit fractional seconds when the destination uses the MySQL protocol.
+                        if ("starrocks".equals(target.type) && value instanceof Timestamp timestamp) {
+                            statement.setString(index++, starRocksDateTime(timestamp.toLocalDateTime()));
+                        } else if ("starrocks".equals(target.type) && value instanceof LocalDateTime timestamp) {
+                            statement.setString(index++, starRocksDateTime(timestamp));
+                        } else {
+                            statement.setObject(index++, value);
+                        }
+                    }
                 }
                 statement.executeUpdate();
             }
@@ -713,6 +723,10 @@ public final class ParityService {
                 for(Object value:row.key.parts) statement.setObject(param++,value);
                 if(statement.executeUpdate()!=1) throw new SQLException("目标记录已发生并发变化");
             }
+        }
+
+        private static String starRocksDateTime(LocalDateTime timestamp) {
+            return timestamp.format(DateTimeFormatter.ISO_LOCAL_DATE_TIME).replace('T', ' ');
         }
 
         private static String columnSql(Table table, List<String> columns) {

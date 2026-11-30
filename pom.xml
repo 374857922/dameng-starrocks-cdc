@@ -585,6 +585,11 @@
                         </goals>
                         <configuration>
                             <target>
+                                <!-- Keep TIMESTAMP fractions in the Stream Load payload. -->
+                                <exec executable="${java.home}/bin/java" failonerror="true">
+                                    <arg file="${project.basedir}/deploy/PreserveStarRocksMicros.java"/>
+                                    <arg file="${project.build.directory}/runtime-libs/flink-cdc-pipeline-connector-starrocks-${flink-cdc.version}.jar"/>
+                                </exec>
                                 <macrodef name="strip-jackson">
                                     <attribute name="jar"/>
                                     <sequential>
