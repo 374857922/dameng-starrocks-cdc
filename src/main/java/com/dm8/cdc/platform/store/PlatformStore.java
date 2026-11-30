@@ -224,6 +224,7 @@ public class PlatformStore {
             copy.uri = ds.uri;
             copy.databaseName = ds.databaseName;
             copy.serverTimeZone = ds.serverTimeZone;
+            copy.jdbcParameters = ds.jdbcParameters == null ? Map.of() : Map.copyOf(ds.jdbcParameters);
             copy.username = ds.username;
             copy.password = crypto.encrypt(ds.password);
             copy.description = ds.description;
@@ -278,6 +279,32 @@ public class PlatformStore {
      * such a task reports the deprecation. {@code deprecatedDataSources} counts them.
      */
     public synchronized Map<String, Integer> importConfig(ConfigBackup backup) {
+        return importConfig(backup, false);
+    }
+
+    public record ImportItem(String name, String type, boolean duplicateName, boolean needsPassword,
+                             boolean needsVendorPlugin) {}
+    public record ImportPreview(List<ImportItem> dataSources, List<ImportItem> tasks) {}
+
+    public synchronized ImportPreview previewImport(ConfigBackup backup) {
+        importConfig(mapper.convertValue(backup, ConfigBackup.class), true);
+        var sourceNames = new HashSet<String>();
+        state.dataSources.forEach(source -> sourceNames.add(importName(source.name)));
+        var taskNames = new HashSet<String>();
+        state.tasks.forEach(task -> taskNames.add(importName(task.name)));
+        return new ImportPreview(
+                backup.dataSources().stream().map(source -> new ImportItem(source.name, source.type,
+                        !sourceNames.add(importName(source.name)), true,
+                        "kingbase".equalsIgnoreCase(source.type) || "dameng".equalsIgnoreCase(source.type))).toList(),
+                backup.tasks().stream().map(task -> new ImportItem(task.name, "task",
+                        !taskNames.add(importName(task.name)), false, false)).toList());
+    }
+
+    private static String importName(String name) {
+        return java.util.Objects.toString(name, "").strip().toLowerCase(java.util.Locale.ROOT);
+    }
+
+    private Map<String, Integer> importConfig(ConfigBackup backup, boolean preview) {
         if (backup == null || backup.version() != 1 || backup.dataSources() == null || backup.tasks() == null) {
             throw new IllegalArgumentException("不支持的配置备份格式");
         }
@@ -322,6 +349,8 @@ public class PlatformStore {
                     ? null : PipelineYamlBuilder.buildYaml(source, sink, task, true);
             importedTasks.add(task);
         }
+        if (preview) return Map.of("dataSources", ids.size(), "tasks", importedTasks.size(),
+                "deprecatedDataSources", deprecated);
         var previous = state;
         var next = new PlatformModels.PlatformState();
         next.users = previous.users;

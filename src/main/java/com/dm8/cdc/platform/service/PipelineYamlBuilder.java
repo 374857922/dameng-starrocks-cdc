@@ -239,7 +239,7 @@ public final class PipelineYamlBuilder {
             String loadUrl = isBlank(sink.loadUrl) ? (sink.host + ":8040") : sink.loadUrl.trim();
             sb.append("  type: starrocks\n");
             sb.append("  name: ").append(yamlScalar(sink.name != null ? sink.name : "StarRocks Sink")).append("\n");
-            sb.append("  jdbc-url: ").append(yamlScalar("jdbc:mysql://" + sink.host + ":" + sink.port)).append("\n");
+            sb.append("  jdbc-url: ").append(yamlScalar(JdbcConnectionOptions.merge(sink, "jdbc:mysql://" + sink.host + ":" + sink.port))).append("\n");
             sb.append("  load-url: ").append(yamlScalar(loadUrl)).append("\n");
             sb.append("  username: ").append(yamlScalar(sink.username)).append("\n");
             sb.append("  password: ").append(yamlScalar(sinkPass)).append("\n");

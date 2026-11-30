@@ -200,7 +200,12 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             var frame = session.poll();
             if (frame == null) return InputStatus.NOTHING_AVAILABLE;
             if (frame instanceof DirectCaptureProtocol.Change change) {
-                for (Event event : projection.convert(change)) output.collect(event);
+                for (Event event : projection.convert(change)) {
+                    output.collect(event);
+                    if (event instanceof org.apache.flink.cdc.common.event.DataChangeEvent data) {
+                        progress.record(data.tableId().identifier());
+                    }
+                }
             } else if (frame instanceof DirectCaptureProtocol.Phase phase) {
                 progress.phase(phase.phase());
             }

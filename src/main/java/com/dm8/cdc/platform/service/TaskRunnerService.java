@@ -123,6 +123,9 @@ public class TaskRunnerService {
         public volatile JobStatus flinkStatus;
         public volatile long startedAt;
         public volatile String errorMessage;
+        public volatile String failureStage;
+        public Long restoredCheckpointId;
+        public Long restoredCheckpointTime;
         public volatile JobClient jobClient;
         public volatile boolean launcherFinished;
         public boolean embedded=true;
@@ -339,6 +342,10 @@ public class TaskRunnerService {
         if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,"PENDING");
         RunningTask rt = new RunningTask(taskId);
         rt.embedded=remote==null;
+        resume.ifPresent(checkpoint -> {
+            rt.restoredCheckpointId = checkpoint.id();
+            rt.restoredCheckpointTime = checkpoint.completedAt();
+        });
         rt.requestedParallelism=task.parallelism;
         if(task.postgresFencing){
             rt.lease=PostgresLeaseSession.open(sink,taskId,()->{
@@ -416,6 +423,7 @@ public class TaskRunnerService {
                             } else {
                                 rt.status = "FAILED";
                                 rt.errorMessage = rootCauseMessage(e);
+                                rt.failureStage = "LAUNCH";
                                 rt.appendLog("[ERROR] 启动失败: " + rt.errorMessage);
                             }
                         }
@@ -461,6 +469,7 @@ public class TaskRunnerService {
             rt.flinkStatus = JobStatus.FAILED;
             rt.status = "FAILED";
             rt.errorMessage = rootCauseMessage(error);
+            rt.failureStage = "EXECUTION";
             rt.appendLog("[ERROR] 作业异常终止: " + rt.errorMessage);
             LOG.error("Task {} failed", taskName, error);
         }
@@ -665,6 +674,7 @@ public class TaskRunnerService {
         m.put("loadUrl", ds.loadUrl);
         m.put("uri", ds.uri);
         m.put("databaseName", ds.databaseName);
+        if (ds.jdbcParameters != null && !ds.jdbcParameters.isEmpty()) m.put("jdbcParameters", JdbcConnectionOptions.normalized(ds));
         String zone=DiagnosticService.serverTimeZone(ds);
         if(!"Asia/Shanghai".equals(zone))m.put("serverTimeZone",zone);
         return m;
@@ -793,6 +803,10 @@ public class TaskRunnerService {
         m.put("flinkStatus", rt.flinkStatus == null ? null : rt.flinkStatus.name());
         m.put("capturePhase", capture == null ? null : capture.phase().name());
         m.put("captureCheckpointId", capture == null ? null : capture.lastCheckpointId());
+        m.put("captureCounters", CaptureProgress.countersForJob(rt.flinkJobId));
+        m.put("failureStage", rt.failureStage);
+        m.put("restoredCheckpointId", rt.restoredCheckpointId);
+        m.put("restoredCheckpointTime", rt.restoredCheckpointTime);
         m.put("status", rt.status);
         m.put("flinkJobId", rt.flinkJobId);
         m.put("startedAt", rt.startedAt);

@@ -92,6 +92,13 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
         // The vendor default URL treats database.dbname as a DM schema.
         settings.put("database.url", "jdbc:dm://" + config.get(HOSTNAME) + ":" + config.get(PORT));
         settings.put("snapshot.mode", mode);
+        if (config.contains(SNAPSHOT_FETCH_SIZE)) {
+            int fetchSize = config.get(SNAPSHOT_FETCH_SIZE);
+            if (fetchSize < 1 || fetchSize > 50_000) {
+                throw new IllegalArgumentException("DM8 snapshot.fetch-size 必须为 1–50000");
+            }
+            settings.put("snapshot.fetch.size", String.valueOf(fetchSize));
+        }
         settings.put("table.include.list", schemas.keySet().stream().map(LocalDamengDebeziumAdapter::capturePattern).collect(Collectors.joining(",")));
         settings.put("database.history.store.only.captured.tables.ddl", "true");
         var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes, config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS));

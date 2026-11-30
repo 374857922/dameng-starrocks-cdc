@@ -268,6 +268,12 @@ public class CdcWebServer {
                 }
                 return;
             }
+            if ("/api/config/backup/preview".equals(path) && "POST".equals(method)) {
+                requireAdmin(session);
+                sendJson(ex, 200, store.previewImport(mapper.readValue(readBoundedBody(ex, 16 * MAX_BODY_BYTES),
+                        PlatformStore.ConfigBackup.class)));
+                return;
+            }
             if ("/api/config/backup".equals(path)) {
                 requireAdmin(session);
                 if ("GET".equals(method)) {
@@ -447,6 +453,12 @@ public class CdcWebServer {
                     });
                     diagnosticService.createTargetNamespace(ds, body.get("database"));
                     sendJson(ex, 200, Map.of("ok", true));
+                    return;
+                }
+                if (parts.length == 2 && "preview-tables".equals(parts[1]) && "GET".equals(method)) {
+                    var ds = requireDataSource(dsId);
+                    var query = parseQuery(ex.getRequestURI().getRawQuery());
+                    sendJson(ex, 200, diagnosticService.listPreviewTargetTables(ds, query.get("database")));
                     return;
                 }
                 if (parts.length == 2 && "preview".equals(parts[1]) && "GET".equals(method)) {
@@ -827,6 +839,15 @@ public class CdcWebServer {
         PlatformModels.DataSourceConfig sink = store.findDataSource(t.sinkId);
         map.put("sourceName", src != null ? src.name : t.sourceId);
         map.put("sinkName", sink != null ? sink.name : t.sinkId);
+        Map<String, String> targetTables = new LinkedHashMap<>();
+        if (sink != null && t.tables != null) {
+            for (String table : t.tables) {
+                if (table != null && !table.isBlank()) {
+                    targetTables.put(table, PipelineYamlBuilder.resolveTargetTable(t, sink.type, table));
+                }
+            }
+        }
+        map.put("targetTables", targetTables);
         return map;
     }
 
@@ -842,6 +863,7 @@ public class CdcWebServer {
         m.put("uri", ds.uri);
         m.put("databaseName", ds.databaseName);
         m.put("serverTimeZone", DiagnosticService.serverTimeZone(ds));
+        m.put("jdbcParameters", ds.jdbcParameters == null ? Map.of() : ds.jdbcParameters);
         m.put("username", ds.username);
         m.put("password", ds.password != null && !ds.password.isEmpty() ? "******" : "");
         m.put("description", ds.description);

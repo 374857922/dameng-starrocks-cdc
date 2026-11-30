@@ -122,20 +122,22 @@ public class DiagnosticService {
             case "maxcompute":
                 return checkServiceEndpoints(ds, type);
             case "dameng":
-                return checkDameng(ds.host, ds.port, ds.username, ds.password);
+                return checkDameng(ds.host, ds.port, ds.username, ds.password, buildJdbcUrl(ds));
             case "starrocks":
-                return checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password);
+                return checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password, buildJdbcUrl(ds));
             case "mariadb":
             case "mysql":
-                return checkMySql(ds.host, ds.port, ds.databaseName, ds.username, ds.password, serverTimeZone(ds));
+                return checkMySql(ds.host, ds.port, ds.databaseName, ds.username, ds.password, serverTimeZone(ds), buildJdbcUrl(ds));
             case "postgres":
             case "postgresql":
                 return checkPgCompatible("postgres", "PostgreSQL", ds.host, ds.port,
-                        ds.databaseName==null||ds.databaseName.isBlank()?"postgres":ds.databaseName, ds.username, ds.password,serverTimeZone(ds));
+                        ds.databaseName==null||ds.databaseName.isBlank()?"postgres":ds.databaseName, ds.username, ds.password,serverTimeZone(ds), buildJdbcUrl(ds));
             case "sqlserver":
-                return checkSqlServer(ds.host, ds.port, ds.databaseName, ds.username, ds.password);
+                return checkSqlServer(ds.host, ds.port, ds.databaseName, ds.username, ds.password, buildJdbcUrl(ds));
             case "kingbase":
-                return checkKingbase(ds.host, ds.port, ds.databaseName, ds.username, ds.password);
+                return checkPgCompatible("kingbase", "人大金仓 KingbaseES", ds.host, ds.port,
+                        ds.databaseName == null || ds.databaseName.isBlank() ? "test" : ds.databaseName,
+                        ds.username, ds.password, serverTimeZone(ds), buildJdbcUrl(ds));
             default:
                 DiagnosticReport r = new DiagnosticReport();
                 r.type = type;
@@ -336,6 +338,7 @@ public class DiagnosticService {
         if (ds == null) {
             throw new IllegalArgumentException("数据源配置不能为空");
         }
+        JdbcConnectionOptions.normalized(ds);
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         boolean uriSink = ConnectorTypes.URI_SINKS.contains(type);
         if (!uriSink || (ds.host != null && !ds.host.isBlank())) {
@@ -437,6 +440,10 @@ public class DiagnosticService {
     }
     public static String buildJdbcUrl(PlatformModels.DataSourceConfig ds) {
         validateDataSourceConfig(ds);
+        return JdbcConnectionOptions.merge(ds, baseJdbcUrl(ds));
+    }
+
+    private static String baseJdbcUrl(PlatformModels.DataSourceConfig ds) {
         String host = ds.host.trim();
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         String db = ds.databaseName == null ? "" : ds.databaseName.trim();
@@ -490,9 +497,12 @@ public class DiagnosticService {
     // -------------------------------------------------------------------------
 
     public DiagnosticReport checkDameng(String host, int port, String username, String password) {
+        return checkDameng(host, port, username, password, String.format("jdbc:dm://%s:%d", host, port));
+    }
+
+    private DiagnosticReport checkDameng(String host, int port, String username, String password, String jdbcUrl) {
         DiagnosticReport report = new DiagnosticReport();
         report.type = "dameng";
-        String jdbcUrl = String.format("jdbc:dm://%s:%d", host, port);
 
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password)) {
             report.ok = true;
@@ -648,12 +658,12 @@ public class DiagnosticService {
 
     public DiagnosticReport checkMySql(
             String host, int port, String dbName, String username, String password) {
-        return checkMySql(host,port,dbName,username,password,"Asia/Shanghai");
+        return checkMySql(host,port,dbName,username,password,"Asia/Shanghai",null);
     }
-    private DiagnosticReport checkMySql(String host,int port,String dbName,String username,String password,String zone){
+    private DiagnosticReport checkMySql(String host,int port,String dbName,String username,String password,String zone,String configuredUrl){
         DiagnosticReport report = new DiagnosticReport();
         report.type = "mysql";
-        String jdbcUrl = String.format(
+        String jdbcUrl = configuredUrl != null ? configuredUrl : String.format(
                 "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=%s",
                 host, port, dbName == null ? "" : dbName.trim(),jdbcZone(zone));
 
@@ -769,12 +779,12 @@ public class DiagnosticService {
 
     private DiagnosticReport checkPgCompatible(
             String type, String displayName, String host, int port, String dbName, String username, String password) {
-        return checkPgCompatible(type,displayName,host,port,dbName,username,password,"Asia/Shanghai");
+        return checkPgCompatible(type,displayName,host,port,dbName,username,password,"Asia/Shanghai",null);
     }
-    private DiagnosticReport checkPgCompatible(String type,String displayName,String host,int port,String dbName,String username,String password,String zone){
+    private DiagnosticReport checkPgCompatible(String type,String displayName,String host,int port,String dbName,String username,String password,String zone,String configuredUrl){
         DiagnosticReport report = new DiagnosticReport();
         report.type = type;
-        String jdbcUrl = "kingbase".equals(type)
+        String jdbcUrl = configuredUrl != null ? configuredUrl : "kingbase".equals(type)
                 ? String.format("jdbc:kingbase8://%s:%d/%s", host, port, dbName)
                 : String.format("jdbc:postgresql://%s:%d/%s", host, port, dbName);
 
@@ -868,14 +878,18 @@ public class DiagnosticService {
 
     public DiagnosticReport checkSqlServer(
             String host, int port, String dbName, String username, String password) {
-        DiagnosticReport report = new DiagnosticReport();
-        report.type = "sqlserver";
         PlatformModels.DataSourceConfig tmp = new PlatformModels.DataSourceConfig();
         tmp.type = "sqlserver";
         tmp.host = host;
         tmp.port = port;
         tmp.databaseName = dbName;
-        String jdbcUrl = buildJdbcUrl(tmp);
+        return checkSqlServer(host, port, dbName, username, password, buildJdbcUrl(tmp));
+    }
+
+    private DiagnosticReport checkSqlServer(String host, int port, String dbName, String username, String password,
+                                            String jdbcUrl) {
+        DiagnosticReport report = new DiagnosticReport();
+        report.type = "sqlserver";
 
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
                 Statement st = conn.createStatement()) {
@@ -959,11 +973,15 @@ public class DiagnosticService {
 
     public DiagnosticReport checkStarRocks(
             String host, int queryPort, String loadUrl, String username, String password) {
+        return checkStarRocks(host, queryPort, loadUrl, username, password, String.format(
+                "jdbc:mysql://%s:%d/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai",
+                host, queryPort));
+    }
+
+    private DiagnosticReport checkStarRocks(String host, int queryPort, String loadUrl, String username,
+                                            String password, String jdbcUrl) {
         DiagnosticReport report = new DiagnosticReport();
         report.type = "starrocks";
-        String jdbcUrl = String.format(
-                "jdbc:mysql://%s:%d/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai",
-                host, queryPort);
 
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
                 Statement st = conn.createStatement()) {
@@ -1114,7 +1132,7 @@ public class DiagnosticService {
             case "oracle":
                 return listOracleStyleTables(buildJdbcUrl(ds), ds.username, ds.password);
             case "dameng":
-                return listDamengTables(ds.host, ds.port, ds.username, ds.password);
+                return listOracleStyleTables(buildJdbcUrl(ds), ds.username, ds.password);
             case "db2":
                 return listDb2Tables(ds);
             case "vitess":
@@ -1394,7 +1412,7 @@ public class DiagnosticService {
                     "recommendedReplicationNum", 1);
         }
         if ("starrocks".equals(type)) {
-            DiagnosticReport r = checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password);
+            DiagnosticReport r = checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password, buildJdbcUrl(ds));
             @SuppressWarnings("unchecked")
             List<String> dbs = (List<String>) r.extra.getOrDefault("databases", List.of());
             list.addAll(dbs);
@@ -1475,6 +1493,30 @@ public class DiagnosticService {
      * Unified live target table preview across StarRocks, MySQL, PG, Kingbase, DM8,
      * SQL Server.
      */
+    public List<String> listPreviewTargetTables(PlatformModels.DataSourceConfig ds, String namespace)
+            throws SQLException {
+        if (namespace == null || !namespace.matches("[A-Za-z0-9_]+")) {
+            throw new IllegalArgumentException("非法目标库或 Schema 名");
+        }
+        String type = ds.type == null ? "" : ds.type.strip().toLowerCase(Locale.ROOT);
+        boolean catalogNamespace = java.util.Set.of("starrocks", "mysql", "mariadb", "tidb", "oceanbase", "doris")
+                .contains(type);
+        var names = new java.util.TreeSet<String>();
+        try (Connection conn = DriverManager.getConnection(buildJdbcUrl(ds), ds.username, ds.password);
+             ResultSet tables = conn.getMetaData().getTables(
+                     catalogNamespace ? namespace : conn.getCatalog(), catalogNamespace ? null : namespace,
+                     "%", new String[]{"TABLE", "BASE TABLE"})) {
+            while (tables.next()) {
+                String owner = tables.getString(catalogNamespace ? "TABLE_CAT" : "TABLE_SCHEM");
+                String table = tables.getString("TABLE_NAME");
+                if (namespace.equals(owner) && table != null && table.matches("[A-Za-z0-9_]+")) {
+                    names.add(table);
+                }
+            }
+        }
+        return List.copyOf(names);
+    }
+
     public Map<String, Object> previewTargetTable(
             PlatformModels.DataSourceConfig ds, String namespace, String table) throws SQLException {
         if (namespace == null || !namespace.matches("[A-Za-z0-9_]+")

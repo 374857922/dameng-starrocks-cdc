@@ -30,6 +30,7 @@ public final class PlatformModels {
         public String uri; // Lakehouse warehouse path or MaxCompute endpoint
         public String databaseName; // DM8 database name (default DAMENG)
         public String serverTimeZone = "Asia/Shanghai";
+        public Map<String, String> jdbcParameters = new LinkedHashMap<>();
         public String username;
         public String password;
         public String description;

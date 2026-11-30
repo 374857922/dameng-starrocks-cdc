@@ -7,3 +7,5 @@
 - 写入前持久化执行记录 `EXECUTING`，通过回读校验后标记 `COMPLETED`。失败或重启中断标记 `UNKNOWN`，需要重新对账。只插入缺失行或更新差异行。StarRocks 多行补数可能部分提交。
 - `GET/PUT quality-schedule` 用于查询和设置计划，`GET quality-reports` 查询历史报告，`GET repair-plans` 查看补数执行记录。旧审批 API 保留供已有计划继续处理。管理员权限和操作审计继续生效。备份 `quality.json` 时注意执行记录里的主键可能属于敏感数据。
 - Remaining: durable detailed report artifacts and scheduled alert delivery, true log-based incremental reconciliation, distributed leases, independent multi-DB snapshot, actual licensed DB validation. This release is not an automatically self-healing data quality system.
+
+手动对账可为单列数值主键指定半开区间 `[下界, 上界)`，两端使用同一范围，也可与业务时间范围组合。源表或范围变化后需重新对账。管理员按差异类型筛选并勾选要修复的主键，服务端从当前预览还原范围和凭据，并逐条回读验证。联合主键和字符串主键仍可全表或按时间对账。

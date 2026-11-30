@@ -30,7 +30,16 @@ public final class ParityService {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     public record Request(String table, String timeColumn, String from, String to, List<String> keys,
-            Map<String, String> expected, boolean confirmQuiesced) {
+            Map<String, String> expected, boolean confirmQuiesced, String keyFrom, String keyTo) {
+        public Request(String table, String timeColumn, String from, String to, List<String> keys,
+                       Map<String, String> expected, boolean confirmQuiesced) {
+            this(table, timeColumn, from, to, keys, expected, confirmQuiesced, null, null);
+        }
+
+        Request withRepair(List<String> keys, Map<String, String> expected, boolean confirmed) {
+            return new Request(table, timeColumn, from, to, keys, expected, confirmed, keyFrom, keyTo);
+        }
+
         public Request(String table, String timeColumn, String from, String to, List<String> keys) {
             this(table, timeColumn, from, to, keys, null, false);
         }
@@ -477,6 +486,8 @@ public final class ParityService {
         private final String timeColumn;
         private final Timestamp from;
         private final Timestamp to;
+        private final BigDecimal keyFrom;
+        private final BigDecimal keyTo;
 
         Tables(DataSourceConfig src, DataSourceConfig dst, SyncTaskConfig task, Request request) throws SQLException {
             if (ConnectorTypes.PARITY_UNSUPPORTED_SOURCES.contains(src.type) || ConnectorTypes.isTiDbCdc(src)) {
@@ -542,9 +553,18 @@ public final class ParityService {
                 keyKinds = verifyKey(source, sourceColumns.subList(0, keys.size()));
                 if (!keyKinds.equals(verifyKey(target, targetColumns.subList(0, keys.size()))))
                     throw new IllegalArgumentException("源与目标主键类型不兼容");
+                keyFrom = numericBoundary(request.keyFrom);
+                keyTo = numericBoundary(request.keyTo);
+                if ((keyFrom != null || keyTo != null) && !keyKinds.equals(List.of(KeyKind.NUMBER))) {
+                    throw new IllegalArgumentException("主键范围仅支持单列数值主键");
+                }
+                if (keyFrom != null && keyTo != null && keyFrom.compareTo(keyTo) >= 0) {
+                    throw new IllegalArgumentException("主键上界必须大于下界");
+                }
                 proofScope = TaskRunnerService.positionFingerprint(task,src,dst) + (truncateSourceText ? "|utf8-prefix-v1" : "") + "|" + table
                         + "|" + Objects.toString(request.timeColumn,"") + "|" + Objects.toString(request.from,"")
-                        + "|" + Objects.toString(request.to,"") + "|" + sourceColumns + "|" + targetColumns;
+                        + "|" + Objects.toString(request.to,"") + "|" + sourceColumns + "|" + targetColumns
+                        + (keyFrom == null && keyTo == null ? "" : "|" + keyFrom + "|" + keyTo);
                 if (timeColumn != null) {
                     findColumn(sourceColumns, timeColumn);
                 }
@@ -604,6 +624,15 @@ public final class ParityService {
             return matches.get(0);
         }
 
+        private static BigDecimal numericBoundary(String value) {
+            if (value == null || value.isBlank()) return null;
+            String trimmed = value.strip();
+            if (!trimmed.matches("-?[0-9]{1,38}(\\.[0-9]{1,38})?")) {
+                throw new IllegalArgumentException("主键边界须为普通十进制数");
+            }
+            return new BigDecimal(trimmed).stripTrailingZeros();
+        }
+
         String proof(Key key, Row src, Row dst) throws SQLException {
             var md=digest();
             md.update(fieldHash(proofScope));
@@ -649,6 +678,8 @@ public final class ParityService {
             if (sqlServerLock) sql += " WITH (UPDLOCK, HOLDLOCK)";
             List<String> conditions=new ArrayList<>();
             if(key!=null) for(String col:pk) conditions.add(table.quote(col)+" = ?");
+            if (keyFrom != null) conditions.add(table.quote(pk.get(0)) + " >= ?");
+            if (keyTo != null) conditions.add(table.quote(pk.get(0)) + " < ?");
             boolean scoped=timeColumn!=null && (key==null || left);
             if(scoped) {
                 String timeSql=table.quote(columns.get(sourceColumns.indexOf(findColumn(sourceColumns,timeColumn))));
@@ -677,6 +708,8 @@ public final class ParityService {
                 }
                 int param=1;
                 if(key!=null) for(Object value:key.parts) statement.setObject(param++,value);
+                if (keyFrom != null) statement.setBigDecimal(param++, keyFrom);
+                if (keyTo != null) statement.setBigDecimal(param++, keyTo);
                 if(scoped && from!=null) statement.setTimestamp(param++,from);
                 if(scoped && to!=null) statement.setTimestamp(param,to);
                 return new Cursor(statement,keyKinds,retain,left && truncateSourceText);

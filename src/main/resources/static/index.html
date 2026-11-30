@@ -193,20 +193,34 @@
 
             <!-- Tab 2: 数据源与 CDC 体检 -->
             <section id="tab-datasources" class="tab-panel hidden">
-                <div class="toolbar">
-                    <div class="toolbar-info">支持配置达梦8、MySQL、PostgreSQL、SQL Server、人大金仓 KingbaseES（均可作为源库或目标库）以及
-                        StarRocks，一键执行 CDC/Binlog 参数体检。</div>
-                    <div class="toolbar-btns">
-                        <button class="btn btn-primary" data-action="open-ds-modal">+ 新增数据源</button>
+                <div class="list-toolbar">
+                    <div class="list-filters">
+                        <input id="datasources-search" type="search" aria-label="搜索数据源" placeholder="搜索名称、地址或数据库类型">
                     </div>
+                    <button class="btn btn-primary" data-action="open-ds-modal">+ 新增数据源</button>
                 </div>
+                <p id="datasources-count" class="list-count" role="status"></p>
                 <div id="datasources-grid" class="ds-grid"></div>
             </section>
 
             <!-- Tab 3: 同步任务配置 -->
             <section id="tab-tasks" class="tab-panel hidden">
-                <div class="toolbar">
-                    <div class="toolbar-info">动态勾选不同数据源与表，自动建表、全量+增量同步、Schema 演进与标准 YAML 导出。</div>
+                <div class="list-toolbar">
+                    <div class="list-filters">
+                        <input id="tasks-search" type="search" aria-label="搜索同步任务" placeholder="搜索任务、源库、目标库或表名">
+                        <select id="tasks-status-filter" aria-label="任务状态">
+                            <option value="">全部状态</option>
+                            <option value="RUNNING">运行中</option>
+                            <option value="STARTING">启动中</option>
+                            <option value="RESTARTING">恢复中</option>
+                            <option value="FAILING">故障处理中</option>
+                            <option value="STOPPING">停止中</option>
+                            <option value="STOPPED">已停止</option>
+                            <option value="FAILED">失败</option>
+                            <option value="FINISHED">已完成</option>
+                            <option value="UNKNOWN">状态未知</option>
+                        </select>
+                    </div>
                     <button class="btn btn-primary" data-action="open-task-modal">+ 新建同步任务</button>
                 </div>
                 <details class="card">
@@ -215,6 +229,7 @@
                     <button class="btn btn-outline btn-sm" data-action="reload-workers">重载可信节点配置（管理员）</button>
                     <div id="workers-status" class="code-box">未刷新</div>
                 </details>
+                <p id="tasks-count" class="list-count" role="status"></p>
                 <div id="tasks-list" class="tasks-list"></div>
             </section>
 
@@ -248,10 +263,10 @@
                             </div>
                             <div class="form-group">
                                 <label>目标表名</label>
-                                <input type="text" id="verify-table" placeholder="如 dm8_dm_prod_order">
+                                <select id="verify-table" disabled><option value="">请先选择目标库</option></select>
                             </div>
                         </div>
-                        <button class="btn btn-primary btn-sm" data-action="run-verify">查询目标表最新数据</button>
+                        <button class="btn btn-primary btn-sm" data-action="run-verify" id="verify-query" disabled>查询目标表数据</button>
                         <div id="verify-summary" class="verify-summary"></div>
                         <div class="table-wrap">
                             <table id="verify-result-table" class="data-table"></table>
@@ -309,17 +324,19 @@
                             <input type="password" id="new-user-pwd" placeholder="初始密码(>=12位)" required minlength="12">
                             <button type="submit" class="btn btn-secondary btn-sm">添加用户</button>
                         </form>
-                        <table class="data-table" id="users-table">
-                            <thead>
-                                <tr>
-                                    <th>用户名</th>
-                                    <th>显示名</th>
-                                    <th>角色</th>
-                                    <th>操作</th>
-                                </tr>
-                            </thead>
-                            <tbody></tbody>
-                        </table>
+                        <div class="table-wrap">
+                            <table class="data-table" id="users-table">
+                                <thead>
+                                    <tr>
+                                        <th>用户名</th>
+                                        <th>显示名</th>
+                                        <th>角色</th>
+                                        <th>操作</th>
+                                    </tr>
+                                </thead>
+                                <tbody></tbody>
+                            </table>
+                        </div>
                     </div>
                 </div>
             </section>
@@ -396,6 +413,12 @@
                     <label for="ds-timezone">数据库时区（如 Asia/Shanghai、UTC、Europe/Berlin）</label>
                     <input type="text" id="ds-timezone" value="Asia/Shanghai" maxlength="100" required>
                 </div>
+                <details class="config-panel" id="ds-jdbc-group">
+                    <summary>JDBC 连接参数</summary>
+                    <label for="ds-jdbc-parameters">每行填写一个 参数名=值</label>
+                    <textarea id="ds-jdbc-parameters" rows="4" maxlength="4096" spellcheck="false"></textarea>
+                    <small id="ds-jdbc-hint"></small>
+                </details>
                 <div class="form-group hidden" id="ds-uri-group">
                     <label id="ds-uri-label" for="ds-uri">仓库路径</label>
                     <input type="text" id="ds-uri" placeholder="hdfs://namenode:8020/warehouse 或 /data/warehouse">
@@ -445,26 +468,27 @@
                 <h3 id="task-modal-title">新建实时同步任务</h3>
                 <button class="close-btn" data-action="close-modal" data-modal="task-modal">×</button>
             </div>
-            <form id="task-form">
+            <form id="task-form" class="task-config">
                 <input type="hidden" id="task-id">
-                <div class="form-row">
+                <h4 class="task-section-title">连接与任务</h4>
+                <div class="form-row task-fields">
                     <div class="form-group">
                         <label>任务名称</label>
                         <input type="text" id="task-name" required placeholder="如：核心业务表实时同步任务">
                     </div>
                     <div class="form-group">
-                        <label>源库 (DM8 / MySQL / PG / SQL Server / 金仓)</label>
+                        <label>源数据源</label>
                         <select id="task-source-id" required></select>
                     </div>
                     <div class="form-group">
-                        <label>目标库 (StarRocks / 任意关系型库)</label>
+                        <label>目标数据源</label>
                         <select id="task-sink-id" required></select>
                     </div>
                 </div>
 
                 <div class="section-box">
                     <div class="section-box-header">
-                        <span>📋 动态选择同步表（点击加载源库表结构与主键信息）</span>
+                        <span>同步表</span>
                         <div>
                             <input type="text" id="table-search" placeholder="搜索 Schema/表名..." class="input-sm">
                             <button type="button" class="btn btn-outline btn-sm"
@@ -493,7 +517,7 @@
                         <input type="text" id="task-prefix" placeholder="如 ods_ 或 dm8_">
                     </div>
                     <div class="form-group">
-                        <label>启动模式 (scan.startup.mode)</label>
+                        <label>启动模式</label>
                         <select id="task-startup-mode">
                             <option value="initial">initial (全量历史快照 + 实时增量)</option>
                             <option value="latest-offset">latest-offset (仅捕获最新增量)</option>
@@ -501,59 +525,13 @@
                         </select>
                     </div>
                     <div class="form-group hidden" id="task-scn-group">
-                        <label>起始 SCN / LSN</label>
+                        <label>达梦起始 SCN</label>
                         <input type="number" id="task-specific-scn" placeholder="如 1434500">
                     </div>
                 </div>
 
-                <div class="form-row">
-                    <div class="form-group">
-                        <label>人大金仓日志轮询间隔 (ms)</label>
-                        <input type="number" id="task-poll-ms" value="1000" min="200">
-                    </div>
-                    <div class="form-group">
-                        <label>Stream Load / JDBC 刷写间隔 (ms)</label>
-                        <input type="number" id="task-flush-ms" value="2000" min="500">
-                    </div>
-                    <div class="form-group">
-                        <label>大表快照分片大小 (行/片，0=不分片)</label>
-                        <input type="number" id="task-chunk-size" value="100000" min="0">
-                    </div>
-                    <div class="form-group">
-                        <label>快照分片限速休眠 (ms，防打满目标库)</label>
-                        <input type="number" id="task-chunk-sleep-ms" value="0" min="0">
-                    </div>
-                    <div class="form-group">
-                        <label>JDBC 批量提交条数 (推荐 1000~2000)</label>
-                        <input type="number" id="task-sink-batch-size" value="1000" min="1" max="100000">
-                    </div>
-                    <div class="form-group">
-                        <label>JDBC 批缓冲上限 (MiB)</label>
-                        <input type="number" id="task-sink-batch-mib" value="8" min="1" max="64">
-                    </div>
-                    <div class="form-group">
-                        <label>JDBC 单事件上限 (MiB)</label>
-                        <input type="number" id="task-sink-event-mib" value="32" min="1" max="64">
-                    </div>
-                    <div class="form-group">
-                        <label>StarRocks 副本数 (replication_num)</label>
-                        <input type="number" id="task-replica" value="1" min="1" max="3">
-                    </div>
-                    <div class="form-group">
-                        <label>StarRocks 建表 Bucket 数（仅新表）</label>
-                        <input type="number" id="task-starrocks-buckets" value="4" min="1" max="128">
-                    </div>
-                    <div class="form-group">
-                        <label>远程计算集群地址 host:port (留空使用内置引擎；仅管理员可设置)</label>
-                        <input type="text" id="task-remote-flink" placeholder="如 127.0.0.1:8081" title="远程集群的检查点与恢复不由控制台托管">
-                    </div>
-                    <div class="form-group">
-                        <label>独立 Worker 执行节点（与远程 Flink 二选一）</label>
-                        <select id="task-worker-node"><option value="">控制台内置</option><option value="AUTO">自动选择 Worker</option></select>
-                        <small id="task-worker-hint">节点首次分配后固定检查点归属，不自动跨节点迁移。</small>
-                    </div>
-                </div>
-
+                <details class="config-panel">
+                    <summary>字段映射与路由</summary>
                 <div class="section-box">
                     <div class="section-box-header">
                         <span>✨ 多源汇聚：来源标识注入 / 字段改写规则</span>
@@ -601,18 +579,74 @@
                     <button type="button" class="btn btn-outline btn-sm" data-action="clear-mapping-columns">恢复默认投影</button>
                     <div id="mapping-columns"></div>
                 </div>
+                </details>
+
+                <details class="config-panel">
+                    <summary>写入与表结构策略</summary>
                 <div class="checkbox-row">
-                    <label class="inline-check"><input type="checkbox" id="task-dlq"> JDBC 行异常保存死信并停止任务</label>
-                    <label class="inline-check"><input type="checkbox" id="task-postgres-fence"> PostgreSQL 事务写入隔离（管理员；预建表、关闭 DDL、并行度 1）</label>
-                    <label class="inline-check"><input type="checkbox" id="task-allow-keyless"> 允许 JDBC 无主键表（可能重复写入或扩大删除范围）</label>
+                    <label class="inline-check hidden" data-task-scope="jdbc"><input type="checkbox" id="task-dlq"> JDBC 行异常保存死信并停止任务</label>
+                    <label class="inline-check hidden" data-task-scope="postgres"><input type="checkbox" id="task-postgres-fence"> PostgreSQL 事务写入隔离（管理员；预建表、关闭 DDL、并行度 1）</label>
+                    <label class="inline-check hidden" data-task-scope="jdbc"><input type="checkbox" id="task-allow-keyless"> 允许 JDBC 无主键表（可能重复写入或扩大删除范围）</label>
                     <label class="inline-check"><input type="checkbox" id="task-schema-evolve" checked> 开启 DDL Schema
                         自动演进</label>
-                    <label class="inline-check"><input type="checkbox" id="task-ignore-drop-col" checked> 安全演进：自动拦截
+                    <label class="inline-check hidden" data-task-scope="jdbc"><input type="checkbox" id="task-ignore-drop-col" checked> 安全演进：自动拦截
                         DROP COLUMN（防单源删列影响汇聚表）</label>
-                    <label class="inline-check"><input type="checkbox" id="task-truncate-starrocks-text"> 达梦或金仓 → StarRocks：截断超过 1 MiB 的非主键文本（目标正文会缩短）</label>
-                    <label class="inline-check"><input type="checkbox" id="task-auto-create-table" checked> JDBC 目标自动建表（目标库已预建分区表建议取消）</label>
+                    <label class="inline-check hidden" data-task-scope="text"><input type="checkbox" id="task-truncate-starrocks-text"> 达梦或金仓 → StarRocks：截断超过 1 MiB 的非主键文本（目标正文会缩短）</label>
+                    <label class="inline-check hidden" data-task-scope="jdbc"><input type="checkbox" id="task-auto-create-table" checked> JDBC 目标自动建表（目标库已预建分区表建议取消）</label>
                     <label class="inline-check"><input type="checkbox" id="task-lower-case" checked> 目标表名自动转为小写</label>
                 </div>
+                </details>
+
+                <details class="config-panel">
+                    <summary>性能与执行节点</summary>
+                <div class="form-row task-fields">
+                    <div class="form-group hidden" data-task-scope="kingbase">
+                        <label>人大金仓日志轮询间隔 (ms)</label>
+                        <input type="number" id="task-poll-ms" value="1000" min="200">
+                    </div>
+                    <div class="form-group hidden" data-task-scope="flush">
+                        <label>Stream Load / JDBC 刷写间隔 (ms)</label>
+                        <input type="number" id="task-flush-ms" value="2000" min="500">
+                    </div>
+                    <div class="form-group hidden" data-task-scope="dameng">
+                        <label>大表快照分片大小 (行/片，0=不分片)</label>
+                        <input type="number" id="task-chunk-size" value="100000" min="0">
+                    </div>
+                    <div class="form-group hidden" data-task-scope="dameng">
+                        <label>快照分片限速休眠 (ms，防打满目标库)</label>
+                        <input type="number" id="task-chunk-sleep-ms" value="0" min="0">
+                    </div>
+                    <div class="form-group hidden" data-task-scope="jdbc">
+                        <label>JDBC 批量提交条数 (推荐 1000~2000)</label>
+                        <input type="number" id="task-sink-batch-size" value="1000" min="1" max="100000">
+                    </div>
+                    <div class="form-group hidden" data-task-scope="jdbc">
+                        <label>JDBC 批缓冲上限 (MiB)</label>
+                        <input type="number" id="task-sink-batch-mib" value="8" min="1" max="64">
+                    </div>
+                    <div class="form-group hidden" data-task-scope="jdbc">
+                        <label>JDBC 单事件上限 (MiB)</label>
+                        <input type="number" id="task-sink-event-mib" value="32" min="1" max="64">
+                    </div>
+                    <div class="form-group hidden" data-task-scope="replica">
+                        <label>StarRocks 副本数 (replication_num)</label>
+                        <input type="number" id="task-replica" value="1" min="1" max="3">
+                    </div>
+                    <div class="form-group hidden" data-task-scope="starrocks">
+                        <label>StarRocks 建表 Bucket 数（仅新表）</label>
+                        <input type="number" id="task-starrocks-buckets" value="4" min="1" max="128">
+                    </div>
+                    <div class="form-group">
+                        <label>远程计算集群地址 host:port (留空使用内置引擎；仅管理员可设置)</label>
+                        <input type="text" id="task-remote-flink" placeholder="如 127.0.0.1:8081" title="远程集群的检查点与恢复不由控制台托管">
+                    </div>
+                    <div class="form-group">
+                        <label>独立 Worker 执行节点（与远程 Flink 二选一）</label>
+                        <select id="task-worker-node"><option value="">控制台内置</option><option value="AUTO">自动选择 Worker</option></select>
+                        <small id="task-worker-hint">节点首次分配后固定检查点归属，不自动跨节点迁移。</small>
+                    </div>
+                </div>
+                </details>
 
                 <div class="modal-footer">
                     <button type="button" class="btn btn-outline" data-action="preview-yaml">📄 预览管道 YAML 配置</button>
@@ -629,16 +663,35 @@
                 <button class="close-btn" data-action="close-modal" data-modal="parity-modal">×</button>
             </div>
             <div class="form-row">
-                <label>源表 <select id="parity-table"></select></label>
-                <label>时间字段 <input id="parity-time-column" type="text" placeholder="可选，源字段名"></label>
+                <label class="form-group">源表 <select id="parity-table"></select></label>
+                <label class="form-group">对应目标表 <input id="parity-target-table" readonly></label>
             </div>
             <div class="form-row">
+                <label>时间字段 <input id="parity-time-column" type="text" placeholder="可选，源字段名"></label>
                 <label>开始（含） <input id="parity-from" type="datetime-local"></label>
                 <label>结束（不含） <input id="parity-to" type="datetime-local"></label>
             </div>
+            <div class="form-row">
+                <label>主键下界（含） <input id="parity-key-from" type="text" maxlength="80" placeholder="可选，单列数值主键"></label>
+                <label>主键上界（不含） <input id="parity-key-to" type="text" maxlength="80" placeholder="可选，单列数值主键"></label>
+            </div>
+            <div class="hidden" id="parity-difference-picker">
+                <div class="form-row">
+                    <label>筛选差异 <select id="parity-difference-filter">
+                        <option value="">全部</option><option value="MISSING_TARGET">目标缺失</option>
+                        <option value="DIFFERENT">内容差异</option><option value="TARGET_ONLY">仅目标存在</option>
+                    </select></label>
+                    <button type="button" class="btn btn-outline btn-sm" data-action="select-repair-visible">勾选本组可补数行</button>
+                </div>
+                <div id="parity-difference-list" class="table-picker"></div>
+            </div>
             <p>支持数值、字符串和联合主键；每 10,000 个主键生成校验和。大字段流式读取。运行中对账可能反映同步延迟。补数必须停写并重新验证预览。</p>
-            <pre class="code-box" id="parity-result" aria-live="polite"></pre>
-            <details>
+            <div id="parity-result" class="parity-summary" role="status"></div>
+            <details class="config-panel hidden" id="parity-details">
+                <summary>差异主键与分段校验和</summary>
+                <pre class="code-box" id="parity-detail-content"></pre>
+            </details>
+            <details class="config-panel">
                 <summary>定时对账与历史报告</summary>
                 <div class="form-row">
                     <label>间隔（分钟）<input id="quality-interval" type="number" min="15" max="10080" value="60"></label>
@@ -650,7 +703,7 @@
                 <button class="btn btn-outline" data-action="quality-refresh">刷新历史与计划</button>
                 <pre class="code-box" id="quality-history"></pre>
             </details>
-            <details open>
+            <details class="config-panel">
                 <summary>补数执行记录</summary>
                 <div id="quality-plans"></div>
             </details>
@@ -663,6 +716,14 @@
     </div>
 
     <!-- 弹窗4: YAML / 任务日志预览 -->
+    <div id="import-preview-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header"><h3>配置导入预览</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="import-preview-modal">×</button></div>
+            <pre class="code-box" id="import-preview-content"></pre>
+            <div class="modal-footer"><button id="import-preview-confirm" class="btn btn-primary">导入为新配置</button></div>
+        </div>
+    </div>
     <div id="text-modal" class="modal hidden">
         <div class="modal-box modal-lg">
             <div class="modal-header">

@@ -146,8 +146,7 @@ public final class QualityCenter implements AutoCloseable {
         previews.values().removeIf(p->p.expiresAt<=now);
         while(previews.size()>=MAX_PREVIEWS)previews.remove(previews.keySet().iterator().next());
         String id=UUID.randomUUID().toString();
-        var request=new ParityService.Request(scope.table(),scope.timeColumn(),scope.from(),scope.to(),
-            List.copyOf(expected.keySet()),Map.copyOf(expected),false);
+        var request=scope.withRepair(List.copyOf(expected.keySet()), Map.copyOf(expected), false);
         previews.put(id,new Preview(c.task.id,actor,c.fingerprint,now+PREVIEW_TTL,request));
         return new ManualPreview(id,now+PREVIEW_TTL,result);
     }
@@ -164,8 +163,7 @@ public final class QualityCenter implements AutoCloseable {
             if(proof==null||expected.putIfAbsent(key,proof)!=null)throw new IllegalArgumentException("主键不在服务端预览或重复");
         }
         var scope=preview.request;
-        var plan=createPlan(taskId,actor,new ParityService.Request(scope.table(),scope.timeColumn(),scope.from(),scope.to(),
-                List.copyOf(expected.keySet()),Map.copyOf(expected),false));
+        var plan=createPlan(taskId,actor,scope.withRepair(List.copyOf(expected.keySet()), Map.copyOf(expected), false));
         previews.remove(input.previewId);
         return plan;
     }
@@ -264,8 +262,7 @@ public final class QualityCenter implements AutoCloseable {
             if(index<0)throw new IllegalStateException("审批计划容量已满，请稍后再试");
             plans.remove(index);
         }
-        var frozen=new ParityService.Request(request.table(),request.timeColumn(),request.from(),request.to(),
-            List.copyOf(keys),Map.copyOf(request.expected()),false);
+        var frozen=request.withRepair(List.copyOf(keys), Map.copyOf(request.expected()), false);
         var p=new Plan(UUID.randomUUID().toString(),taskId,requester,null,now,now+PLAN_TTL,"PENDING",c.fingerprint,frozen,null);
         plans.add(0,p);save(new State(state.schedules,state.reports,plans));return view(p);
     }
@@ -312,7 +309,7 @@ public final class QualityCenter implements AutoCloseable {
             throw new IllegalStateException("补数记录已失效或未确认停写");
         if(!context(taskId).fingerprint.equals(p.fingerprint))throw new IllegalStateException("任务配置已变化");
         replace(transition(p,"EXECUTING",p.approver,null));
-        var r=p.request;return new ParityService.Request(r.table(),r.timeColumn(),r.from(),r.to(),r.keys(),r.expected(),true);
+        var r=p.request;return r.withRepair(r.keys(), r.expected(), true);
     }
     public synchronized PlanView finishRepair(String taskId,String id,ParityService.RepairResult result){
         var p=get(taskId,id);

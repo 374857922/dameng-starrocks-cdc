@@ -231,39 +231,81 @@ const NON_JDBC_SINKS = ['kafka', 'paimon', 'iceberg', 'hudi', 'fluss', 'elastics
 const URI_TYPES = ['paimon', 'iceberg', 'hudi', 'maxcompute'];
 const NO_HOST_TYPES = ['hudi', 'maxcompute'];
 
+function filterList(container, search, count, status = '') {
+    const terms = search.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const cards = [...container.querySelectorAll('[data-list-search]')];
+    let visible = 0;
+    for (const card of cards) {
+        card.hidden = (status !== '' && card.dataset.listStatus !== status)
+            || !terms.every(term => card.dataset.listSearch.includes(term));
+        if (!card.hidden) visible++;
+    }
+    const label = `显示 ${visible} / ${cards.length} 项`;
+    if (count.textContent !== label) count.textContent = label;
+    const empty = container.querySelector('.list-empty');
+    if (empty) empty.hidden = visible !== 0;
+}
+
+function filterDataSources() {
+    filterList(document.getElementById('datasources-grid'), document.getElementById('datasources-search').value,
+        document.getElementById('datasources-count'));
+}
+
+function filterTasks() {
+    filterList(document.getElementById('tasks-list'), document.getElementById('tasks-search').value,
+        document.getElementById('tasks-count'), document.getElementById('tasks-status-filter').value);
+}
+
 async function loadDataSources() {
     state.dataSources = await api('/api/datasources');
     const grid = document.getElementById('datasources-grid');
-    if (state.dataSources.length === 0) {
-        grid.innerHTML = '<div class="card">暂无数据源，请点击右上角「新增数据源」添加达梦8 / MySQL / PG / SQL Server / 金仓 / StarRocks。</div>';
-        return;
-    }
     grid.innerHTML = state.dataSources.map(ds => {
         const meta = DB_META[ds.type] || { label: ds.type, badge: 'badge-info' };
         const isSr = ds.type === 'starrocks';
         return `
-        <div class="ds-card">
+        <article class="ds-card" data-list-search="${esc([ds.name, ds.id, ds.host, ds.databaseName, meta.label, ds.type].join(' ').toLowerCase())}">
             <div class="ds-card-top">
-                <div>
-                    <strong>${esc(ds.name)}</strong>
-                    <div style="margin-top:4px">
-                        <span class="badge ${meta.badge}">${esc(meta.label)}</span>
-                    </div>
-                </div>
-                <code>${esc(ds.id)}</code>
+                <h3>${esc(ds.name)}</h3>
+                <span class="badge ${meta.badge}">${esc(meta.label)}</span>
             </div>
-            <div class="ds-meta">
-                <div>地址: <code>${esc(ds.host)}:${ds.port}</code> ${isSr && ds.loadUrl ? ' | StreamLoad: <code>' + esc(ds.loadUrl) + '</code>' : ''}</div>
-                <div>账号: <code>${esc(ds.username)}</code> ${!isSr && ds.databaseName ? ' | 库名: <code>' + esc(ds.databaseName) + '</code>' : ''}</div>
-                <div>${esc(ds.description || '无备注')}</div>
-            </div>
+            <dl class="ds-meta">
+                ${ds.host ? `<dt>地址</dt><dd><code>${esc(ds.host)}${ds.port ? ':' + esc(ds.port) : ''}</code></dd>` : ''}
+                ${isSr && ds.loadUrl ? `<dt>Stream Load</dt><dd><code>${esc(ds.loadUrl)}</code></dd>` : ''}
+                ${ds.username ? `<dt>账号</dt><dd>${esc(ds.username)}</dd>` : ''}
+                ${!isSr && ds.databaseName ? `<dt>数据库</dt><dd>${esc(ds.databaseName)}</dd>` : ''}
+                <dt>ID</dt><dd><code>${esc(ds.id)}</code></dd>
+            </dl>
+            ${ds.description ? `<p class="ds-description">${esc(ds.description)}</p>` : ''}
             <div class="ds-actions">
                 <button class="btn btn-secondary btn-sm" data-action="diag-ds" data-id="${esc(ds.id)}">🩺 CDC/Binlog 参数体检</button>
                 <button class="btn btn-outline btn-sm" data-action="edit-ds" data-id="${esc(ds.id)}">编辑</button>
                 <button class="btn btn-danger btn-sm" data-action="delete-ds" data-id="${esc(ds.id)}">删除</button>
             </div>
-        </div>`;
-    }).join('');
+        </article>`;
+    }).join('') + `<p class="list-empty">${state.dataSources.length ? '未找到匹配的数据源' : '暂无数据源，点击「新增数据源」开始配置。'}</p>`;
+    filterDataSources();
+}
+
+function refreshJdbcParameters(type) {
+    const group = document.getElementById('ds-jdbc-group');
+    const textarea = document.getElementById('ds-jdbc-parameters');
+    const common = 'connectTimeout=5000\nsocketTimeout=30000';
+    const example = {
+        dameng: common,
+        mysql: common + '\nsslMode=REQUIRED',
+        postgres: 'connectTimeout=5\nsocketTimeout=30\nsslmode=require',
+        kingbase: 'connectTimeout=5\nsocketTimeout=30',
+        sqlserver: 'loginTimeout=5\nsocketTimeout=30000\nencrypt=true',
+        oracle: 'oracle.net.CONNECT_TIMEOUT=5000\noracle.jdbc.ReadTimeout=30000',
+        db2: 'loginTimeout=5'
+    };
+    const supported = type in example || ['mariadb', 'oceanbase', 'tidb', 'vitess', 'starrocks', 'doris'].includes(type);
+    group.classList.toggle('hidden', !supported);
+    if (textarea.dataset.type !== type) textarea.value = '';
+    textarea.dataset.type = type;
+    textarea.placeholder = supported ? (example[type] || common) : '';
+    document.getElementById('ds-jdbc-hint').textContent =
+        '留空使用默认配置。用于 JDBC 检查、查询和支持 JDBC URL 的写入。独立 CDC 采集器有自己的连接配置。';
 }
 
 function onDataSourceTypeChange(isEdit = false) {
@@ -302,6 +344,7 @@ function onDataSourceTypeChange(isEdit = false) {
         document.getElementById('ds-uri').value = '';
     }
     refreshEndpointFields(isEdit);
+    refreshJdbcParameters(type);
 }
 
 function refreshEndpointFields(isEdit = false) {
@@ -369,6 +412,9 @@ async function openDataSourceModal(type, existing = null) {
     }
     refreshEndpointFields(!!existing);
     document.getElementById('ds-timezone').value=existing?.serverTimeZone || 'Asia/Shanghai';
+    const jdbcParameters = Object.entries(existing?.jdbcParameters || {});
+    document.getElementById('ds-jdbc-group').open = jdbcParameters.length > 0;
+    document.getElementById('ds-jdbc-parameters').value = jdbcParameters.map(([key, value]) => key + '=' + value).join('\n');
     document.getElementById('ds-pass').value = existing ? '******' : '';
     document.getElementById('ds-desc').value = existing ? (existing.description || '') : '';
     document.getElementById('ds-inline-diag').classList.add('hidden');
@@ -378,6 +424,22 @@ async function openDataSourceModal(type, existing = null) {
 function editDataSource(id) {
     const ds = state.dataSources.find(d => d.id === id);
     if (ds) openDataSourceModal(ds.type, ds);
+}
+
+function readJdbcParameters() {
+    if (document.getElementById('ds-jdbc-group').classList.contains('hidden')) return {};
+    const parameters = new Map();
+    const names = new Set();
+    for (const line of document.getElementById('ds-jdbc-parameters').value.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const match = /^([A-Za-z][A-Za-z0-9.]*)\s*=\s*([A-Za-z0-9_.-]+)$/.exec(line.trim());
+        if (!match) throw new Error('JDBC 参数每行填写 参数名=值，例如 connectTimeout=5000');
+        const [, name, value] = match;
+        if (names.has(name.toLowerCase())) throw new Error('重复的 JDBC 参数：' + name);
+        names.add(name.toLowerCase());
+        parameters.set(name, value);
+    }
+    return Object.fromEntries(parameters);
 }
 
 function collectDataSourceForm() {
@@ -391,6 +453,7 @@ function collectDataSourceForm() {
         port: parseInt(document.getElementById('ds-port').value, 10) || 0,
         databaseName: document.getElementById('ds-dbname').value.trim(),
         serverTimeZone: document.getElementById('ds-timezone').value.trim(),
+        jdbcParameters: readJdbcParameters(),
         loadUrl: document.getElementById('ds-sr-load-group').classList.contains('hidden') ? '' : document.getElementById('ds-loadurl').value.trim(),
         uri: URI_TYPES.includes(document.getElementById('ds-type').value) ? document.getElementById('ds-uri').value.trim() : '',
         username: document.getElementById('ds-user').value.trim(),
@@ -416,8 +479,8 @@ async function testDataSourceForm() {
 
 document.getElementById('ds-form').addEventListener('submit', async e => {
     e.preventDefault();
-    const payload = collectDataSourceForm();
     try {
+        const payload = collectDataSourceForm();
         if (payload.id) {
             await api('/api/datasources/' + payload.id, { method: 'PUT', body: JSON.stringify(payload) });
         } else {
@@ -475,10 +538,7 @@ function renderDiagnosticHtml(r) {
 async function loadTasks(silent = false) {
     state.tasks = await api('/api/tasks');
     const container = document.getElementById('tasks-list');
-    if (state.tasks.length === 0) {
-        container.innerHTML = '<div class="card">暂无同步任务，点击右上角「新建同步任务」开始配置。</div>';
-        return;
-    }
+    const expanded = new Set([...container.querySelectorAll('.task-more[open]')].map(el => el.dataset.id));
     container.innerHTML = state.tasks.map(t => {
         const rt = t.runtime || { status: 'STOPPED' };
         const running = ['RUNNING', 'STARTING', 'RESTARTING', 'FAILING', 'STOPPING', 'UNKNOWN'].includes(rt.status);
@@ -514,10 +574,11 @@ async function loadTasks(silent = false) {
         const canResetPosition = state.user?.role === 'ADMIN' && !running && rt.positionManaged !== false
             && (rt.resumeCheckpointId != null || rt.positionResetPending);
         return `
-        <div class="task-card">
+        <article class="task-card" data-list-status="${esc(rt.status)}"
+            data-list-search="${esc([t.name, t.sourceName, t.sinkName, t.targetDatabase, ...(t.tables || [])].join(' ').toLowerCase())}">
             <div class="task-head">
                 <div class="task-title">
-                    <span>${esc(t.name)}</span>
+                    <h3>${esc(t.name)}</h3>
                     <span class="badge badge-${esc(rt.status)}" title="${esc(rt.flinkStatus || rt.status)}">${esc(statusLabel)}</span>
                     ${capturePhase ? `<span class="badge">Debezium · ${esc(capturePhase)}</span>` : ''}
                     ${cityBadge}
@@ -529,21 +590,29 @@ async function loadTasks(silent = false) {
                 ? `<button class="btn btn-danger btn-sm" data-action="stop-task" data-id="${esc(t.id)}" ${rt.status === 'STOPPING' ? 'disabled' : ''}>⏹ 停止</button>`
                 : `<button class="btn btn-secondary btn-sm" data-action="start-task" data-id="${esc(t.id)}">▶ 启动同步</button>`}
                     ${state.user?.role==='ADMIN'&&t.postgresFencing&&t.workerNode==='AUTO'&&rt.workerNode&&(!running||rt.migrationState==='PENDING')?`<button class="btn btn-outline btn-sm" data-action="migrate-task" data-id="${esc(t.id)}">${rt.migrationState==='PENDING'?'重试迁移':'迁移节点'}</button>`:''}
-                    <button class="btn btn-outline btn-sm" data-action="clone-task" data-id="${esc(t.id)}">📋 克隆</button>
-                    ${tiDbDraft ? '' : `<button class="btn btn-outline btn-sm" data-action="yaml-task" data-id="${esc(t.id)}">📄 YAML</button>`}
                     ${state.dataSources.some(d => (d.id === t.sinkId && ['doris', ...NON_JDBC_SINKS].includes(d.type)) || (d.id === t.sourceId && ['oracle', 'mongodb', 'tidb', 'db2', 'vitess'].includes(d.type)))
                         ? '' : `<button class="btn btn-outline btn-sm" data-action="open-parity" data-id="${esc(t.id)}">对账</button>`}
-                    <button class="btn btn-outline btn-sm" data-action="logs-task" data-id="${esc(t.id)}">📜 日志</button>
+                    <button class="btn btn-outline btn-sm" data-action="logs-task" data-id="${esc(t.id)}">任务诊断</button>
                     <button class="btn btn-outline btn-sm" data-action="edit-task" data-id="${esc(t.id)}" ${running ? 'disabled' : ''}>编辑</button>
-                    ${canResetPosition ? `<button class="btn btn-ghost btn-sm" data-action="reset-position" data-id="${esc(t.id)}">重置同步位点</button>` : ''}
-                    ${state.user?.role==='ADMIN'&&rt.remoteGuarded&&rt.status==='UNKNOWN'?`<button class="btn btn-danger btn-sm" data-action="confirm-remote-stopped" data-id="${esc(t.id)}">确认远程已终止</button>`:''}
-                    <button class="btn btn-ghost btn-sm" data-action="delete-task" data-id="${esc(t.id)}">删除</button>
+                    <details class="task-more" data-id="${esc(t.id)}" ${expanded.has(t.id) ? 'open' : ''}>
+                        <summary class="btn btn-outline btn-sm">更多操作</summary>
+                        <div class="task-more-actions">
+                            <button class="btn btn-outline btn-sm" data-action="clone-task" data-id="${esc(t.id)}">📋 克隆</button>
+                            ${tiDbDraft ? '' : `<button class="btn btn-outline btn-sm" data-action="yaml-task" data-id="${esc(t.id)}">📄 YAML</button>`}
+                            ${canResetPosition ? `<button class="btn btn-ghost btn-sm" data-action="reset-position" data-id="${esc(t.id)}">重置同步位点</button>` : ''}
+                            ${state.user?.role==='ADMIN'&&rt.remoteGuarded&&rt.status==='UNKNOWN'?`<button class="btn btn-danger btn-sm" data-action="confirm-remote-stopped" data-id="${esc(t.id)}">确认远程已终止</button>`:''}
+                            <button class="btn btn-ghost btn-sm" data-action="delete-task" data-id="${esc(t.id)}">删除</button>
+                        </div>
+                    </details>
                 </div>
             </div>
+            <div class="task-route">
+                <span><small>源库</small><strong>${esc(t.sourceName)}</strong></span>
+                <span class="task-route-arrow" aria-hidden="true">→</span>
+                <span><small>目标库</small><strong>${esc(t.sinkName)}</strong>${t.targetDatabase ? `<code>${esc(t.targetDatabase)}</code>` : ''}</span>
+                <span class="task-table-count">同步 ${(t.tables || []).length} 张表</span>
+            </div>
             <div class="task-meta">
-                <span>源库: <strong>${esc(t.sourceName)}</strong></span>
-                <span>目标库: <strong>${esc(t.sinkName)}</strong> / <code>${esc(t.targetDatabase)}</code></span>
-                <span>同步表: <code>${(t.tables || []).length} 张</code></span>
                 ${rt.captureCheckpointId != null ? `<span>已确认位点的检查点 <code>#${esc(rt.captureCheckpointId)}</code></span>` : ''}
                 ${nextStart}
                 <span>模式: <code>${esc(t.startupMode)}</code></span>
@@ -555,8 +624,9 @@ async function loadTasks(silent = false) {
             </div>
             <div class="task-tables">${chips}</div>
             ${rt.errorMessage ? `<div class="alert-error">最近异常: ${esc(rt.errorMessage)}</div>` : ''}
-        </div>`;
-    }).join('');
+        </article>`;
+    }).join('') + `<p class="list-empty">${state.tasks.length ? '未找到匹配的同步任务' : '暂无同步任务，点击「新建同步任务」开始配置。'}</p>`;
+    filterTasks();
     if (!silent) {
         await loadDashboard();
     }
@@ -618,6 +688,7 @@ async function openTaskModal(taskId) {
     sinkSel.innerHTML = validSinks.map(d => `<option value="${esc(d.id)}">[${esc(d.type.toUpperCase())}] ${esc(d.name)}</option>`).join('');
 
     const existing = taskId ? state.tasks.find(t => t.id === taskId) : null;
+    document.querySelectorAll('#task-form details').forEach(panel => { panel.open = false; });
     document.getElementById('task-modal-title').textContent = existing ? '编辑同步任务' : '新建实时同步任务';
     document.getElementById('task-id').value = existing ? existing.id : '';
     document.getElementById('task-name').value = existing ? existing.name : '达梦8实时同步任务';
@@ -673,14 +744,14 @@ async function openTaskModal(taskId) {
     document.getElementById('task-ignore-drop-col').checked = existing ? existing.ignoreDropColumn !== false : true;
     document.getElementById('task-auto-create-table').checked = existing ? existing.autoCreateTable !== false : true;
     document.getElementById('task-lower-case').checked = existing ? existing.lowerCaseTableName !== false : true;
-    toggleSpecificScn();
+    updateTaskParameterVisibility();
     refreshMappingTables();
     displayMapping();
 
     document.getElementById('task-modal').classList.remove('hidden');
     await Promise.all([
         loadSourceTablesForTask(),
-        loadSinkDatabasesForTask(existing ? existing.targetDatabase : 'ods_test')
+        loadSinkDatabasesForTask(existing ? existing.targetDatabase : 'ods_test', !!existing)
     ]);
 }
 
@@ -693,6 +764,37 @@ function updateStarRocksTextOption(value) {
     checkbox.disabled = !available;
     checkbox.checked = available && value !== false;
 }
+
+function updateTaskParameterVisibility() {
+    const source = state.dataSources.find(d => d.id === document.getElementById('task-source-id').value);
+    const sink = state.dataSources.find(d => d.id === document.getElementById('task-sink-id').value);
+    const dameng = source?.type === 'dameng';
+    const starrocks = sink?.type === 'starrocks';
+    const jdbc = !!sink && !['starrocks', 'doris', ...NON_JDBC_SINKS].includes(sink.type);
+    const scopes = {
+        dameng, starrocks, jdbc,
+        kingbase: source?.type === 'kingbase',
+        postgres: sink?.type === 'postgres',
+        replica: starrocks || sink?.type === 'doris',
+        flush: starrocks || jdbc,
+        text: starrocks && (source?.type === 'kingbase' || (dameng && source.captureEngine === 'debezium'))
+    };
+    document.querySelectorAll('#task-form [data-task-scope]').forEach(field => {
+        const visible = scopes[field.dataset.taskScope];
+        field.classList.toggle('hidden', !visible);
+        const number = field.querySelector('input[type="number"]');
+        if (number) number.disabled = !visible;
+    });
+    const startup = document.getElementById('task-startup-mode');
+    const specific = startup.querySelector('[value="specific-offset"]');
+    specific.hidden = specific.disabled = !dameng;
+    if (!dameng && startup.value === 'specific-offset') startup.value = 'initial';
+    toggleSpecificScn();
+}
+document.getElementById('task-form').addEventListener('invalid', event => {
+    const panel = event.target.closest('details');
+    if (panel) panel.open = true;
+}, true);
 
 function toggleSpecificScn() {
     const mode = document.getElementById('task-startup-mode').value;
@@ -759,7 +861,9 @@ function clearSelectedTables() {
     renderTaskTablePicker();
 }
 
-async function loadSinkDatabasesForTask(preferredDb = null) {
+async function loadSinkDatabasesForTask(preferredDb = null, preserveReplica = false) {
+    const request = {};
+    state.taskSinkRequest = request;
     const sinkId = document.getElementById('task-sink-id').value;
     const sinkType = state.dataSources.find(d => d.id === sinkId)?.type;
     const kafka = sinkType === 'kafka';
@@ -774,19 +878,25 @@ async function loadSinkDatabasesForTask(preferredDb = null) {
     if (keyless.disabled) keyless.checked = false;
     if (dlq.disabled) dlq.checked = false;
     const sel = document.getElementById('task-target-db');
-    sel.innerHTML = '<option>加载中...</option>';
+    sel.replaceChildren(new Option('加载中…', ''));
     try {
         const res = await api(`/api/datasources/${sinkId}/databases`);
+        if (state.taskSinkRequest !== request) return;
         const dbs = res.databases || [];
-        sel.innerHTML = dbs.map(db => `<option value="${esc(db)}">${esc(db)}</option>`).join('');
-        if (preferredDb && dbs.includes(preferredDb)) {
-            sel.value = preferredDb;
-        }
-        if (res.recommendedReplicationNum) {
+        sel.replaceChildren(...dbs.map(db => new Option(db, db)));
+        if (preferredDb && dbs.includes(preferredDb)) sel.value = preferredDb;
+        if (!dbs.length) sel.replaceChildren(new Option('暂无可选目标', ''));
+        if (!preserveReplica && res.recommendedReplicationNum) {
             document.getElementById('task-replica').value = res.recommendedReplicationNum;
         }
     } catch (e) {
-        sel.innerHTML = kafka ? '<option value=>无法加载 Topic</option>' : '<option value="ods_test">ods_test</option>';
+        if (state.taskSinkRequest !== request) return;
+        if (preserveReplica && preferredDb) {
+            sel.replaceChildren(new Option(preferredDb, preferredDb));
+        } else {
+            sel.replaceChildren(new Option(kafka ? '无法加载 Topic' : '无法加载目标数据库', ''));
+        }
+        showToast(e.message);
     }
 }
 
@@ -1008,8 +1118,27 @@ document.getElementById('clone-form').addEventListener('submit', async e => {
 
 async function showTaskLogs(id) {
     const rt = await api(`/api/tasks/${id}/logs`);
-    const lines = (rt.logs && rt.logs.length) ? rt.logs.join('\n') : '暂无该任务日志';
-    openTextModal(`任务日志 · ${rt.status}`, lines);
+    const counters = rt.captureCounters;
+    const task = state.tasks.find(item => item.id === id);
+    const phase = {CONNECTING: '连接源端', SNAPSHOTTING: '全量快照', SNAPSHOT_COMPLETE: '快照已结束，准备切换增量', STREAMING: '实时增量'};
+    const time = millis => millis == null ? '' : new Date(millis).toLocaleString();
+    const recovery = rt.positionError || (rt.positionResetPending ? '配置已变更，旧位点不可直接恢复'
+        : rt.resumeCheckpointId != null ? `从 checkpoint #${rt.resumeCheckpointId} 续跑（${time(rt.resumeCheckpointTime)}）`
+        : rt.positionManaged ? `无可用 checkpoint，按 ${task?.startupMode || 'initial'} 启动` : '由执行节点或外部 Flink 管理');
+    const lines = [
+        `运行状态：${rt.status}    作业：${rt.flinkJobId || '—'}`,
+        `采集阶段：${phase[rt.capturePhase] || '暂无采集阶段数据'}`,
+        `上次启动加载位点：${rt.restoredCheckpointId == null ? '暂无恢复记录' : '#' + rt.restoredCheckpointId + ' · ' + time(rt.restoredCheckpointTime)}`,
+        `下次启动：${recovery}`,
+        rt.captureCheckpointId == null ? '' : `采集已确认 checkpoint：#${rt.captureCheckpointId}`,
+        counters ? `近一分钟采集事件：${counters.lastMinuteEvents}（折合 ${(counters.lastMinuteEvents / 60).toFixed(1)} 条/秒）` : '暂无采集计数',
+        '目标已提交数量与写入速度：当前连接器尚未提供可核验的提交指标',
+        ...Object.entries(counters?.eventsByTable || {}).sort(([a], [b]) => a.localeCompare(b))
+            .map(([table, count]) => `  ${table}：${count} 条采集事件`),
+        rt.errorMessage ? `最近异常（${rt.failureStage === 'LAUNCH' ? '启动阶段' : rt.failureStage === 'EXECUTION' ? '执行阶段' : '环节未知'}）：${rt.errorMessage}` : '',
+        '', ...(rt.logs?.length ? rt.logs : ['暂无该任务日志'])
+    ];
+    openTextModal(`任务诊断 · ${task?.name || id}`, lines.join('\n'));
 }
 
 // ---- Monitor & StarRocks Verification ----
@@ -1026,44 +1155,88 @@ async function loadGlobalLogs() {
 function populateVerifySinks() {
     const sinks = state.dataSources.filter(d => !['doris', ...NON_JDBC_SINKS, ...SOURCE_ONLY_TYPES].includes(d.type));
     const sel = document.getElementById('verify-sink-id');
-    const prev = sel.value;
-    sel.innerHTML = sinks.map(d => `<option value="${esc(d.id)}">[${esc(d.type.toUpperCase())}] ${esc(d.name)}</option>`).join('');
-    if (prev && sinks.some(d => d.id === prev)) sel.value = prev;
-    if (sinks.length > 0) loadVerifyDatabases();
+    const previous = sel.value;
+    sel.replaceChildren(...sinks.map(d => new Option(`[${d.type.toUpperCase()}] ${d.name}`, d.id)));
+    if (sinks.some(d => d.id === previous)) sel.value = previous;
+    loadVerifyDatabases();
+}
+
+function clearVerifyResult() {
+    state.verifyRequest = null;
+    document.getElementById('verify-summary').textContent = '';
+    document.getElementById('verify-result-table').replaceChildren();
+    document.getElementById('verify-query').disabled = !document.getElementById('verify-table').value;
 }
 
 async function loadVerifyDatabases() {
     const sinkId = document.getElementById('verify-sink-id').value;
+    const sel = document.getElementById('verify-db');
+    const previous = sel.value;
+    const request = {};
+    state.verifyDatabaseRequest = request;
+    sel.replaceChildren(new Option(sinkId ? '正在加载目标库…' : '没有可核验的数据源', ''));
+    sel.disabled = true;
+    loadVerifyTables();
     if (!sinkId) return;
     try {
-        const res = await api(`/api/datasources/${sinkId}/databases`);
-        const sel = document.getElementById('verify-db');
-        const prev = sel.value;
-        sel.innerHTML = (res.databases || []).map(db => `<option value="${esc(db)}">${esc(db)}</option>`).join('');
-        if (prev && res.databases.includes(prev)) sel.value = prev;
-    } catch { }
+        const res = await api(`/api/datasources/${encodeURIComponent(sinkId)}/databases`);
+        if (state.verifyDatabaseRequest !== request) return;
+        const databases = res.databases || [];
+        sel.replaceChildren(new Option(databases.length ? '请选择目标库' : '没有可用目标库', ''),
+            ...databases.map(db => new Option(db, db)));
+        if (databases.includes(previous)) sel.value = previous;
+        sel.disabled = databases.length === 0;
+        loadVerifyTables();
+    } catch (error) {
+        if (state.verifyDatabaseRequest === request) sel.replaceChildren(new Option(error.message, ''));
+    }
+}
+
+async function loadVerifyTables() {
+    const sinkId = document.getElementById('verify-sink-id').value;
+    const database = document.getElementById('verify-db').value;
+    const select = document.getElementById('verify-table');
+    const request = {};
+    state.verifyTableRequest = request;
+    select.replaceChildren(new Option(database ? '正在加载目标表…' : '请先选择目标库', ''));
+    select.disabled = true;
+    clearVerifyResult();
+    if (!sinkId || !database) return;
+    try {
+        const tables = await api(`/api/datasources/${encodeURIComponent(sinkId)}/preview-tables?database=${encodeURIComponent(database)}`);
+        if (state.verifyTableRequest !== request) return;
+        select.replaceChildren(new Option(tables.length ? '请选择目标表' : '没有可核验的表', ''),
+            ...tables.map(table => new Option(table, table)));
+        select.disabled = tables.length === 0;
+    } catch (error) {
+        if (state.verifyTableRequest === request) select.replaceChildren(new Option(error.message, ''));
+    }
 }
 
 async function runStarRocksVerify() {
     const sinkId = document.getElementById('verify-sink-id').value;
     const db = document.getElementById('verify-db').value;
-    const tbl = document.getElementById('verify-table').value.trim();
-    if (!sinkId || !db || !tbl) {
-        showToast('请选择目标库并输入目标表名');
-        return;
-    }
+    const tbl = document.getElementById('verify-table').value;
+    if (!sinkId || !db || !tbl) return;
+    const request = {};
+    state.verifyRequest = request;
+    const button = document.getElementById('verify-query');
     const sumEl = document.getElementById('verify-summary');
     const tableEl = document.getElementById('verify-result-table');
-    sumEl.textContent = '查询中...';
+    button.disabled = true;
+    sumEl.textContent = '查询中…';
+    tableEl.replaceChildren();
     try {
-        const res = await api(`/api/datasources/${sinkId}/preview?database=${encodeURIComponent(db)}&table=${encodeURIComponent(tbl)}`);
-        sumEl.textContent = `✅ 表 ${db}.${tbl} 当前总行数：${res.rowCount}（下方展示前 ${res.rows.length} 条记录）`;
+        const res = await api(`/api/datasources/${encodeURIComponent(sinkId)}/preview?database=${encodeURIComponent(db)}&table=${encodeURIComponent(tbl)}`);
+        if (state.verifyRequest !== request) return;
+        sumEl.textContent = `表 ${db}.${tbl} 共 ${res.rowCount} 行，展示 ${res.rows.length} 条样本。`;
         const thead = '<thead><tr>' + res.columns.map(c => `<th>${esc(c)}</th>`).join('') + '</tr></thead>';
         const tbody = '<tbody>' + res.rows.map(r => '<tr>' + r.map(v => `<td>${esc(v === null ? 'NULL' : v)}</td>`).join('') + '</tr>').join('') + '</tbody>';
         tableEl.innerHTML = thead + tbody;
-    } catch (e) {
-        sumEl.textContent = '❌ 查询失败: ' + e.message;
-        tableEl.innerHTML = '';
+    } catch (error) {
+        if (state.verifyRequest === request) sumEl.textContent = '查询失败：' + error.message;
+    } finally {
+        if (state.verifyRequest === request) button.disabled = false;
     }
 }
 
@@ -1200,11 +1373,15 @@ document.getElementById('mapping-target').addEventListener('input', event => {
 function openParity(id) {
     const task = state.tasks.find(item => item.id === id);
     state.parityTask = id;
+    state.parityView = {};
+    invalidateParity();
     state.parityRun = null;
     state.parityReport = null;
     document.getElementById('export-parity').disabled = true;
-    document.getElementById('parity-table').replaceChildren(...task.tables.map(table => new Option(table, table)));
-    for (const id of ['parity-time-column', 'parity-from', 'parity-to']) {
+    document.getElementById('parity-table').replaceChildren(new Option('请选择源表', ''),
+        ...(task.tables || []).map(table => new Option(table, table)));
+    updateParityTargetTable();
+    for (const id of ['parity-time-column', 'parity-from', 'parity-to', 'parity-key-from', 'parity-key-to']) {
         document.getElementById(id).value = '';
     }
     document.getElementById('parity-result').textContent = '';
@@ -1217,56 +1394,140 @@ function openParity(id) {
     document.getElementById('parity-modal').classList.remove('hidden');
 }
 
+function updateParityTargetTable() {
+    const table = document.getElementById('parity-table').value;
+    const task = state.tasks.find(item => item.id === state.parityTask);
+    const target = document.getElementById('parity-target-table');
+    target.value = table ? (task?.targetTables?.[table] || '未找到目标路由') : '';
+    target.placeholder = '选择源表后自动显示';
+}
+
 function parityPayload() {
     return {
         table: document.getElementById('parity-table').value,
         timeColumn: document.getElementById('parity-time-column').value.trim(),
         from: document.getElementById('parity-from').value,
-        to: document.getElementById('parity-to').value
+        to: document.getElementById('parity-to').value,
+        keyFrom: document.getElementById('parity-key-from').value.trim(),
+        keyTo: document.getElementById('parity-key-to').value.trim()
     };
+}
+
+function invalidateParity() {
+    state.parityRequest = null;
+    state.parityRun = null;
+    state.parityReport = null;
+    document.getElementById('check-parity').disabled = false;
+    document.getElementById('heal-parity').disabled = true;
+    document.getElementById('export-parity').disabled = true;
+    const details = document.getElementById('parity-details');
+    details.open = false;
+    details.classList.add('hidden');
+    document.getElementById('parity-detail-content').textContent = '';
+    document.getElementById('parity-result').textContent = '';
+    document.getElementById('parity-difference-picker').classList.add('hidden');
+    document.getElementById('parity-difference-list').replaceChildren();
+    document.getElementById('parity-difference-filter').value = '';
+}
+
+for (const field of ['parity-table', 'parity-time-column', 'parity-from', 'parity-to', 'parity-key-from', 'parity-key-to']) {
+    document.getElementById(field).addEventListener('input', () => {
+        invalidateParity();
+        updateParityTargetTable();
+    });
+}
+
+const parityDifferenceLabels = {TARGET_ONLY: '仅目标存在', MISSING_TARGET: '目标缺失', DIFFERENT: '内容差异'};
+
+function renderParityDifferences() {
+    const run = state.parityRun;
+    if (!run) return;
+    const filter = document.getElementById('parity-difference-filter').value;
+    const list = document.getElementById('parity-difference-list');
+    list.replaceChildren();
+    for (const row of run.rows) {
+        if (filter && row.state !== filter) continue;
+        const label = document.createElement('label');
+        label.className = 'inline-check';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.disabled = !run.repairable.has(row.key);
+        checkbox.checked = run.selected.has(row.key);
+        checkbox.addEventListener('change', () => {
+            if (checkbox.checked) run.selected.add(row.key);
+            else run.selected.delete(row.key);
+            document.getElementById('heal-parity').disabled = run.selected.size === 0;
+        });
+        label.append(checkbox, document.createTextNode(`${row.key} · ${parityDifferenceLabels[row.state] || row.state}`));
+        const line = document.createElement('div');
+        line.append(label);
+        list.append(line);
+    }
+    if (!list.childElementCount) list.textContent = '当前筛选没有差异';
+    document.getElementById('heal-parity').disabled = run.selected.size === 0;
+    document.querySelector('[data-action="select-repair-visible"]').disabled = !run.rows.some(
+        row => (!filter || row.state === filter) && run.repairable.has(row.key));
+}
+
+document.getElementById('parity-difference-filter').addEventListener('change', renderParityDifferences);
+function selectRepairVisible() {
+    const run = state.parityRun;
+    if (!run) return;
+    const filter = document.getElementById('parity-difference-filter').value;
+    run.rows.filter(row => (!filter || row.state === filter) && run.repairable.has(row.key))
+        .forEach(row => run.selected.add(row.key));
+    renderParityDifferences();
 }
 
 async function runParity(heal) {
     const task = state.parityTask;
     const payload = parityPayload();
+    if (!payload.table) throw new Error('请选择源表');
+    if ((payload.from || payload.to) && !payload.timeColumn) throw new Error('按时间对账时请填写时间字段');
+    if (payload.from && payload.to && payload.from >= payload.to) throw new Error('结束时间必须晚于开始时间');
     if (heal) {
         if (!state.parityRun || state.parityRun.task !== task
             || state.parityRun.scope !== JSON.stringify(payload)) {
             throw new Error('对账条件已变更，请重新对账');
         }
-        payload.keys = state.parityRun.keys;
+        payload.keys = [...state.parityRun.selected];
+        if (!payload.keys.length) throw new Error('请先勾选要补数的记录');
         payload.previewId = state.parityRun.previewId;
         if (!confirm('直接补数 ' + payload.keys.length + ' 条记录？请确认相关同步任务及外部写入已停止。StarRocks 可能部分提交。')) return;
     }
     const checkButton = document.getElementById('check-parity');
     const healButton = document.getElementById('heal-parity');
     const result = document.getElementById('parity-result');
+    if (!heal) invalidateParity();
+    const request = {};
+    state.parityRequest = request;
     checkButton.disabled = true;
     healButton.disabled = true;
     state.parityRun = null;
-    state.parityReport = null;
-    document.getElementById('export-parity').disabled = true;
+    if (heal) document.getElementById('parity-difference-picker').classList.add('hidden');
     result.textContent = heal ? '正在补数并复核…' : '正在对账…';
     try {
         const data = await api('/api/tasks/' + encodeURIComponent(task) + (heal ? '/heal' : '/parity'),
             { method: 'POST', body: JSON.stringify(heal ? {previewId: payload.previewId, keys: payload.keys, confirmQuiesced: true} : payload) });
-        if (task !== state.parityTask) return;
+        if (state.parityRequest !== request) return;
         if (heal) {
             result.textContent = '补数完成：新增 ' + data.result.inserted + ' 条，更新 ' + data.result.updated + ' 条，校验通过 ' + data.result.verified + ' 条。';
-            await loadQuality(false);
+            loadQuality(false).catch(error => showToast(error.message));
             return;
         }
         const repairable = data.keys.filter(row => row.state !== 'TARGET_ONLY' && row.expected);
         const keys = repairable.map(row => row.key);
-        state.parityRun = { task, scope: JSON.stringify(payload), keys, previewId: data.previewId };
-        healButton.disabled = state.user.role !== 'ADMIN' || keys.length === 0 || !data.previewId;
+        state.parityRun = { task, scope: JSON.stringify(payload), rows: data.keys,
+            repairable: new Set(state.user.role === 'ADMIN' && data.previewId ? keys : []),
+            selected: new Set(), previewId: data.previewId };
+        document.getElementById('parity-difference-picker').classList.toggle('hidden', !data.keys.length);
+        renderParityDifferences();
         const {previewId, previewExpiresAt, ...report}=data;
         state.parityReport = { task, scope: payload, generatedAt: new Date().toISOString(),
             ...report, keys: data.keys.map(({key, state}) => ({key, state})) };
         document.getElementById('export-parity').disabled = false;
         loadQuality(false).catch(e=>showToast(e.message));
-        const labels = { TARGET_ONLY: '仅目标存在', MISSING_TARGET: '目标缺失', DIFFERENT: '内容差异' };
-        const details = data.keys.map(row => `${row.key}  ${labels[row.state]}`);
+
         const checksums = data.segments.map(segment => `${segment.firstKey} ～ ${segment.lastKey}
   源 ${segment.sourceRows} 行  ${segment.sourceChecksum}
   目标 ${segment.targetRows} 行  ${segment.targetChecksum}`);
@@ -1277,31 +1538,31 @@ async function runParity(heal) {
                 ? `截断规则：源端 ${data.truncatedSourceRows} 行含超限文本，其中 ${data.matchedAfterTruncation} 行按截断规则一致。`
                 : '',
             data.segmentsTruncated ? '分段详情达到上限；总计仍包含所有扫描行。' : '',
-            '运行期间的结果仅供诊断，补数必须停写。', ...details, ...checksums].filter(Boolean).join('\n');
+            keys.length ? `本次预览可补数 ${keys.length} 条。` : '',
+            '运行期间的结果仅供诊断，补数必须停写。'].filter(Boolean).join('\n');
+        document.getElementById('parity-detail-content').textContent = checksums.join('\n');
+        document.getElementById('parity-details').classList.toggle('hidden', checksums.length === 0);
     } catch (error) {
-        result.textContent = error.message;
+        if (state.parityRequest === request) result.textContent = error.message;
     } finally {
-        checkButton.disabled = false;
+        if (state.parityRequest === request) checkButton.disabled = false;
     }
 }
 
 async function loadQuality(loadSettings) {
     const task=state.parityTask;
+    const view = state.parityView;
     if(!task)return;
     const base='/api/tasks/'+encodeURIComponent(task);
     const [schedule,reports,plans]=await Promise.all([
         api(base+'/quality-schedule'),api(base+'/quality-reports'),api(base+'/repair-plans')]);
-    if(task!==state.parityTask)return;
+    if(view !== state.parityView)return;
     if(loadSettings){
         const cfg=schedule?.settings;
         document.getElementById('quality-interval').value=cfg?.intervalMinutes??60;
         document.getElementById('quality-lookback').value=cfg?.lookbackMinutes??0;
         document.getElementById('quality-lag').value=cfg?.lagMinutes??0;
         document.getElementById('quality-enabled').checked=!!cfg?.enabled;
-        if(cfg){
-            document.getElementById('parity-table').value=cfg.table;
-            document.getElementById('parity-time-column').value=cfg.timeColumn||'';
-        }
     }
     document.getElementById('quality-history').textContent=[
         schedule?.settings?.enabled?'下次计划：'+new Date(schedule.nextAt).toLocaleString()+' / '+schedule.settings.table:'未启用定时对账',
@@ -1381,14 +1642,41 @@ async function queryAudit(exportResult) {
 document.getElementById('backup-file').addEventListener('change', async event => {
     const file = event.target.files[0];
     event.target.value = '';
-    if (!file || !confirm('导入为新配置，保留现有任务。导入后请为新数据源填写密码。继续？')) return;
+    if (!file) return;
+    const request = {};
+    state.importPreviewRequest = request;
     try {
         const payload = JSON.parse(await file.text());
+        const preview = await api('/api/config/backup/preview', {method: 'POST', body: JSON.stringify(payload)});
+        if (state.importPreviewRequest !== request) return;
+        const describe = item => (item.name || '未命名') + (item.type === 'task' ? '' : ' · ' + item.type) +
+            (item.duplicateName ? ' · 重名，仍创建新配置' : '') + (item.needsPassword ? ' · 确认或重新填写密码' : '') +
+            (item.needsVendorPlugin ? ' · 检查厂商插件及采集方式' : '');
+        document.getElementById('import-preview-content').textContent = [
+            `数据源（${preview.dataSources.length}）`, ...preview.dataSources.map(describe),
+            '', `任务（${preview.tasks.length}）`, ...preview.tasks.map(describe)
+        ].join('\n');
+        state.importPayload = payload;
+        document.getElementById('import-preview-modal').classList.remove('hidden');
+    } catch (error) {
+        if (state.importPreviewRequest === request) showToast(error.message);
+    }
+});
+
+document.getElementById('import-preview-confirm').addEventListener('click', async event => {
+    const payload = state.importPayload;
+    if (!payload) return;
+    event.currentTarget.disabled = true;
+    const button = event.currentTarget;
+    try {
         const result = await api('/api/config/backup', { method: 'POST', body: JSON.stringify(payload) });
+        closeModal('import-preview-modal');
         showToast(`已导入 ${result.dataSources} 个数据源和 ${result.tasks} 个任务`);
         await refreshAll();
     } catch (error) {
         showToast(error.message);
+    } finally {
+        button.disabled = false;
     }
 });
 
@@ -1406,6 +1694,14 @@ function copyTextModal() {
 }
 
 function closeModal(id) {
+    if (id === 'import-preview-modal') {
+        state.importPayload = null;
+        state.importPreviewRequest = null;
+    }
+    if (id === 'parity-modal') {
+        state.parityView = null;
+        invalidateParity();
+    }
     document.getElementById(id).classList.add('hidden');
 }
 
@@ -1423,6 +1719,7 @@ document.addEventListener('click', e => {
             displayMapping();
             break;
         case 'open-parity': openParity(id); break;
+        case 'select-repair-visible': selectRepairVisible(); break;
         case 'export-parity':
             if (state.parityReport) downloadJson('datasyncpilot-parity-' + Date.now() + '.json', state.parityReport);
             break;
@@ -1470,7 +1767,7 @@ document.addEventListener('click', e => {
         case 'reset-position': resetTaskPosition(id); break;
         case 'clone-task': openCloneTaskModal(id); break;
         case 'yaml-task': showTaskYaml(id); break;
-        case 'logs-task': showTaskLogs(id); break;
+        case 'logs-task': showTaskLogs(id).catch(error => showToast(error.message)); break;
         case 'edit-task': openTaskModal(id); break;
         case 'delete-task': deleteTask(id); break;
         case 'delete-user': deleteUser(id); break;
@@ -1486,11 +1783,14 @@ document.addEventListener('change', e => {
 });
 
 document.getElementById('verify-sink-id').addEventListener('change', loadVerifyDatabases);
+document.getElementById('verify-db').addEventListener('change', loadVerifyTables);
+document.getElementById('verify-table').addEventListener('change', clearVerifyResult);
 document.getElementById('ds-type').addEventListener('change', () => onDataSourceTypeChange(false));
 document.getElementById('ds-capture-engine').addEventListener('change',
     () => refreshEndpointFields(!!document.getElementById('ds-id').value));
 document.getElementById('task-source-id').addEventListener('change', () => {
     updateStarRocksTextOption();
+    updateTaskParameterVisibility();
     state.selectedTables.clear();
     state.editingTablePrimaryKeys = {};
     state.tableColumns.clear();
@@ -1501,10 +1801,15 @@ document.getElementById('task-source-id').addEventListener('change', () => {
 });
 document.getElementById('task-sink-id').addEventListener('change', () => {
     updateStarRocksTextOption();
+    updateTaskParameterVisibility();
     loadSinkDatabasesForTask();
 });
 document.getElementById('task-startup-mode').addEventListener('change', toggleSpecificScn);
 document.getElementById('table-search').addEventListener('input', renderTaskTablePicker);
+
+document.getElementById('datasources-search').addEventListener('input', filterDataSources);
+document.getElementById('tasks-search').addEventListener('input', filterTasks);
+document.getElementById('tasks-status-filter').addEventListener('change', filterTasks);
 
 initTheme();
 initAuth();
