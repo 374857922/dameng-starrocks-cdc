@@ -101,7 +101,7 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
         }
         settings.put("table.include.list", schemas.keySet().stream().map(LocalDamengDebeziumAdapter::capturePattern).collect(Collectors.joining(",")));
         settings.put("database.history.store.only.captured.tables.ddl", "true");
-        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes, config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS));
+        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes, config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS),config.get(SNAPSHOT_BATCH_DELAY_MS));
         return new DataSource() {
             @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
             @Override public MetadataAccessor getMetadataAccessor() { return metadata; }

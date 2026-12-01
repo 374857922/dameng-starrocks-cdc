@@ -50,7 +50,52 @@ public final class ParityService {
     public record Result(long sourceRows, long targetRows, long differences, List<Difference> keys,
             List<Segment> segments, long missingTarget, long targetOnly, long changed, boolean segmentsTruncated,
             boolean truncationEnabled, long truncatedSourceRows, long matchedAfterTruncation) {}
-    public record RepairResult(int inserted, int updated, int unchangedOrMissing, int verified) {}
+    public enum RepairState { COMPLETED, PARTIAL, FAILED, UNKNOWN }
+    public enum RowState {
+        INSERTED, UPDATED, UNCHANGED, FAILED, ROLLED_BACK, UNKNOWN, NOT_ATTEMPTED;
+
+        boolean verified() {
+            return this == INSERTED || this == UPDATED || this == UNCHANGED;
+        }
+    }
+    public record RepairRow(String key, RowState state, String message) {}
+    public record RepairResult(int inserted, int updated, int unchangedOrMissing, int verified,
+                               RepairState state, List<RepairRow> rows) {
+        public RepairResult {
+            state = state == null ? RepairState.COMPLETED : state;
+            rows = rows == null ? List.of() : List.copyOf(rows);
+        }
+    }
+    public record FieldValue(String type, boolean nullValue, String preview, long length, String unit,
+                             boolean previewTruncated, String checksum) {}
+    public record FieldDifference(String sourceColumn, String targetColumn, FieldValue source, FieldValue target) {}
+    public record DifferenceDetail(String key, List<FieldDifference> fields, int differingColumns,
+                                   boolean sourceTextTruncated) {}
+    private static final int MAX_DETAIL_COLUMNS = 50;
+    private static final int MAX_FIELD_PREVIEW = 120;
+
+    DifferenceDetail detail(DataSourceConfig source, DataSourceConfig target, SyncTaskConfig task, Request request,
+                            String token, String expected) throws SQLException {
+        try (var pair = new Tables(source, target, task, request)) {
+            Key key = Key.parse(token, pair.keyKinds);
+            if (!key.token().equals(token)) throw new IllegalArgumentException("非法主键");
+            Row src = pair.find(true, key, false, false, true);
+            Row dst = pair.find(false, key, false, false, true);
+            if (src == null || dst == null || !pair.proof(key, src, dst).equals(expected))
+                throw new IllegalStateException("对账预览已失效，数据或配置发生变化，请重新对账");
+            var fields = new ArrayList<FieldDifference>();
+            int differingColumns = 0;
+            for (int i = key.parts.size(); i < pair.sourceColumns.size(); i++) {
+                FieldValue left = src.details[i], right = dst.details[i];
+                if (left.checksum().equals(right.checksum())) continue;
+                differingColumns++;
+                if (fields.size() < MAX_DETAIL_COLUMNS) {
+                    fields.add(new FieldDifference(pair.sourceColumns.get(i), pair.targetColumns.get(i), left, right));
+                }
+            }
+            return new DifferenceDetail(token, fields, differingColumns, src.truncated);
+        }
+    }
 
     public List<String> columns(DataSourceConfig source, String name) throws SQLException {
         if ("mongodb".equalsIgnoreCase(source.type)) {
@@ -66,6 +111,22 @@ public final class ParityService {
     }
 
     public Result check(DataSourceConfig source, DataSourceConfig target, SyncTaskConfig task, Request request)
+            throws SQLException {
+        return check(source, target, task, request, (left, right) -> {});
+    }
+
+    Result check(DataSourceConfig source, DataSourceConfig target, SyncTaskConfig task, Request request,
+                 java.util.function.BiConsumer<Long, Long> progress) throws SQLException {
+        return check(source, target, task, request, progress, null);
+    }
+
+    @FunctionalInterface
+    private interface DifferenceConsumer {
+        void accept(Difference difference) throws SQLException;
+    }
+
+    private Result check(DataSourceConfig source, DataSourceConfig target, SyncTaskConfig task, Request request,
+                         java.util.function.BiConsumer<Long, Long> progress, DifferenceConsumer observer)
             throws SQLException {
         try (var pair = new Tables(source, target, task, request);
                 var left = pair.scan(true);
@@ -86,6 +147,10 @@ public final class ParityService {
                 String firstKey = minimum(src, dst).token();
                 String lastKey = firstKey;
                 for (int index = 0; index < SEGMENT_SIZE && (src != null || dst != null); index++) {
+                    if ((index & 1023) == 0) {
+                        if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
+                        progress.accept(sourceRows + srcCount, targetRows + dstCount);
+                    }
                     Key key = minimum(src, dst);
                     lastKey = key.token();
                     boolean hasSrc = src != null && src.key.compareTo(key) == 0;
@@ -96,13 +161,19 @@ public final class ParityService {
                         if (!hasSrc) extra++;
                         else if (!hasDst) missing++;
                         else changed++;
-                        if (!differencesTruncated && differences.size() < MAX_DIFFERENCES
-                                && differenceKeyChars + lastKey.length() <= MAX_DIFFERENCE_KEY_CHARS) {
-                            differenceKeyChars += lastKey.length();
-                            differences.add(new Difference(lastKey,
+                        boolean reportable = !differencesTruncated && differences.size() < MAX_DIFFERENCES
+                                && differenceKeyChars + lastKey.length() <= MAX_DIFFERENCE_KEY_CHARS;
+                        if (reportable || observer != null && hasSrc) {
+                            var difference = new Difference(lastKey,
                                     !hasSrc ? "TARGET_ONLY" : !hasDst ? "MISSING_TARGET" : "DIFFERENT",
-                                    hasSrc ? pair.proof(key, src, hasDst ? dst : null) : null));
-                        } else differencesTruncated = true;
+                                    hasSrc ? pair.proof(key, src, hasDst ? dst : null) : null);
+                            if (reportable) {
+                                differenceKeyChars += lastKey.length();
+                                differences.add(difference);
+                            }
+                            if (observer != null && hasSrc) observer.accept(difference);
+                        }
+                        if (!reportable) differencesTruncated = true;
                     }
                     if (hasSrc) {
                         if (src.truncated) {
@@ -128,8 +199,39 @@ public final class ParityService {
                             HexFormat.of().formatHex(srcDigest.digest()), HexFormat.of().formatHex(dstDigest.digest())));
                 } else truncated = true;
             }
+            if (Thread.currentThread().isInterrupted()) throw new java.util.concurrent.CancellationException();
+            progress.accept(sourceRows, targetRows);
             return new Result(sourceRows, targetRows, failures, differences, segments, missing, extra, changed, truncated,
                     pair.truncateSourceText, truncatedRows, matchedAfterTruncation);
+        }
+    }
+
+    Result recheck(DataSourceConfig source, DataSourceConfig target, SyncTaskConfig task,
+                   Request scope, List<String> tokens) throws SQLException {
+        try (var pair = new Tables(source, target, task, scope)) {
+            long sourceRows = 0, targetRows = 0, missing = 0, extra = 0, changed = 0;
+            long truncated = 0, matchedAfterTruncation = 0;
+            var differences = new ArrayList<Difference>();
+            for (String token : tokens) {
+                Key key = Key.parse(token, pair.keyKinds);
+                Row src = pair.find(true, key, false);
+                Row dst = pair.find(false, key, false);
+                if (src != null) sourceRows++;
+                if (dst != null) targetRows++;
+                boolean same = src != null && dst != null && Arrays.equals(src.hash, dst.hash);
+                if (src != null && src.truncated) {
+                    truncated++;
+                    if (same) matchedAfterTruncation++;
+                }
+                if (same || (src == null && dst == null)) continue;
+                String state;
+                if (src == null) { extra++; state = "TARGET_ONLY"; }
+                else if (dst == null) { missing++; state = "MISSING_TARGET"; }
+                else { changed++; state = "DIFFERENT"; }
+                differences.add(new Difference(token, state, src == null ? null : pair.proof(key, src, dst)));
+            }
+            return new Result(sourceRows, targetRows, differences.size(), differences, List.of(),
+                    missing, extra, changed, false, pair.truncateSourceText, truncated, matchedAfterTruncation);
         }
     }
 
@@ -141,51 +243,294 @@ public final class ParityService {
             throw new IllegalArgumentException("补数要求确认源/目标停写，并提交最近对账预览中的 1 至 500 个主键及校验凭据");
         }
         try (var pair = new Tables(source, target, task, request)) {
-            boolean starrocks = "starrocks".equals(pair.target.type);
-            if (starrocks && pair.targetColumns.size() != pair.target.columns().size()) {
+            if ("starrocks".equals(pair.target.type) && pair.targetColumns.size() != pair.target.columns().size())
                 throw new IllegalArgumentException("StarRocks 补数要求任务覆盖目标表全部字段");
-            }
-            Set<Key> keys = new TreeSet<>();
-            for (String token : request.keys) {
-                Key key = Key.parse(token, pair.keyKinds);
-                if (!key.token().equals(token) || !keys.add(key) || !request.expected.containsKey(token)) {
-                    throw new IllegalArgumentException("重复或非法主键，请重新对账");
-                }
-            }
-            if (!starrocks) pair.target.connection.setAutoCommit(false);
-            int inserted = 0, updated = 0, verified = 0;
-            try {
-                // Preflight the entire preview before the first write. Do not accumulate LOB payloads.
-                for (Key key : keys) pair.requirePreview(key, request.expected.get(key.token()), false);
-                for (Key key : keys) {
-                    Row dst = pair.find(false, key, false, !starrocks);
-                    Row src = pair.find(true, key, true);
-                    if (src == null || !pair.proof(key, src, dst).equals(request.expected.get(key.token())))
-                        throw new IllegalStateException("补数前源或目标数据已变化，请重新对账");
-                    if (dst == null) {
-                        pair.insert(List.of(src)); inserted++;
-                    } else if (!Arrays.equals(src.hash, dst.hash)) {
-                        if (starrocks) pair.insert(List.of(src));
-                        else pair.update(src);
-                        updated++;
-                    }
-                    Row actual = pair.find(false, key, false, !starrocks);
-                    if (actual == null || !Arrays.equals(src.hash, actual.hash)) {
-                        throw new SQLException("补数后校验失败，请重新对账");
-                    }
-                    verified++;
-                }
-                if (!starrocks) pair.target.connection.commit();
-            } catch (SQLException | RuntimeException e) {
-                if (!starrocks) {
-                    try { pair.target.connection.rollback(); } catch (SQLException rollback) { e.addSuppressed(rollback); }
-                } else {
-                    throw new SQLException("StarRocks 不支持本次多行补数的原子回滚，可能已部分写入；请重新对账", e);
-                }
-                throw e;
-            }
-            return new RepairResult(inserted, updated, keys.size() - inserted - updated, verified);
+            return repair(pair, request);
         }
+    }
+
+    private RepairResult repair(Tables pair, Request request) throws SQLException {
+        boolean starrocks = "starrocks".equals(pair.target.type);
+        Set<Key> keys = new TreeSet<>();
+        for (String token : request.keys) {
+            Key key = Key.parse(token, pair.keyKinds);
+            if (!key.token().equals(token) || !keys.add(key) || !request.expected.containsKey(token)) {
+                throw new IllegalArgumentException("重复或非法主键，请重新对账");
+            }
+        }
+        if (!starrocks) pair.target.connection.setAutoCommit(false);
+        var rows = new ArrayList<RepairRow>();
+        Key current = null;
+        boolean writeAttempted = false;
+        boolean committing = false;
+        String step = "补数前复核失败，请重新对账";
+        try {
+            // Preflight the entire preview before the first write.
+            for (Key key : keys) {
+                current = key;
+                pair.requirePreview(key, request.expected.get(key.token()), false);
+            }
+            for (Key key : keys) {
+                current = key;
+                writeAttempted = false;
+                step = "补数前复核失败，请重新对账";
+                Row dst = pair.find(false, key, false, !starrocks);
+                Row src = pair.find(true, key, true);
+                if (src == null || !pair.proof(key, src, dst).equals(request.expected.get(key.token())))
+                    throw new IllegalStateException(step);
+                RowState state = dst == null ? RowState.INSERTED
+                        : Arrays.equals(src.hash, dst.hash) ? RowState.UNCHANGED : RowState.UPDATED;
+                if (state != RowState.UNCHANGED) {
+                    step = "写入结果未确认，请重新对账";
+                    writeAttempted = true;
+                    if (starrocks || state == RowState.INSERTED) pair.insert(List.of(src));
+                    else pair.update(src);
+                }
+                step = "补数后复核失败，请重新对账";
+                Row actual = pair.find(false, key, false, !starrocks);
+                if (actual == null || !Arrays.equals(src.hash, actual.hash)) throw new SQLException(step);
+                rows.add(new RepairRow(key.token(), state, null));
+            }
+            if (!starrocks) {
+                committing = true;
+                pair.target.connection.commit();
+            }
+        } catch (SQLException | RuntimeException e) {
+            boolean rollbackConfirmed = false;
+            if (!starrocks) {
+                try {
+                    pair.target.connection.rollback();
+                    rollbackConfirmed = !committing;
+                } catch (SQLException rollback) {
+                    e.addSuppressed(rollback);
+                }
+                RowState writeState = rollbackConfirmed ? RowState.ROLLED_BACK : RowState.UNKNOWN;
+                rows.replaceAll(row -> row.state == RowState.UNCHANGED ? row
+                        : new RepairRow(row.key, writeState, rollbackConfirmedMessage(writeState)));
+            }
+            if (!committing && current != null) {
+                RowState state = !writeAttempted ? RowState.FAILED
+                        : rollbackConfirmed ? RowState.ROLLED_BACK : RowState.UNKNOWN;
+                rows.add(new RepairRow(current.token(), state, step));
+            }
+            Set<String> processed = new HashSet<>();
+            for (RepairRow row : rows) processed.add(row.key);
+            for (Key key : keys) {
+                if (!processed.contains(key.token()))
+                    rows.add(new RepairRow(key.token(), RowState.NOT_ATTEMPTED, null));
+            }
+            return repairResult(rows, false);
+        }
+        return repairResult(rows, true);
+    }
+
+    RepairResult replayCurrentRow(DataSourceConfig source, DataSourceConfig target, SyncTaskConfig task,
+                                  String table, Map<String, String> keyValues) throws SQLException {
+        var scope = new Request(table, null, null, null, null);
+        try (var pair = new Tables(source, target, task, scope)) {
+            if ("starrocks".equals(pair.target.type) && pair.targetColumns.size() != pair.target.columns().size())
+                throw new IllegalArgumentException("StarRocks 重放要求任务覆盖目标表全部字段");
+            List<String> parts = new ArrayList<>();
+            for (String column : pair.targetColumns.subList(0, pair.keyKinds.size())) {
+                String value = keyValues.get(column.toLowerCase(Locale.ROOT));
+                if (value == null) throw new IllegalArgumentException("死信主键与当前映射不匹配");
+                parts.add(value);
+            }
+            if (parts.size() != keyValues.size()) throw new IllegalArgumentException("死信主键已变更");
+            String keyToken = parts.size() == 1 && pair.keyKinds.get(0) == KeyKind.NUMBER ? parts.get(0)
+                    : JSON.valueToTree(parts).toString();
+            Key key = Key.parse(keyToken, pair.keyKinds);
+            Row current = pair.find(true, key, false);
+            if (current == null) throw new IllegalArgumentException("源记录已不存在，需人工核验");
+            var destination = pair.find(false, key, false);
+            String token = key.token();
+            return repair(pair, scope.withRepair(List.of(token), Map.of(token, pair.proof(key, current, destination)), true));
+        }
+    }
+
+    interface ResyncListener {
+        void checkCancelled();
+        void scanning(long sourceRows, long targetRows);
+        void applying() throws IOException;
+        void applied(RepairResult batch, long offset, long elapsedMs) throws IOException;
+        void verifying();
+    }
+
+    public record ResyncResult(long sourceRows, long targetRows, long missingTarget, long contentDifferences,
+                               long targetOnly, long sourceRowsTruncated) {}
+
+    ResyncResult resync(DataSourceConfig source, DataSourceConfig target, SyncTaskConfig task,
+                        Request scope, java.nio.file.Path spool, long offset, String writeMode, ResyncListener listener) throws SQLException, IOException {
+        listener.checkCancelled();
+        try (var writer = new Tables(source, target, task, scope)) {
+            if ("starrocks".equals(writer.target.type) && writer.targetColumns.size() != writer.target.columns().size())
+                throw new IllegalArgumentException("StarRocks 重同步要求任务覆盖目标表全部字段");
+            var streamLoad = "STREAM_LOAD".equals(writeMode)
+                    ? new StarRocksResyncLoad(target, String.join(".", writer.target.tablePath)) : null;
+            if (streamLoad != null && writer.targetColumns.stream().anyMatch("__op"::equalsIgnoreCase))
+                throw new IllegalArgumentException("Stream Load 重同步不支持 __op 保留字段");
+            if (offset < 0) {
+                // Finish the read scan before writing, so a streaming cursor never holds target read locks across a batch.
+                try (var out = new DataOutputStream(new BufferedOutputStream(java.nio.file.Files.newOutputStream(spool)))) {
+                    long[] bytes = {0};
+                    check(source, target, task, scope, (left, right) -> {
+                        listener.checkCancelled();
+                        listener.scanning(left, right);
+                    }, difference -> {
+                        byte[] key = difference.key().getBytes(StandardCharsets.UTF_8);
+                        bytes[0] += Integer.BYTES + key.length + 64;
+                        if (bytes[0] > 512L * 1024 * 1024)
+                            throw new IllegalStateException("差异主键超过重同步暂存上限，尚未写入。请使用主键范围对账");
+                        try {
+                            out.writeInt(key.length);
+                            out.write(key);
+                            out.write(difference.expected().getBytes(StandardCharsets.US_ASCII));
+                        } catch (IOException e) {
+                            throw new java.io.UncheckedIOException(e);
+                        }
+                    });
+                    out.writeInt(-1);
+                }
+                listener.checkCancelled();
+                listener.applying();
+            } else {
+                listener.applying();
+            }
+            long position = Math.max(0, offset);
+            var batch = new LinkedHashMap<String, String>();
+            int batchSize = streamLoad != null && writer.keyKinds.size() == 1 ? 3000
+                    : "starrocks".equals(writer.target.type) ? 500 : 100;
+            try (var input = new DataInputStream(new BufferedInputStream(java.nio.file.Files.newInputStream(spool)))) {
+                input.skipNBytes(position);
+                for (int length = input.readInt(); length != -1; length = input.readInt()) {
+                    if (length < 1 || length > 98_304) throw new IOException("重同步暂存记录损坏");
+                    byte[] key = new byte[length], expected = new byte[64];
+                    input.readFully(key);
+                    input.readFully(expected);
+                    batch.put(new String(key, StandardCharsets.UTF_8), new String(expected, StandardCharsets.US_ASCII));
+                    position += Integer.BYTES + length + 64;
+                    if (batch.size() == batchSize) applyResyncBatch(writer, scope, batch, position, offset >= 0, streamLoad, listener);
+                }
+            }
+            if (!batch.isEmpty()) applyResyncBatch(writer, scope, batch, position, offset >= 0, streamLoad, listener);
+        }
+        listener.checkCancelled();
+        listener.verifying();
+        var verified = check(source, target, task, scope, (left, right) -> listener.checkCancelled());
+        return new ResyncResult(verified.sourceRows(), verified.targetRows(), verified.missingTarget(),
+                verified.changed(), verified.targetOnly(), verified.truncatedSourceRows());
+    }
+
+    private void applyResyncBatch(Tables writer, Request scope, Map<String, String> batch, long offset,
+                                  boolean resumed, StarRocksResyncLoad streamLoad, ResyncListener listener) throws SQLException, IOException {
+        listener.checkCancelled();
+        long started = System.nanoTime();
+        RepairResult result;
+        if ("starrocks".equals(writer.target.type)) {
+            result = starRocksBatch(writer, batch, streamLoad);
+        } else {
+            if (resumed || hasText(scope.timeColumn)) {
+                for (var entry : batch.entrySet()) {
+                    var key = Key.parse(entry.getKey(), writer.keyKinds);
+                    var source = writer.find(true, key, false);
+                    var target = writer.find(false, key, false);
+                    if (source != null && target != null && ((resumed && Arrays.equals(source.hash,target.hash))
+                            || (hasText(scope.timeColumn)&&writer.proof(key,source,null).equals(entry.getValue()))))
+                        entry.setValue(writer.proof(key, source, target));
+                }
+            }
+            result = repair(writer, scope.withRepair(List.copyOf(batch.keySet()), Map.copyOf(batch), true));
+        }
+        if (result.state() != RepairState.COMPLETED)
+            throw new IllegalStateException("批次未全部验证成功。已确认的批次保留，可确认停写后续跑");
+        listener.applied(result, offset, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+        batch.clear();
+    }
+
+    private RepairResult starRocksBatch(Tables pair, Map<String, String> expected, StarRocksResyncLoad streamLoad) throws SQLException {
+        var keys = expected.keySet().stream().map(token -> Key.parse(token, pair.keyKinds)).toList();
+        var destination = pair.findGroup(false, keys);
+        var results = new ArrayList<RepairRow>();
+        var pending = new ArrayList<Row>();
+        long bytes = 0;
+        var wanted = new HashSet<>(keys);
+        try (var cursor = pair.queryKeys(true, keys, true, false, false)) {
+            for (Row source; (source = cursor.next()) != null;) {
+                Key key = source.key;
+                if (!wanted.remove(key)) throw new IllegalStateException("源主键查询返回额外或重复记录");
+                Row target = destination.get(key);
+                if (target != null && Arrays.equals(source.hash, target.hash)) {
+                    results.add(new RepairRow(key.token(), RowState.UNCHANGED, null));
+                    continue;
+                }
+                if (!pair.proof(key, source, target).equals(expected.get(key.token()))
+                        && !(pair.timeColumn!=null && pair.proof(key,source,null).equals(expected.get(key.token()))))
+                    throw new IllegalStateException("对账数据已变化，请重新扫描");
+                long size = 64;
+                for (Object value : source.values) {
+                    size += value instanceof byte[] binary ? 3L * binary.length
+                            : value instanceof String text ? 8L * text.length() : 64L;
+                }
+                if (!pending.isEmpty() && (bytes + size > 16L * 1024 * 1024
+                        || (streamLoad == null && (long) (pending.size() + 1) * pair.targetColumns.size() > 10_000))) {
+                    verifyStarRocksWrite(pair, destination, pending, results, streamLoad);
+                    bytes = 0;
+                }
+                pending.add(source);
+                bytes += size;
+            }
+        }
+        if (!wanted.isEmpty()) throw new IllegalStateException("源主键已变化，请重新扫描");
+        verifyStarRocksWrite(pair, destination, pending, results, streamLoad);
+        return repairResult(results, true);
+    }
+
+    private void verifyStarRocksWrite(Tables pair, Map<Key, Row> previous, List<Row> rows,
+                                      List<RepairRow> outcome, StarRocksResyncLoad streamLoad) throws SQLException {
+        if (rows.isEmpty()) return;
+        if (streamLoad == null) pair.insert(rows);
+        else {
+            var payload = new ArrayList<Map<String, Object>>(rows.size());
+            for (var row : rows) {
+                var values = new LinkedHashMap<String, Object>();
+                for (int i = 0; i < pair.targetColumns.size(); i++) {
+                    values.put(pair.targetColumns.get(i), StarRocksResyncLoad.value(row.values[i]));
+                }
+                payload.add(values);
+            }
+            streamLoad.write(payload);
+        }
+        var actual = pair.findGroup(false, rows.stream().map(Row::key).toList());
+        for (var row : rows) {
+            var readback = actual.get(row.key);
+            if (readback == null || !Arrays.equals(row.hash, readback.hash))
+                throw new SQLException("StarRocks 批次写入结果未确认");
+            outcome.add(new RepairRow(row.key.token(),
+                    previous.containsKey(row.key) ? RowState.UPDATED : RowState.INSERTED, null));
+        }
+        rows.clear();
+    }
+
+    private static String rollbackConfirmedMessage(RowState state) {
+        return state == RowState.ROLLED_BACK ? "事务已回滚" : "事务结果未确认，请重新对账";
+    }
+
+    private static RepairResult repairResult(List<RepairRow> rows, boolean completed) {
+        int inserted = 0, updated = 0, unchanged = 0;
+        boolean unknown = false;
+        for (RepairRow row : rows) {
+            switch (row.state) {
+                case INSERTED -> inserted++;
+                case UPDATED -> updated++;
+                case UNCHANGED -> unchanged++;
+                case UNKNOWN -> unknown = true;
+                default -> { }
+            }
+        }
+        RepairState state = completed ? RepairState.COMPLETED
+                : inserted + updated > 0 ? RepairState.PARTIAL
+                : unknown ? RepairState.UNKNOWN : RepairState.FAILED;
+        return new RepairResult(inserted, updated, unchanged, inserted + updated + unchanged, state, rows);
     }
 
     private static Key minimum(Row a, Row b) {
@@ -244,7 +589,7 @@ public final class ParityService {
         static String decimal(BigDecimal value) { return value.stripTrailingZeros().toPlainString(); }
     }
 
-    private record Row(Key key, byte[] hash, Object[] values, boolean truncated) {}
+    private record Row(Key key, byte[] hash, Object[] values, boolean truncated, FieldValue[] details) {}
 
     private static MessageDigest digest() {
         try {
@@ -267,11 +612,11 @@ public final class ParityService {
         if (value == null) { md.update((byte)0); return md.digest(); }
         if (value instanceof byte[] binary) { md.update((byte)2); md.update(binary); }
         else if (value instanceof Blob blob) {
-            try (var in = blob.getBinaryStream()) { binaryHash(md, in, false, null); }
+            try (var in = blob.getBinaryStream()) { binaryHash(md, in, false, null, null); }
             catch (IOException e) { throw new SQLException("BLOB 读取失败", e); }
             finally { blob.free(); }
         } else if (value instanceof Clob clob) {
-            try (var reader = clob.getCharacterStream()) { textHash(md, reader, false, null); }
+            try (var reader = clob.getCharacterStream()) { textHash(md, reader, false, null, null); }
             catch (IOException e) { throw new SQLException("CLOB 读取失败", e); }
             finally { clob.free(); }
         } else if (value instanceof CharSequence text) {
@@ -281,26 +626,58 @@ public final class ParityService {
                     || value instanceof java.time.temporal.TemporalAccessor || value instanceof UUID))
                 throw new IllegalArgumentException("不支持的对账字段类型: " + value.getClass().getSimpleName());
             md.update((byte)3);
-            String normalized = value instanceof Boolean bool ? (bool ? "1" : "0")
-                    : value instanceof Double d && !Double.isFinite(d) ? d.toString()
-                    : value instanceof Float f && !Float.isFinite(f) ? f.toString()
-                    : value instanceof Number ? new BigDecimal(value.toString()).stripTrailingZeros().toPlainString()
-                    : value instanceof Timestamp time ? time.toLocalDateTime().toString() : value.toString();
-            md.update(normalized.getBytes(StandardCharsets.UTF_8));
+            md.update(scalarText(value).getBytes(StandardCharsets.UTF_8));
         }
         return md.digest();
     }
 
+    private static String scalarText(Object value) {
+        return value instanceof Boolean bool ? (bool ? "1" : "0")
+                    : value instanceof Double d && !Double.isFinite(d) ? d.toString()
+                    : value instanceof Float f && !Float.isFinite(f) ? f.toString()
+                    : value instanceof Number ? new BigDecimal(value.toString()).stripTrailingZeros().toPlainString()
+                    : value instanceof Timestamp time ? time.toLocalDateTime().toString() : value.toString();
+    }
+
+    private static final class Sample {
+        private final StringBuilder prefix = new StringBuilder();
+        private long length;
+        private String unit = "字符";
+        private boolean nullValue = true;
+
+        void text(CharSequence chars, int count) {
+            nullValue = false;
+            length += count;
+            prefix.append(chars, 0, Math.min(count, MAX_FIELD_PREVIEW - prefix.length()));
+        }
+
+        void bytes(int count) {
+            nullValue = false;
+            unit = "字节";
+            length += count;
+        }
+
+        FieldValue value(String type, byte[] hash) {
+            boolean limited = "字符".equals(unit) && length > prefix.length();
+            if (limited && !prefix.isEmpty() && Character.isHighSurrogate(prefix.charAt(prefix.length() - 1)))
+                prefix.setLength(prefix.length() - 1);
+            return new FieldValue(type, nullValue, nullValue || "字节".equals(unit) ? null : prefix.toString(),
+                    length, unit, limited, HexFormat.of().formatHex(hash));
+        }
+    }
+
     /** A streaming field digest with identical framing for CLOB and VARCHAR / BLOB and byte[]. */
-    private static Object textHash(MessageDigest md, Reader reader, boolean retain, int[] budget) throws IOException {
+    private static Object textHash(MessageDigest md, Reader reader, boolean retain, int[] budget, Sample sample) throws IOException {
         if (reader == null) { md.update((byte)0); return null; }
         md.update((byte)1);
+        if (sample != null) sample.text("", 0);
         StringBuilder value = retain ? new StringBuilder() : null;
         try (var writer = new OutputStreamWriter(new DigestOutputStream(OutputStream.nullOutputStream(), md), StandardCharsets.UTF_8)) {
             char[] buf = new char[8192];
             int n, total = 0;
             while ((n = reader.read(buf)) != -1) {
                 writer.write(buf, 0, n);
+                if (sample != null) sample.text(java.nio.CharBuffer.wrap(buf, 0, n), n);
                 if (retain) {
                     total += n;
                     consumeBudget(total, n * 2, budget);
@@ -312,11 +689,12 @@ public final class ParityService {
     }
 
     private static Object reconciliationText(MessageDigest field, Reader reader, boolean retain,
-                                              int[] budget, boolean truncate, boolean[] truncatedRow)
+                                              int[] budget, boolean truncate, boolean[] truncatedRow, Sample sample)
             throws IOException {
-        if (!truncate || reader == null) return textHash(field, reader, retain, budget);
+        if (!truncate || reader == null) return textHash(field, reader, retain, budget, sample);
         var prefix = Utf8TextLimit.prefix(reader, Utf8TextLimit.STARROCKS_MAX_BYTES);
         truncatedRow[0] |= prefix.truncated();
+        if (sample != null) sample.text(prefix.text(), prefix.text().length());
         field.update((byte) 1);
         field.update(prefix.text().getBytes(StandardCharsets.UTF_8));
         if (!retain) return null;
@@ -324,13 +702,15 @@ public final class ParityService {
         return prefix.text();
     }
 
-    private static Object binaryHash(MessageDigest md, InputStream in, boolean retain, int[] budget) throws IOException {
+    private static Object binaryHash(MessageDigest md, InputStream in, boolean retain, int[] budget, Sample sample) throws IOException {
         if (in == null) { md.update((byte)0); return null; }
         md.update((byte)2);
+        if (sample != null) sample.bytes(0);
         ByteArrayOutputStream value = retain ? new ByteArrayOutputStream() : null;
         byte[] buf = new byte[8192]; int n, total = 0;
         while ((n = in.read(buf)) != -1) {
             md.update(buf, 0, n);
+            if (sample != null) sample.bytes(n);
             if (retain) {
                 total += n; consumeBudget(total, n, budget); value.write(buf, 0, n);
             }
@@ -350,8 +730,9 @@ public final class ParityService {
         private final int[] types;
         private final boolean retain;
         private final boolean truncateText;
+        private final String[] typeNames;
 
-        Cursor(PreparedStatement statement, List<KeyKind> keyKinds, boolean retain, boolean truncateText) throws SQLException {
+        Cursor(PreparedStatement statement, List<KeyKind> keyKinds, boolean retain, boolean truncateText, boolean detail) throws SQLException {
             this.statement = statement;
             this.keyKinds = keyKinds;
             this.retain = retain;
@@ -360,7 +741,11 @@ public final class ParityService {
                 this.rows = statement.executeQuery();
                 var meta = rows.getMetaData();
                 this.types = new int[meta.getColumnCount()];
-                for (int i=0;i<types.length;i++) types[i]=meta.getColumnType(i+1);
+                this.typeNames = detail ? new String[types.length] : null;
+                for (int i=0;i<types.length;i++) {
+                    types[i]=meta.getColumnType(i+1);
+                    if (detail) typeNames[i] = meta.getColumnTypeName(i+1);
+                }
             } catch (SQLException e) {
                 statement.close();
                 throw e;
@@ -382,6 +767,7 @@ public final class ParityService {
             }
             previous = key;
             Object[] values = retain ? new Object[types.length] : null;
+            FieldValue[] details = typeNames == null ? null : new FieldValue[types.length];
             int[] budget = { MAX_REPAIR_ROW };
             boolean[] truncatedRow = {false};
             var md = digest();
@@ -392,36 +778,48 @@ public final class ParityService {
                     continue;
                 }
                 var field = digest();
+                Sample sample = details == null ? null : new Sample();
                 Object value;
                 try {
                     switch (types[i]) {
                         case Types.CHAR, Types.VARCHAR, Types.LONGVARCHAR, Types.NCHAR, Types.NVARCHAR,
                                 Types.LONGNVARCHAR, Types.CLOB, Types.NCLOB -> {
-                            try (var reader = rows.getCharacterStream(i+1)) { value=reconciliationText(field,reader,retain,budget,truncateText,truncatedRow); }
+                            try (var reader = rows.getCharacterStream(i+1)) { value=reconciliationText(field,reader,retain,budget,truncateText,truncatedRow,sample); }
                         }
                         case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB -> {
-                            try (var in=rows.getBinaryStream(i+1)) { value=binaryHash(field,in,retain,budget); }
+                            try (var in=rows.getBinaryStream(i+1)) { value=binaryHash(field,in,retain,budget,sample); }
                         }
                         default -> {
                             value=rows.getObject(i+1);
                             if (value instanceof Clob clob) {
-                                try (var reader=clob.getCharacterStream()) { value=reconciliationText(field,reader,retain,budget,truncateText,truncatedRow); }
+                                try (var reader=clob.getCharacterStream()) { value=reconciliationText(field,reader,retain,budget,truncateText,truncatedRow,sample); }
                                 finally { clob.free(); }
                             } else if (value instanceof Blob blob) {
-                                try (var in=blob.getBinaryStream()) { value=binaryHash(field,in,retain,budget); }
+                                try (var in=blob.getBinaryStream()) { value=binaryHash(field,in,retain,budget,sample); }
                                 finally { blob.free(); }
                             } else {
-                                md.update(fieldHash(value));
+                                byte[] hash = fieldHash(value);
+                                md.update(hash);
+                                if (sample != null) {
+                                    if (value instanceof byte[] binary) sample.bytes(binary.length);
+                                    else if (value != null) {
+                                        String text = scalarText(value);
+                                        sample.text(text, text.length());
+                                    }
+                                    details[i] = sample.value(typeNames[i], hash);
+                                }
                                 if (retain) values[i]=value;
                                 continue;
                             }
                         }
                     }
                 } catch (IOException e) { throw new SQLException("大字段读取/补数预算失败",e); }
-                md.update(field.digest());
+                byte[] hash = field.digest();
+                md.update(hash);
+                if (sample != null) details[i] = sample.value(typeNames[i], hash);
                 if (retain) values[i]=value;
             }
-            return new Row(key, md.digest(), values, truncatedRow[0]);
+            return new Row(key, md.digest(), values, truncatedRow[0], details);
         }
 
         @Override public void close() throws SQLException { statement.close(); }
@@ -484,8 +882,8 @@ public final class ParityService {
         private final String proofScope;
         private final boolean truncateSourceText;
         private final String timeColumn;
-        private final Timestamp from;
-        private final Timestamp to;
+        private final LocalDateTime from;
+        private final LocalDateTime to;
         private final BigDecimal keyFrom;
         private final BigDecimal keyTo;
 
@@ -518,7 +916,7 @@ public final class ParityService {
             timeColumn = hasText(request.timeColumn) ? request.timeColumn : null;
             from = timestamp(request.from);
             to = timestamp(request.to);
-            if ((from != null || to != null) && timeColumn == null || from != null && to != null && !from.before(to)) {
+            if ((from != null || to != null) && timeColumn == null || from != null && to != null && !from.isBefore(to)) {
                 throw new IllegalArgumentException("请填写有效的时间字段和范围");
             }
             source = new Table(src, table);
@@ -653,7 +1051,7 @@ public final class ParityService {
         Cursor scan(boolean left) throws SQLException {
             Table table=left ? source : target;
             table.beginRead();
-            return query(left, null, false, false);
+            return query(left, null, false, false, false);
         }
 
         Row find(boolean left, Key key, boolean retain) throws SQLException {
@@ -661,7 +1059,11 @@ public final class ParityService {
         }
 
         Row find(boolean left, Key key, boolean retain, boolean lock) throws SQLException {
-            try (Cursor cursor=query(left,key,retain,lock)) {
+            return find(left, key, retain, lock, false);
+        }
+
+        Row find(boolean left, Key key, boolean retain, boolean lock, boolean detail) throws SQLException {
+            try (Cursor cursor=query(left,key,retain,lock,detail)) {
                 Row row=cursor.next();
                 if (row!=null && (row.key.compareTo(key)!=0 || cursor.next()!=null))
                     throw new IllegalArgumentException("主键查询结果不精确（可能存在排序规则或大小写差异）");
@@ -669,7 +1071,24 @@ public final class ParityService {
             }
         }
 
-        Cursor query(boolean left, Key key, boolean retain, boolean lock) throws SQLException {
+        Cursor query(boolean left, Key key, boolean retain, boolean lock, boolean detail) throws SQLException {
+            return queryKeys(left, key == null ? List.of() : List.of(key), retain, lock, detail);
+        }
+
+        Map<Key, Row> findGroup(boolean left, List<Key> keys) throws SQLException {
+            var rows = new HashMap<Key, Row>();
+            var allowed = new HashSet<>(keys);
+            try (var cursor = queryKeys(left, keys, false, false, false)) {
+                for (Row row; (row = cursor.next()) != null;) {
+                    if (!allowed.contains(row.key) || rows.put(row.key, row) != null)
+                        throw new IllegalArgumentException("主键批量查询结果不精确");
+                }
+            }
+            return rows;
+        }
+
+        Cursor queryKeys(boolean left, List<Key> lookup, boolean retain, boolean lock, boolean detail)
+                throws SQLException {
             Table table=left ? source : target;
             List<String> columns=left ? sourceColumns : targetColumns;
             List<String> pk=columns.subList(0,keyKinds.size());
@@ -677,10 +1096,17 @@ public final class ParityService {
             boolean sqlServerLock = lock && table.dialect instanceof JdbcDialect.SqlServerDialect;
             if (sqlServerLock) sql += " WITH (UPDLOCK, HOLDLOCK)";
             List<String> conditions=new ArrayList<>();
-            if(key!=null) for(String col:pk) conditions.add(table.quote(col)+" = ?");
+            if (!lookup.isEmpty()) {
+                if (pk.size() == 1 && lookup.size() > 1) {
+                    conditions.add(table.quote(pk.get(0)) + " IN (" + String.join(",", Collections.nCopies(lookup.size(), "?")) + ")");
+                } else {
+                    String tuple = "(" + String.join(" AND ", pk.stream().map(col -> table.quote(col) + " = ?").toList()) + ")";
+                    conditions.add("(" + String.join(" OR ", Collections.nCopies(lookup.size(), tuple)) + ")");
+                }
+            }
             if (keyFrom != null) conditions.add(table.quote(pk.get(0)) + " >= ?");
             if (keyTo != null) conditions.add(table.quote(pk.get(0)) + " < ?");
-            boolean scoped=timeColumn!=null && (key==null || left);
+            boolean scoped=timeColumn!=null && (lookup.isEmpty() || left);
             if(scoped) {
                 String timeSql=table.quote(columns.get(sourceColumns.indexOf(findColumn(sourceColumns,timeColumn))));
                 if(from!=null) conditions.add(timeSql+" >= ?");
@@ -702,20 +1128,27 @@ public final class ParityService {
             var statement=table.connection.prepareStatement(sql);
             try {
                 statement.setQueryTimeout(120);
-                if(key==null) {
+                if(lookup.isEmpty()) {
                     boolean mysqlStreaming=table.connection.getClass().getName().startsWith("com.mysql.cj.jdbc.");
                     statement.setFetchSize(mysqlStreaming ? Integer.MIN_VALUE : 1000);
                 }
                 int param=1;
-                if(key!=null) for(Object value:key.parts) statement.setObject(param++,value);
+                for (Key key : lookup) for(Object value:key.parts) statement.setObject(param++,value);
                 if (keyFrom != null) statement.setBigDecimal(param++, keyFrom);
                 if (keyTo != null) statement.setBigDecimal(param++, keyTo);
-                if(scoped && from!=null) statement.setTimestamp(param++,from);
-                if(scoped && to!=null) statement.setTimestamp(param,to);
-                return new Cursor(statement,keyKinds,retain,left && truncateSourceText);
+                if (scoped && from != null) bindWindowBoundary(table, statement, param++, from);
+                if (scoped && to != null) bindWindowBoundary(table, statement, param, to);
+                return new Cursor(statement,keyKinds,retain,left && truncateSourceText,detail);
             } catch(SQLException|RuntimeException e) {
                 statement.close(); throw e;
             }
+        }
+
+        private void bindWindowBoundary(Table table, PreparedStatement statement, int index, LocalDateTime time)
+                throws SQLException {
+            // Connector/J treats Timestamp as an instant and can shift a wall-clock bound into the configured DB zone.
+            if (table.dialect instanceof JdbcDialect.MySqlDialect) statement.setObject(index, time);
+            else statement.setTimestamp(index, Timestamp.valueOf(time));
         }
 
         void insert(List<Row> rows) throws SQLException {
@@ -776,10 +1209,10 @@ public final class ParityService {
         }
     }
 
-    private static Timestamp timestamp(String value) {
+    private static LocalDateTime timestamp(String value) {
         if (!hasText(value)) return null;
         try {
-            return Timestamp.valueOf(LocalDateTime.parse(value));
+            return LocalDateTime.parse(value);
         } catch (java.time.format.DateTimeParseException e) {
             throw new IllegalArgumentException("时间格式应为 yyyy-MM-ddTHH:mm[:ss]", e);
         }

@@ -148,6 +148,35 @@ public class DiagnosticService {
         }
     }
 
+    enum RestoreSlotStatus { RETAINED, MISSING, ACTIVE, INVALID, UNAVAILABLE }
+
+    RestoreSlotStatus restoreSlotStatus(PlatformModels.DataSourceConfig source, String type, String slot) {
+        boolean kingbase = "kingbase".equals(type);
+        String expectedPlugin = kingbase ? "syslogical_output" : "pgoutput";
+        List<String> catalogs = kingbase ? List.of("sys_replication_slots", "pg_replication_slots")
+                : List.of("pg_replication_slots");
+        try (var connection = DriverManager.getConnection(buildJdbcUrl(source), source.username, source.password)) {
+            for (String catalog : catalogs) {
+                try (var statement = connection.prepareStatement("SELECT database = current_database(), plugin, active, "
+                        + "restart_lsn FROM " + catalog + " WHERE slot_name = ?")) {
+                    statement.setQueryTimeout(5);
+                    statement.setString(1, slot);
+                    try (var rows = statement.executeQuery()) {
+                        if (!rows.next()) return RestoreSlotStatus.MISSING;
+                        if (!rows.getBoolean(1) || !expectedPlugin.equals(rows.getString(2))
+                                || rows.getString(4) == null) return RestoreSlotStatus.INVALID;
+                        return rows.getBoolean(3) ? RestoreSlotStatus.ACTIVE : RestoreSlotStatus.RETAINED;
+                    }
+                } catch (SQLException e) {
+                    if (!"42P01".equals(e.getSQLState())) return RestoreSlotStatus.UNAVAILABLE;
+                }
+            }
+        } catch (SQLException e) {
+            return RestoreSlotStatus.UNAVAILABLE;
+        }
+        return RestoreSlotStatus.UNAVAILABLE;
+    }
+
     private DiagnosticReport checkMongo(PlatformModels.DataSourceConfig ds) {
         DiagnosticReport report = new DiagnosticReport();
         report.type = "mongodb";
@@ -1272,6 +1301,7 @@ public class DiagnosticService {
                         String tbl = rs.getString(2);
                         String full = db + "." + tbl;
                         long rows = rs.getLong(3);
+                        if (rs.wasNull()) rows = -1;
                         tables.add(buildTableItem(db, tbl, full, colMap.getOrDefault(full, 0), rows,
                                 pkMap.getOrDefault(full, List.of())));
                     }
@@ -1318,9 +1348,9 @@ public class DiagnosticService {
             // 读取系统统计视图估算行数，避免大表拉取超时
             Map<String, Long> estRows = new LinkedHashMap<>();
             try (ResultSet rs = st.executeQuery(
-                    "SELECT n.nspname, c.relname, GREATEST(c.reltuples::bigint, 0) "
+                    "SELECT n.nspname, c.relname, c.reltuples::bigint "
                             + "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-                            + "WHERE c.relkind = 'r' AND n.nspname NOT IN ('pg_catalog','information_schema','sys','sysmac','sysaudit','anon')")) {
+                            + "WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema','sys','sysmac','sysaudit','anon')")) {
                 while (rs.next()) {
                     estRows.put(rs.getString(1) + "." + rs.getString(2), rs.getLong(3));
                 }

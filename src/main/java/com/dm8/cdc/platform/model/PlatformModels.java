@@ -46,6 +46,7 @@ public final class PlatformModels {
         public String targetDatabase;
         public String tablePrefix = "";
         public boolean lowerCaseTableName = true;
+        public boolean allowSharedTarget;
         public Map<String, String> customMappings = new LinkedHashMap<>();
         public Map<String, Map<String, String>> tableColumns = new LinkedHashMap<>();
         public boolean dlqEnabled;
@@ -64,6 +65,7 @@ public final class PlatformModels {
         public int snapshotChunkSize = 100000;
         /** 达梦 8 全量快照每片之间的柔和休眠限速（毫秒，0=不限速；白天补跑建议 200~500 防打爆省厅库） */
         public long snapshotChunkSleepMs = 0L;
+        public long snapshotBatchDelayMs; // direct Debezium snapshot only
         /** 通用 JDBC 目标库每批提交条数（默认 1000，省厅大并发建议 1000~2000 减少 COMMIT 刷盘） */
         public int sinkBatchSize = 1000;
         public int sinkBatchMaxMiB = 8;
@@ -91,6 +93,9 @@ public final class PlatformModels {
         public String remoteFlinkCluster = ""; // blank = built-in MiniCluster
         public String workerNode = ""; // blank = local/direct remote; AUTO or configured worker ID
         public com.dm8.cdc.tidb.TiDbHandoff.State tiDbHandoff;
+        public String groupParentId; // managed by the store
+        public boolean groupContainer; // original task retained for history, never executable
+        public int groupServerId; // reserved MySQL reader range start
         public String generatedYaml;
         public long createdAt;
         public long updatedAt;

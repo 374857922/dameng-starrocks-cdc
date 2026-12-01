@@ -20,6 +20,7 @@ public class JdbcSinkConfig implements Serializable {
     public static final long DEFAULT_BATCH_BYTES=8L*1024*1024;
     public static final long DEFAULT_EVENT_BYTES=32L*1024*1024;
     private final long batchBytes,eventBytes;
+    private final String dlqTask, dlqPath;
 
     public JdbcSinkConfig(
             String dialect,
@@ -64,6 +65,16 @@ public class JdbcSinkConfig implements Serializable {
     }
     public JdbcSinkConfig(String dialect,String url,String username,String password,int batchSize,long flushIntervalMs,
             boolean autoCreateTable,boolean ignoreDropColumn,boolean dlqEnabled,boolean allowKeyless,JdbcFence fence,long batchBytes,long eventBytes){
+        this(dialect,url,username,password,batchSize,flushIntervalMs,autoCreateTable,ignoreDropColumn,dlqEnabled,
+                allowKeyless,fence,batchBytes,eventBytes,"","");
+    }
+
+    public JdbcSinkConfig(String dialect,String url,String username,String password,int batchSize,long flushIntervalMs,
+            boolean autoCreateTable,boolean ignoreDropColumn,boolean dlqEnabled,boolean allowKeyless,JdbcFence fence,
+            long batchBytes,long eventBytes,String dlqTask,String dlqPath) {
+        if (dlqTask != null && !dlqTask.isEmpty()) JdbcIncidentStore.directory(java.nio.file.Path.of("."), dlqTask);
+        this.dlqTask = dlqTask;
+        this.dlqPath = dlqPath;
         if(batchBytes<64*1024||eventBytes<batchBytes||eventBytes>64L*1024*1024)throw new IllegalArgumentException("JDBC byte limits require 64 KiB <= batch <= event <= 64 MiB");
         if(batchSize>100000)throw new IllegalArgumentException("JDBC batch size exceeds 100000 events");
         this.batchBytes=batchBytes;this.eventBytes=eventBytes;
@@ -81,6 +92,14 @@ public class JdbcSinkConfig implements Serializable {
         this.flushIntervalMs = Math.max(100L, flushIntervalMs);
         this.autoCreateTable = autoCreateTable;
         this.ignoreDropColumn = ignoreDropColumn;
+    }
+
+    String dlqTask() { return dlqTask; }
+
+    java.nio.file.Path dlqDirectory() {
+        var root = dlqPath == null || dlqPath.isBlank() ? JdbcIncidentStore.defaultRoot(java.nio.file.Path.of("data"))
+                : java.nio.file.Path.of(dlqPath);
+        return dlqTask == null || dlqTask.isEmpty() ? root : JdbcIncidentStore.directory(root, dlqTask);
     }
 
     // Old serialized configurations have zero in newly added fields.

@@ -16,6 +16,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.File;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Map;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -26,6 +27,216 @@ class TaskLifecycleTest {
 
     @TempDir
     Path directory;
+
+    @Test
+    void failedStoreWritesKeepThePublishedAndDurableConfiguration() throws Exception {
+        var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
+        var source = store.findDataSource("ds-dm8-default");
+        var task = store.findTask("task-dm8-sr-demo");
+        var user = store.findUser("admin");
+        var originalPasswordHash = user.passwordHash;
+        source.host = "changed-host";
+        task.name = "changed-task";
+        user.passwordHash = "changed-hash";
+        Path blocked = Files.createDirectory(directory.resolve("platform-store.json.tmp"));
+        // Keep it nonempty so the store cannot remove the directory during error cleanup.
+        Files.writeString(blocked.resolve("block"), "fixture");
+        assertThrows(IllegalStateException.class, () -> store.saveDataSource(source));
+        assertThrows(IllegalStateException.class, () -> store.saveTask(task));
+        assertThrows(IllegalStateException.class, () -> store.saveUser(user));
+        assertThrows(IllegalStateException.class, () -> store.deleteTask(task.id));
+        assertNotEquals(source.host, store.findDataSource(source.id).host);
+        assertNotEquals(task.name, store.findTask(task.id).name);
+        assertEquals(originalPasswordHash, store.findUser(user.username).passwordHash);
+        var reopened = new PlatformStore(directory.toFile(), "FixturePassword@2026");
+        assertEquals(store.findDataSource(source.id).host, reopened.findDataSource(source.id).host);
+        assertEquals(store.findTask(task.id).name, reopened.findTask(task.id).name);
+        assertEquals(originalPasswordHash, reopened.findUser(user.username).passwordHash);
+    }
+
+    @Test
+    void repairReservationDoesNotBlockOtherEndpointsAndGuardsAliases() throws Exception {
+        var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
+        var runner = new TaskRunnerService(store, new DiagnosticService(), directory.resolve("checkpoints"));
+        var source = store.findDataSource("ds-dm8-default");
+        var target = store.findDataSource("ds-starrocks-default");
+        var alias = config("dameng");
+        alias.host = source.host;
+        alias.port = source.port;
+        alias.id = "fixture-alias";
+        var unrelated = config("mysql");
+        unrelated.host = "unrelated.example";
+        unrelated = store.saveDataSource(unrelated);
+        var otherTask = new SyncTaskConfig();
+        otherTask.sourceId = unrelated.id;
+        otherTask.sinkId = unrelated.id;
+        otherTask = store.saveTask(otherTask);
+        String otherTaskId = otherTask.id;
+        var execution = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try (var reservation = runner.reserveRepair(source, target)) {
+            var check = execution.submit(() -> {
+                assertThrows(IllegalStateException.class, () -> runner.startTask("task-dm8-sr-demo"));
+                assertThrows(IllegalStateException.class, () -> runner.requireNoRepair(alias));
+                var invalid = assertThrows(IllegalArgumentException.class, () -> runner.startTask(otherTaskId));
+                assertTrue(invalid.getMessage().contains("请选择") || invalid.getMessage().contains("选择一张"));
+                assertEquals("STOPPED", runner.stopTask(otherTaskId).get("status"));
+            });
+            check.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } finally {
+            execution.shutdownNow();
+            runner.shutdownAll();
+        }
+        assertDoesNotThrow(() -> runner.requireNoRepair(alias));
+    }
+
+    @Test
+    void timelineDistinguishesActiveCaptureCheckpointStallFromIdleSourceAndTargetDelay() {
+        long now = 2_000_000;
+        var task = new TaskRunnerService.RunningTask("task-fixture");
+        task.status = "RUNNING";
+        task.startedAt = 1;
+        var phase = new com.dm8.cdc.connector.debezium.CaptureProgress.Status(
+                com.dm8.cdc.connector.debezium.CaptureProgress.Phase.STREAMING, null);
+        task.captureActivity = new com.dm8.cdc.connector.debezium.CaptureProgress.Activity(now, null, 0, 0, 0);
+        assertEquals("CHECKPOINT_STALLED", TaskRunnerService.timeline(task, Map.of(), phase, true, now).get("state"));
+        assertEquals("OBSERVING", TaskRunnerService.timeline(task, Map.of(), phase, false, now).get("state"));
+        task.starRocksRun = "fixture";
+        assertEquals("SINK_COMMIT_DELAY", TaskRunnerService.timeline(task, Map.of(), phase, true, now).get("state"));
+        task.starRocksRun = null;
+        task.captureActivity = new com.dm8.cdc.connector.debezium.CaptureProgress.Activity(1, 12L, now, 0, 0);
+        assertEquals("SOURCE_IDLE", TaskRunnerService.timeline(task, Map.of(), phase, true, now).get("state"));
+    }
+
+    @Test
+    void preflightDistinguishesFullRestoreAndIncompatiblePosition() throws Exception {
+        var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
+        var diagnostic = new DiagnosticService() {
+            @Override public DiagnosticReport checkDataSource(DataSourceConfig ds) {
+                var report = new DiagnosticReport();
+                report.ok = true;
+                report.cdcReady = true;
+                return report;
+            }
+
+            @Override RestoreSlotStatus restoreSlotStatus(DataSourceConfig ds, String type, String slot) {
+                assertEquals("dbz_kb_task_dm8_sr_demo", slot);
+                return RestoreSlotStatus.MISSING;
+            }
+        };
+        var runner = new TaskRunnerService(store, diagnostic, directory.resolve("checkpoints"));
+        var task = store.findTask("task-dm8-sr-demo");
+        try {
+            assertEquals("FULL", runner.startPreflight(task.id).mode());
+            var src = store.findDataSource(task.sourceId);
+            var sink = store.findDataSource(task.sinkId);
+            retainPosition(runner.checkpointDirectory(task.id), TaskRunnerService.positionFingerprint(task, src, sink));
+            var restored = runner.startPreflight(task.id);
+            assertEquals("RESUME", restored.mode());
+            assertEquals(1L, restored.checkpointId());
+            assertEquals("READY", restored.sourceReadiness());
+            src.type = "kingbase";
+            store.saveDataSource(src);
+            retainPosition(runner.checkpointDirectory(task.id), TaskRunnerService.positionFingerprint(task, src, sink));
+            var missingSlot = runner.startPreflight(task.id);
+            assertEquals("CHECK_REQUIRED", missingSlot.sourceReadiness());
+            assertTrue(missingSlot.message().contains("未找到任务复制槽"));
+            task.tablePrefix = "changed_";
+            store.saveTask(task);
+            assertTrue(runner.startPreflight(task.id).blocked());
+        } finally {
+            runner.shutdownAll();
+        }
+    }
+
+    @Test
+    void initialQueueLetsIndependentEndpointsProceedAndReleasesOnStreaming() throws Exception {
+        var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
+        var statuses = new java.util.HashMap<String, java.util.Map<String, Object>>();
+        var runner = new TaskRunnerService(store, new DiagnosticService(), directory.resolve("checkpoints")) {
+            @Override public synchronized java.util.Map<String, Object> startTask(String id) {
+                var status = java.util.Map.<String, Object>of("status", "RUNNING", "capturePhase", "SNAPSHOTTING");
+                statuses.put(id, status);
+                return status;
+            }
+
+            @Override public java.util.Map<String, Object> getRuntimeStatus(String id) {
+                return statuses.containsKey(id) ? statuses.get(id) : super.getRuntimeStatus(id);
+            }
+        };
+        var a = config("mysql"); a.host = "source-a";
+        var b = config("mysql"); b.host = "source-b";
+        var c = config("mysql"); c.host = "source-c";
+        var target = config("mysql"); target.host = "target-a";
+        String sourceA = store.saveDataSource(a).id;
+        String sourceB = store.saveDataSource(b).id;
+        String sourceC = store.saveDataSource(c).id;
+        String sink = store.saveDataSource(target).id;
+        String first = queueFixture(store, sourceA, sink);
+        String second = queueFixture(store, sourceA, sink);
+        String unrelated = queueFixture(store, sourceB, sink);
+        String cancelled = queueFixture(store, sourceA, sink);
+        String targetLimited = queueFixture(store, sourceC, sink);
+        try {
+            assertEquals("RUNNING", runner.requestStart(first).get("status"));
+            var limited = runner.requestStart(second);
+            assertEquals("QUEUED", limited.get("status"));
+            assertEquals("SNAPSHOT_CAPACITY", limited.get("queueReason"));
+            assertEquals("QUEUED", runner.queueStart(unrelated).get("status"));
+            assertEquals("QUEUED", runner.requestStart(cancelled).get("status"));
+            assertEquals("STOPPED", runner.stopTask(cancelled).get("status"));
+            runner.drainStarts();
+            assertEquals("QUEUED", runner.getRuntimeStatus(second).get("status"));
+            assertEquals("RUNNING", runner.getRuntimeStatus(unrelated).get("status"));
+            statuses.put(first, java.util.Map.of("status", "RUNNING", "capturePhase", "STREAMING"));
+            runner.drainStarts();
+            assertEquals("RUNNING", runner.getRuntimeStatus(second).get("status"));
+            assertEquals("STREAMING", runner.getRuntimeStatus(first).get("capturePhase"));
+            assertEquals("QUEUED", runner.requestStart(targetLimited).get("status"));
+            statuses.put(unrelated, java.util.Map.of("status", "RUNNING"));
+            runner.confirmInitialComplete(unrelated);
+            runner.drainStarts();
+            assertEquals("RUNNING", runner.getRuntimeStatus(targetLimited).get("status"));
+            assertFalse(statuses.containsKey(cancelled));
+        } finally {
+            runner.shutdownAll();
+        }
+    }
+
+    @Test
+    void targetConflictsFindCaseAndCrossDataSourceAliasesAndAllowExplicitRoutes() {
+        var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
+        var original = config("mysql"); original.host = "target.fixture";
+        var alias = config("mysql"); alias.host = "TARGET.fixture";
+        var firstTarget = store.saveDataSource(original);
+        var aliasTarget = store.saveDataSource(alias);
+        var first = new SyncTaskConfig();
+        first.sourceId = "ds-dm8-default";
+        first.sinkId = firstTarget.id;
+        first.targetDatabase = "warehouse";
+        first.tables = List.of("app.orders");
+        store.saveTask(first);
+        var proposed = new SyncTaskConfig();
+        proposed.sourceId = first.sourceId;
+        proposed.sinkId = aliasTarget.id;
+        proposed.targetDatabase = "WAREHOUSE";
+        proposed.tables = List.of("other.Orders");
+        assertEquals("SHARED_TARGET", TargetRouteConflicts.check(store, proposed).get(0).kind());
+        assertThrows(IllegalArgumentException.class, () -> TargetRouteConflicts.requireSafe(store, proposed));
+        proposed.allowSharedTarget = true;
+        assertDoesNotThrow(() -> TargetRouteConflicts.requireSafe(store, proposed));
+        proposed.tables = List.of("other.Orders", "archive.orders");
+        assertThrows(IllegalArgumentException.class, () -> TargetRouteConflicts.requireSafe(store, proposed));
+        proposed.customMappings = java.util.Map.of("other.Orders", "warehouse.orders", "archive.orders", "warehouse.orders");
+        assertDoesNotThrow(() -> TargetRouteConflicts.requireSafe(store, proposed));
+    }
+
+    private static String queueFixture(PlatformStore store, String source, String sink) {
+        var task = new SyncTaskConfig();
+        task.sourceId = source;
+        task.sinkId = sink;
+        task.tables = List.of("app.orders");
+        return store.saveTask(task).id;
+    }
 
     @Test
     void newestCompleteCheckpointIgnoresIncompleteDirectories() throws Exception {

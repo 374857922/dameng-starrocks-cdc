@@ -44,6 +44,8 @@ public class JdbcDataSinkFactory implements DataSinkFactory {
         optional.add(JdbcDataSinkOptions.AUTO_CREATE_TABLE);
         optional.add(JdbcDataSinkOptions.IGNORE_DROP_COLUMN);
         optional.add(JdbcDataSinkOptions.DLQ_ENABLED);
+        optional.add(JdbcDataSinkOptions.DLQ_TASK);
+        optional.add(JdbcDataSinkOptions.DLQ_PATH);
         optional.add(JdbcDataSinkOptions.ALLOW_KEYLESS);
         optional.add(JdbcDataSinkOptions.FENCE);
         optional.add(JdbcDataSinkOptions.BATCH_BYTES);
@@ -65,7 +67,8 @@ public class JdbcDataSinkFactory implements DataSinkFactory {
                 cfg.get(JdbcDataSinkOptions.AUTO_CREATE_TABLE),
                 cfg.get(JdbcDataSinkOptions.IGNORE_DROP_COLUMN),
                 cfg.get(JdbcDataSinkOptions.DLQ_ENABLED),
-                cfg.get(JdbcDataSinkOptions.ALLOW_KEYLESS),JdbcFence.parse(cfg.get(JdbcDataSinkOptions.FENCE)),cfg.get(JdbcDataSinkOptions.BATCH_BYTES),cfg.get(JdbcDataSinkOptions.EVENT_BYTES));
+                cfg.get(JdbcDataSinkOptions.ALLOW_KEYLESS),JdbcFence.parse(cfg.get(JdbcDataSinkOptions.FENCE)),cfg.get(JdbcDataSinkOptions.BATCH_BYTES),cfg.get(JdbcDataSinkOptions.EVENT_BYTES),
+                cfg.get(JdbcDataSinkOptions.DLQ_TASK),cfg.get(JdbcDataSinkOptions.DLQ_PATH));
         return new JdbcDataSink(sinkConfig);
     }
 }

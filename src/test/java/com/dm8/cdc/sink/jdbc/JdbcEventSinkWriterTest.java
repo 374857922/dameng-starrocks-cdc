@@ -95,6 +95,47 @@ class JdbcEventSinkWriterTest {
     }
 
     @Test
+    void managedIncidentExposesRedactedSummaryAndDurableOperatorVerification(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING()).primaryKey("id").build();
+        driver.rejectBad = true;
+        var config = new JdbcSinkConfig("mysql", URL, "u", "p", 100, 60_000, false, false, true, false,
+                null, JdbcSinkConfig.DEFAULT_BATCH_BYTES, JdbcSinkConfig.DEFAULT_EVENT_BYTES, "task-a", dir.toString());
+        try (var writer = new JdbcEventSinkWriter(config)) {
+            writer.bindJob("job-a");
+            JdbcSinkObservations.opened("job-a", writer);
+            writer.write(new CreateTableEvent(TABLE, schema), null);
+            writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "ok")), null);
+            writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 2, "bad")), null);
+            assertTrue(JdbcSinkObservations.snapshot("job-a").oldestBufferedAt() > 0);
+            assertThrows(java.io.IOException.class, () -> writer.flush(false));
+        }
+        var metrics = JdbcSinkObservations.snapshot("job-a");
+        assertTrue(metrics.lastCommitAt() > 0);
+        assertTrue(metrics.lastWriteFailureAt() > 0);
+        assertEquals(0, metrics.activeWriters());
+        assertTrue(JdbcSinkObservations.tableCommits("job-a").get(TABLE.identifier()) > 0);
+        var store = new JdbcIncidentStore(dir);
+        var entry = store.list("task-a").entries().get(0);
+        assertEquals("22001", entry.incident().sqlState());
+        assertEquals("job-a", entry.incident().jobId());
+        assertEquals("••••", entry.incident().keys().get("id"));
+        assertEquals(1, entry.incident().keys().size());
+        var summary = new com.fasterxml.jackson.databind.ObjectMapper().readTree(
+                dir.resolve("task-a").resolve(entry.incident().id() + ".summary.json").toFile());
+        assertFalse(summary.has("before"));
+        assertFalse(summary.has("after"));
+        assertFalse(summary.path("keys").has("name"));
+        assertEquals(java.util.Map.of("id", "2"), store.replayKeys("task-a", entry.incident()));
+        assertThrows(java.io.IOException.class, () -> store.replayKeys("task-b", entry.incident()));
+        assertTrue(store.list("task-b").entries().isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> store.markVerified("task-b", entry.incident().id(), "operator"));
+        var handling = store.markVerified("task-a", entry.incident().id(), "operator");
+        assertEquals(handling, new JdbcIncidentStore(dir).list("task-a").entries().get(0).handling());
+    }
+
+    @Test
     void postgresDisconnectedBatchAssertionRetriesOnlyBeforeCommit()throws Exception{
         Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
                 .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();

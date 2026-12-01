@@ -120,6 +120,9 @@ public final class DamengDataSourceOptions {
                         .defaultValue(false)
                         .withDescription("Explicitly truncate oversized non-key text values at a UTF-8 boundary.");
 
+        public static final ConfigOption<Long> SNAPSHOT_BATCH_DELAY_MS =
+                ConfigOptions.key("snapshot.batch-delay-ms").longType().defaultValue(0L);
+
         public static final ConfigOption<Long> DEBEZIUM_STRING_MAX_BYTES = ConfigOptions
                         .key("debezium.string-max-bytes")
                         .longType()

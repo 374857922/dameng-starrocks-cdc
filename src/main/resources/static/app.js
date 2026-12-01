@@ -110,7 +110,7 @@ function showApp() {
             }
             const tasksActive = !document.getElementById('tab-tasks').classList.contains('hidden');
             if (tasksActive) {
-                loadTasks(true);
+                loadTasks(true).catch(error => showToast(error.message));
             }
         }, 3000);
     }
@@ -119,6 +119,7 @@ function showApp() {
 function logoutLocal() {
     state.token = '';
     state.user = null;
+    selectedTaskIds.clear();
     localStorage.removeItem('cdc_token');
     showLogin();
 }
@@ -254,6 +255,7 @@ function filterDataSources() {
 function filterTasks() {
     filterList(document.getElementById('tasks-list'), document.getElementById('tasks-search').value,
         document.getElementById('tasks-count'), document.getElementById('tasks-status-filter').value);
+    updateTaskSelection();
 }
 
 async function loadDataSources() {
@@ -535,18 +537,562 @@ function renderDiagnosticHtml(r) {
 
 // ---- Tasks & Dynamic Table Picker ----
 
+let taskListRefresh = null;
+const taskCards = new Map();
+const selectedTaskIds = new Set();
+const MAX_BATCH_TASKS = 25;
+let taskBatchPending = false;
+
+function updateTaskSelection() {
+    let selectable = false;
+    for (const [id, {card}] of taskCards) {
+        const checkbox = card.querySelector('[data-task-select]');
+        checkbox.checked = selectedTaskIds.has(id);
+        if (!checkbox.checked && !card.hidden) selectable = true;
+    }
+    const count = selectedTaskIds.size;
+    document.getElementById('task-bulk-count').textContent = `已选 ${count} / ${MAX_BATCH_TASKS} 项`;
+    for (const action of ['batch-start-tasks', 'batch-stop-tasks', 'clear-task-selection']) {
+        document.querySelector(`[data-action="${action}"]`).disabled = !count || taskBatchPending;
+    }
+    document.querySelector('[data-action="select-visible-tasks"]').disabled =
+        !selectable || count >= MAX_BATCH_TASKS || taskBatchPending;
+}
+
+async function operateSelectedTasks(start) {
+    if (!selectedTaskIds.size || taskBatchPending) return;
+    const ids = [...selectedTaskIds];
+    const fullSnapshots = start ? ids.map(id => state.tasks.find(task => task.id === id)).filter(task =>
+        task?.runtime?.positionManaged === true && !task.runtime.resumeCheckpointId && !task.runtime.positionResetPending
+        && !task.runtime.positionError && (!task.startupMode || task.startupMode === 'initial')).length : 0;
+    const note = fullSnapshots ? `\n当前有 ${fullSnapshots} 个任务没有可恢复检查点，预计启动全量快照。` : '';
+    if (!confirm(`确认${start ? '批量启动' : '批量停止'} ${ids.length} 个任务？${note}`)) return;
+    taskBatchPending = true;
+    updateTaskSelection();
+    try {
+        const result = await api('/api/tasks/' + (start ? 'batch-start' : 'batch-stop'),
+            {method: 'POST', body: JSON.stringify(ids)});
+        const labels = {QUEUED: '已进入启动队列', STOPPING: '正在停止', STOPPED: '已停止', REJECTED: '请求失败'};
+        openTextModal(start ? '批量启动结果' : '批量停止结果', result.map(row => {
+            const task = state.tasks.find(item => item.id === row.id);
+            return `${task?.name || row.id} · ${labels[row.status] || row.status}${row.error ? ' · ' + row.error : ''}`;
+        }).join('\n'));
+        await loadTasks();
+    } finally {
+        taskBatchPending = false;
+        updateTaskSelection();
+    }
+}
+
+function selectVisibleTasks() {
+    for (const [id, {card}] of taskCards) {
+        if (selectedTaskIds.size >= MAX_BATCH_TASKS) break;
+        if (!card.hidden) selectedTaskIds.add(id);
+    }
+    updateTaskSelection();
+}
+
+
 async function loadTasks(silent = false) {
-    state.tasks = await api('/api/tasks');
+    if (taskListRefresh) {
+        if (silent) return;
+        await taskListRefresh.catch(() => {});
+        return loadTasks(false);
+    }
+    const session = state.token;
+    taskListRefresh = (async () => {
+        const tasks = await api('/api/tasks');
+        if (session !== state.token) return;
+        state.tasks = tasks;
+        renderTasks();
+        if (!silent) await loadDashboard();
+    })();
+    try {
+        await taskListRefresh;
+    } finally {
+        taskListRefresh = null;
+    }
+}
+
+function updateTaskCard(card, fresh) {
+    const focus = card.contains(document.activeElement) ? document.activeElement : null;
+    const focusAction = focus?.dataset.action;
+    const focusSummary = focus?.matches('summary');
+    const focusCheckbox = focus?.matches('[data-task-select]');
+    const wasOpen = card.querySelector('.task-more')?.open;
+    const details = fresh.querySelector('.task-more');
+    if (details) details.open = !!wasOpen;
+    card.dataset.listStatus = fresh.dataset.listStatus;
+    card.dataset.listSearch = fresh.dataset.listSearch;
+    const selectParts = '.task-title, .task-actions, .task-route, .task-meta, .task-delay, .task-tables, .alert-error';
+    for (const selector of selectParts.split(', ')) {
+        const previous = card.querySelector(selector);
+        const next = fresh.querySelector(selector);
+        if (previous?.outerHTML === next?.outerHTML) continue;
+        if (!next) previous.remove();
+        else if (previous) previous.replaceWith(next);
+        else card.append(next);
+    }
+    if (focus && !focus.isConnected) {
+        const replacement = focusSummary ? card.querySelector('summary') : focusCheckbox ? card.querySelector('[data-task-select]')
+            : [...card.querySelectorAll('[data-action]')].find(button => button.dataset.action === focusAction);
+        (replacement && !replacement.disabled ? replacement : card.querySelector('.task-more summary'))
+            ?.focus({preventScroll: true});
+    }
+}
+
+function renderTasks() {
+    renderTaskFamilies();
+    document.querySelector('[data-action="open-history-retention"]').classList.toggle('hidden',state.user?.role!=='ADMIN');
     const container = document.getElementById('tasks-list');
-    const expanded = new Set([...container.querySelectorAll('.task-more[open]')].map(el => el.dataset.id));
-    container.innerHTML = state.tasks.map(t => {
+    let empty = container.querySelector('.list-empty');
+    if (!empty) {
+        empty = document.createElement('p');
+        empty.className = 'list-empty';
+        container.append(empty);
+    }
+    const activeIds = new Set(state.tasks.map(task => task.id));
+    for (const [id, entry] of taskCards) {
+        if (!activeIds.has(id)) {
+            entry.card.remove();
+            taskCards.delete(id);
+            selectedTaskIds.delete(id);
+        }
+    }
+    let position = container.firstElementChild;
+    for (const t of state.tasks) {
+        const markup = taskCardMarkup(t);
+        let entry = taskCards.get(t.id);
+        if (!entry || entry.markup !== markup) {
+            const template = document.createElement('template');
+            template.innerHTML = markup;
+            const fresh = template.content.firstElementChild;
+            if (entry) {
+                updateTaskCard(entry.card, fresh);
+                entry.markup = markup;
+            } else {
+                entry = {card: fresh, markup};
+                taskCards.set(t.id, entry);
+            }
+        }
+        if (entry.card !== position) container.insertBefore(entry.card, position);
+        position = entry.card.nextElementSibling;
+    }
+    empty.textContent = state.tasks.length ? '未找到匹配的同步任务' : '暂无同步任务，点击「新建同步任务」开始配置。';
+    filterTasks();
+}
+
+function renderTaskFamilies() {
+    const families = new Map();
+    for (const task of state.tasks) {
+        if (!task.groupParentId) continue;
+        if (!families.has(task.groupParentId)) families.set(task.groupParentId, []);
+        families.get(task.groupParentId).push(task);
+    }
+    const container = document.getElementById('task-family-list');
+    const markup = [...families].map(([id, members]) => {
+        const running = members.filter(task => task.runtime?.status === 'RUNNING').length;
+        const failed = members.filter(task => task.runtime?.status === 'FAILED').length;
+        return `<article class="task-incident"><strong>${esc(members[0].groupParentName)} · ${members.length} 组</strong>
+            <p>运行 ${running} 组 · 失败 ${failed} 组
+                ${members[0].groupArchivedSlot ? ' · 原任务保留的槽 ' + esc(members[0].groupArchivedSlot) : ''}</p>
+            ${state.user?.role === 'ADMIN' ? `<div class="task-actions">
+                <button class="btn btn-outline btn-sm" data-action="start-task-family" data-id="${esc(id)}">启动全部表组</button>
+                <button class="btn btn-outline btn-sm" data-action="stop-task-family" data-id="${esc(id)}">停止全部表组</button>
+            </div>` : ''}</article>`;
+    }).join('');
+    if (container._familyMarkup !== markup) {
+        container.innerHTML = markup;
+        container._familyMarkup = markup;
+    }
+}
+
+const coverageLabels={UNMANAGED:'未纳管',MISSING:'目录未找到',DUPLICATE:'重复采集',UNVERIFIED:'覆盖待核对',COVERED:'已覆盖'};
+
+function openTableCoverage() {
+    state.tableCoverage={rows:[],selected:new Set()};
+    const select=document.getElementById('coverage-source');
+    const ids=new Set(state.tasks.map(task=>task.sourceId));
+    const sources=state.dataSources.filter(source=>ids.has(source.id)
+        || ['dameng','kingbase','mysql','mariadb','postgres','postgresql','oracle','sqlserver','mongodb'].includes(source.type));
+    select.replaceChildren(...sources.map(source=>new Option(source.name,source.id)));
+    document.getElementById('coverage-schema').value='';
+    document.getElementById('coverage-filter').value='';
+    document.getElementById('coverage-onboarding').classList.toggle('hidden',state.user?.role!=='ADMIN');
+    document.getElementById('table-coverage-modal').classList.remove('hidden');
+    resetCoverageScan();
+}
+
+function resetCoverageScan() {
+    const view=state.tableCoverage;
+    if(!view)return;
+    view.rows=[];view.selected.clear();view.scan=null;
+    const source=document.getElementById('coverage-source').value;
+    const tasks=state.tasks.filter(task=>task.sourceId===source);
+    document.getElementById('coverage-template').replaceChildren(...tasks.map(task=>new Option(task.name,task.id)));
+    document.getElementById('coverage-name').value='';
+    document.getElementById('coverage-summary').textContent='选择源库后检查。';
+    document.getElementById('coverage-rows').replaceChildren();
+    invalidateCoveragePreview();
+}
+
+function invalidateCoveragePreview() {
+    if(state.tableCoverage){state.tableCoverage.preview=null;state.tableCoverage.request=null;}
+    document.getElementById('coverage-apply').disabled=true;
+    document.getElementById('coverage-preview').replaceChildren();
+}
+
+function renderCoverageRows(view) {
+    const filter=document.getElementById('coverage-filter').value;
+    const items=view.rows.filter(row=>filter?row.state===filter:row.state!=='COVERED');
+    const rows=items.slice(0,200);
+    const by=Object.keys(coverageLabels).map(status=>coverageLabels[status]+' '+view.rows.filter(row=>row.state===status).length);
+    document.getElementById('coverage-summary').textContent=by.join(' · ')+(items.length>rows.length?' · 已显示前 200 条':'');
+    document.getElementById('coverage-rows').innerHTML=rows.map(row=>`<article class="task-incident">
+        <strong>${esc(row.table)} · ${esc(coverageLabels[row.state])}</strong>
+        ${row.state==='UNMANAGED'&&state.user?.role==='ADMIN'
+            ? `<label class="inline-check"><input type="checkbox" data-coverage-table="${esc(row.table)}" ${view.selected.has(row.table)?'checked':''}>选中接入</label>` : ''}
+        <p>主键 ${esc(row.keys.join('、')||'未识别')}${row.tasks.length?' · '+esc(row.tasks.join('、')):''}</p>
+    </article>`).join('')||'<p>当前筛选暂无表。</p>';
+}
+
+async function scanTableCoverage() {
+    const view=state.tableCoverage;
+    const sourceId=document.getElementById('coverage-source').value;
+    if(!view||!sourceId)throw new Error('请选择源库');
+    const schema=document.getElementById('coverage-schema').value.trim();
+    const request={};
+    view.scan=request;
+    view.selected.clear();view.rows=[];invalidateCoveragePreview();
+    document.getElementById('coverage-rows').replaceChildren();
+    document.getElementById('coverage-summary').textContent='正在读取数据库表清单…';
+    try {
+        const rows=await api('/api/table-coverage?'+new URLSearchParams({sourceId,schema}));
+        if(state.tableCoverage!==view||view.scan!==request)return;
+        view.rows=rows;renderCoverageRows(view);
+    } catch(error) {
+        if(state.tableCoverage===view&&view.scan===request)document.getElementById('coverage-summary').textContent=error.message;
+    }
+}
+
+document.getElementById('coverage-source').addEventListener('change',resetCoverageScan);
+document.getElementById('coverage-schema').addEventListener('input',resetCoverageScan);
+document.getElementById('coverage-filter').addEventListener('change',()=>{if(state.tableCoverage)renderCoverageRows(state.tableCoverage);});
+for(const id of ['coverage-template','coverage-name'])document.getElementById(id).addEventListener('input',invalidateCoveragePreview);
+document.getElementById('coverage-rows').addEventListener('change',event=>{
+    const view=state.tableCoverage;const table=event.target.dataset.coverageTable;
+    if(!view||!table)return;
+    if(event.target.checked&&view.selected.size<25)view.selected.add(table);
+    else if(event.target.checked){event.target.checked=false;showToast('最多接入 25 张表');}
+    else view.selected.delete(table);
+    invalidateCoveragePreview();
+});
+
+async function previewTableCoverage() {
+    const view=state.tableCoverage;
+    const template=state.tasks.find(task=>task.id===document.getElementById('coverage-template').value);
+    const name=document.getElementById('coverage-name').value.trim();
+    if(!view||!template||!name||!view.selected.size)throw new Error('请选择模板任务、表和新组名称');
+    invalidateCoveragePreview();
+    const input={templateId:template.id,name,tables:[...view.selected],revision:template.updatedAt};
+    const request={};view.request=request;
+    const content=document.getElementById('coverage-preview');
+    content.textContent='正在核对主键、路由与目标结构…';
+    try {
+        const result=await api('/api/table-coverage/preview',{method:'POST',body:JSON.stringify(input)});
+        if(state.tableCoverage!==view||view.request!==request)return;
+        content.innerHTML=Object.entries(result.routes).map(([table,route])=>`<p>${esc(table)} → ${esc(route)} · 主键 ${esc(result.keys[table]?.join('、')||'未识别')}</p>`).join('')
+            +result.problems.map(problem=>`<p>${esc(problem)}</p>`).join('');
+        if(!result.problems.length) {view.preview=input;document.getElementById('coverage-apply').disabled=false;}
+    } catch(error) {
+        if(state.tableCoverage===view&&view.request===request)content.textContent=error.message;
+    }
+}
+
+async function applyTableCoverage() {
+    const view=state.tableCoverage;
+    if(!view?.preview||!confirm('确认创建独立组？首次启动会执行全量快照。'))return;
+    const input=view.preview;
+    invalidateCoveragePreview();
+    await api('/api/table-coverage/apply',{method:'POST',body:JSON.stringify({...input,confirm:true})});
+    showToast('已创建独立组，现有任务继续运行');
+    await loadTasks();
+    if(state.tableCoverage===view)await scanTableCoverage();
+}
+
+const retentionFields={reportDays:'history-report-days',handledIncidentDays:'history-incident-days',
+    completedResyncDays:'history-resync-days',trendHours:'history-trend-hours'};
+async function openHistoryRetention() {
+    if(state.user?.role!=='ADMIN')throw new Error('仅管理员可管理保留策略');
+    const modal=document.getElementById('history-retention-modal');
+    modal.classList.remove('hidden');
+    const summary=document.getElementById('history-retention-summary');
+    summary.textContent='正在读取…';
+    const data=await api('/api/history-retention');
+    const mb=value=>(value/(1024*1024)).toFixed(1)+' MiB';
+    summary.textContent=`对账报告 ${data.reportCount} 条 · 死信 ${mb(data.dlqBytes)} · 趋势 ${mb(data.trendBytes)} · 重同步 ${mb(data.resyncBytes)}`
+        +(data.last.ranAt?` · 上次清理 ${diagnosticTime(data.last.ranAt)}，报告 ${data.last.reports} / 死信 ${data.last.incidents} / 重同步 ${data.last.resync} 条`:'')
+        +(data.last.error?' · '+data.last.error:'');
+    for(const [key,id] of Object.entries(retentionFields))document.getElementById(id).value=data.policy[key];
+}
+
+async function saveHistoryRetention() {
+    const entries=Object.entries(retentionFields).map(([key,id])=>[key,Number(document.getElementById(id).value)]);
+    if(!confirm('确认按这些保留期定期清理？已清理的记录无法恢复。'))return;
+    await api('/api/history-retention',{method:'PUT',body:JSON.stringify(Object.fromEntries(entries))});
+    await openHistoryRetention();
+}
+
+async function sweepHistoryRetention() {
+    if(!confirm('确认立即按已保存的保留期清理？'))return;
+    const result=await api('/api/history-retention/sweep',{method:'POST',body:JSON.stringify({confirm:true})});
+    if(result.error)showToast(result.error);
+    await openHistoryRetention();
+}
+
+function fillTableSla(view) {
+    const table=document.getElementById('task-sla-table').value;
+    const policy=view.rows.find(row=>row.policy.table===table)?.policy;
+    document.getElementById('task-sla-freshness').value=policy?.freshnessMinutes??60;
+    document.getElementById('task-sla-parity').value=policy?.parityAgeMinutes??1440;
+    document.getElementById('task-sla-probe').value=policy?.groupProbeLimitMs??0;
+}
+
+function renderTableSla(view) {
+    const states={RISK:'有风险',UNKNOWN:'信号不足',WITHIN:'符合已设阈值'};
+    document.getElementById('task-sla-rows').innerHTML=view.rows.map(row=>`<article class="task-incident">
+        <strong>${esc(row.policy.table)} · ${esc(states[row.state])}</strong>
+        <p>目标最近提交 ${esc(diagnosticTime(row.committedAt))} · 对账 ${esc(row.parityState||'暂无')} ${esc(diagnosticTime(row.parityAt))}</p>
+        <p>同组探针 ${esc(probeStates[row.groupProbeState]||row.groupProbeState)} ${row.groupProbeLatencyMs==null?'':esc(row.groupProbeLatencyMs)+' ms'}</p>
+        ${row.parityFrom||row.parityTo?`<p>对账范围 [${esc(row.parityFrom||'无下界')}, ${esc(row.parityTo||'无上界')})</p>`:''}
+        ${(row.reasons||[]).map(reason=>`<p>${esc(reason)}</p>`).join('')}
+    </article>`).join('')||'<p>该任务尚未配置关键表。</p>';
+    fillTableSla(view);
+}
+
+async function openTaskSla(id) {
+    const task=state.tasks.find(item=>item.id===id);
+    if(!task)return;
+    const view={id,rows:[]};state.taskSla=view;
+    document.getElementById('task-sla-modal').classList.remove('hidden');
+    document.getElementById('task-sla-editor').classList.toggle('hidden',state.user?.role!=='ADMIN');
+    document.getElementById('task-sla-table').replaceChildren(...task.tables.map(table=>new Option(table,table)));
+    document.getElementById('task-sla-rows').textContent='正在读取…';
+    const message=document.getElementById('task-log-risk-summary');
+    message.textContent='正在读取…';
+    const base='/api/tasks/'+encodeURIComponent(id);
+    const [logs,sla]=await Promise.allSettled([api(base+'/log-retention-risk'),api(base+'/table-sla')]);
+    if(state.taskSla!==view)return;
+    if(logs.status==='fulfilled') {
+        const r=logs.value;
+        message.textContent=[r.message,r.checkpointAgeMs!=null?'检查点年龄 '+Math.floor(r.checkpointAgeMs/60000)+' 分钟':'',
+            r.oldestLog?'最早文件 '+r.oldestLog:'',r.configuredRetentionSeconds?'配置保留 '+Math.floor(r.configuredRetentionSeconds/3600)+' 小时':'',
+            r.restartLsn?'WAL 起点 '+r.restartLsn:'',r.retainedWalBytes!=null?'保留 WAL '+r.retainedWalBytes+' 字节':'',
+            r.walLimitBytes!=null?'槽保留上限 '+r.walLimitBytes+' 字节':''].filter(Boolean).join(' · ');
+    } else message.textContent=logs.reason.message;
+    if(sla.status==='fulfilled'){view.rows=sla.value;renderTableSla(view);}
+    else document.getElementById('task-sla-rows').textContent=sla.reason.message;
+}
+
+document.getElementById('task-sla-table').addEventListener('change',()=>{if(state.taskSla)fillTableSla(state.taskSla);});
+async function saveTableSla(enabled) {
+    const view=state.taskSla;
+    if(!view)return;
+    const input={table:document.getElementById('task-sla-table').value,enabled,
+        freshnessMinutes:Number(document.getElementById('task-sla-freshness').value),
+        parityAgeMinutes:Number(document.getElementById('task-sla-parity').value),
+        groupProbeLimitMs:Number(document.getElementById('task-sla-probe').value)};
+    const rows=await api('/api/tasks/'+encodeURIComponent(view.id)+'/table-sla',{method:'PUT',body:JSON.stringify(input)});
+    if(state.taskSla===view){view.rows=rows;renderTableSla(view);}
+}
+
+function openTaskRebalance(id) {
+    const task=state.tasks.find(item=>item.id===id);
+    if(!task)return;
+    state.taskRebalance={task};
+    document.getElementById('task-rebalance-title').textContent='从表组划出表 · '+task.name;
+    document.getElementById('task-rebalance-name').value='独立表组';
+    document.getElementById('task-rebalance-tables').innerHTML=task.tables.map(table=>
+        `<label class="inline-check"><input type="checkbox" data-rebalance-table="${esc(table)}">${esc(table)}</label>`).join('');
+    document.getElementById('task-rebalance-preview').textContent='';
+    document.getElementById('task-rebalance-confirm').checked=false;
+    document.getElementById('task-rebalance-apply').disabled=true;
+    document.getElementById('task-rebalance-modal').classList.remove('hidden');
+}
+
+function rebalancePayload() {
+    return {tables:[...document.querySelectorAll('[data-rebalance-table]:checked')].map(input=>input.dataset.rebalanceTable),
+        name:document.getElementById('task-rebalance-name').value.trim(),revision:state.taskRebalance.task.updatedAt};
+}
+
+document.getElementById('task-rebalance-modal').addEventListener('input',event=>{
+    const view=state.taskRebalance;
+    if(!view)return;
+    const confirm=document.getElementById('task-rebalance-confirm');
+    if(event.target!==confirm) {view.preview=null;confirm.checked=false;}
+    document.getElementById('task-rebalance-apply').disabled=!view.preview||!confirm.checked;
+});
+
+async function previewTaskRebalance() {
+    const view=state.taskRebalance;
+    if(!view)return;
+    const payload=rebalancePayload();
+    view.preview=null;
+    document.getElementById('task-rebalance-apply').disabled=true;
+    const result=await api('/api/tasks/'+encodeURIComponent(view.task.id)+'/rebalance/preview',
+        {method:'POST',body:JSON.stringify(payload)});
+    if(state.taskRebalance!==view || JSON.stringify(rebalancePayload())!==JSON.stringify(payload))return;
+    view.preview=payload;
+    document.getElementById('task-rebalance-preview').textContent=[
+        '划出表 '+result.moved.join('、'),'原组保留表 '+result.remaining.join('、'),
+        result.previousSlot?'保留原复制槽 '+result.previousSlot:'',
+        '归档原检查点，两个新组将各自首次全量。', '其他组保持原运行状态 '+result.unaffectedGroups.join('、')
+    ].filter(Boolean).join('\n');
+    document.getElementById('task-rebalance-apply').disabled=!document.getElementById('task-rebalance-confirm').checked;
+}
+
+async function applyTaskRebalance() {
+    const view=state.taskRebalance;
+    if(!view?.preview||view.busy||!document.getElementById('task-rebalance-confirm').checked
+        ||JSON.stringify(view.preview)!==JSON.stringify(rebalancePayload()))return;
+    view.busy=true;
+    document.getElementById('task-rebalance-apply').disabled=true;
+    try {
+        await api('/api/tasks/'+encodeURIComponent(view.task.id)+'/rebalance/apply',
+            {method:'POST',body:JSON.stringify({...view.preview,confirm:true})});
+        if(state.taskRebalance===view)closeModal('task-rebalance-modal');
+        showToast('表组已重分配，可以启动新组');
+        await loadTasks();
+    } finally {
+        view.busy=false;
+        if(state.taskRebalance===view)
+            document.getElementById('task-rebalance-apply').disabled=!view.preview||!document.getElementById('task-rebalance-confirm').checked;
+    }
+}
+
+function openTaskGroups(id) {
+    const task = state.tasks.find(item => item.id === id);
+    if (!task) return;
+    const view = {task, names: ['组 1', '组 2'], assignments: new Map(task.tables.map((table,i) => [table,i ? 1 : 0])),
+        estimates: new Map()};
+    state.taskGrouping = view;
+    document.getElementById('task-group-title').textContent = `按表分组 · ${task.name}`;
+    document.getElementById('task-group-count').value = '2';
+    document.getElementById('confirm-task-group-full').checked = false;
+    document.getElementById('task-group-message').textContent = '';
+    document.getElementById('task-group-modal').classList.remove('hidden');
+    renderTaskGrouping(view);
+}
+
+function updateGroupConfirmation(view) {
+    document.getElementById('apply-task-groups').disabled = !!view.busy || !document.getElementById('confirm-task-group-full').checked;
+    document.getElementById('suggest-task-groups').disabled = !!view.busy;
+}
+
+function renderTaskGrouping(view) {
+    document.getElementById('task-group-names').innerHTML = view.names.map((name,i) => `
+        <label>组 ${i+1} 名称<input data-group-name="${i}" value="${esc(name)}" maxlength="60"></label>`).join('');
+    document.getElementById('task-group-table-list').innerHTML = view.task.tables.map(table => {
+        const estimate = view.estimates.get(table);
+        return `<article class="task-incident"><label>${esc(table)} ${view.estimates.size
+            ? `<small>${estimate == null ? '无统计' : '约 ' + estimate.toLocaleString() + ' 行'}</small>` : ''}
+            <select data-group-table="${esc(table)}">${view.names.map((name,i) =>
+                `<option value="${i}" ${view.assignments.get(table) === i ? 'selected' : ''}>${esc(name)}</option>`).join('')}</select>
+        </label></article>`;
+    }).join('');
+    updateGroupConfirmation(view);
+}
+
+document.getElementById('task-group-count').addEventListener('change', event => {
+    const view = state.taskGrouping;
+    const count = Math.max(2, Math.min(8, view?.task.tables.length || 2, Math.floor(Number(event.target.value)) || 2));
+    if (!view || view.busy) return;
+    event.target.value = count;
+    view.names = Array.from({length: count}, (_,i) => view.names[i] || `组 ${i+1}`);
+    for (const [table,i] of view.assignments) if (i >= count) view.assignments.set(table,count-1);
+    renderTaskGrouping(view);
+});
+document.getElementById('task-group-names').addEventListener('change', event => {
+    const view = state.taskGrouping;
+    if (!view || view.busy || event.target.dataset.groupName == null) return;
+    view.names[Number(event.target.dataset.groupName)] = event.target.value.trim();
+    renderTaskGrouping(view);
+});
+document.getElementById('task-group-table-list').addEventListener('change', event => {
+    const view = state.taskGrouping;
+    if (view && !view.busy && event.target.dataset.groupTable) {
+        view.assignments.set(event.target.dataset.groupTable,Number(event.target.value));
+    }
+});
+document.getElementById('confirm-task-group-full').addEventListener('change', () => {
+    if (state.taskGrouping) updateGroupConfirmation(state.taskGrouping);
+});
+
+async function suggestTaskGroups() {
+    const view = state.taskGrouping;
+    if (!view || view.busy) return;
+    view.busy = true;
+    updateGroupConfirmation(view);
+    const message = document.getElementById('task-group-message');
+    message.textContent = '正在读取数据库已有统计…';
+    try {
+        const input = document.getElementById('task-group-threshold').value;
+        const proposal = await api(`/api/tasks/${encodeURIComponent(view.task.id)}/table-groups?threshold=${encodeURIComponent(input)}`);
+        if (state.taskGrouping !== view) return;
+        view.estimates = new Map(proposal.estimates.map(row => [row.table,row.estimatedRows]));
+        if (proposal.groups.length >= 2) {
+            view.names = proposal.groups.map(group => group.name);
+            view.assignments = new Map(proposal.groups.flatMap((group,i) => group.tables.map(table => [table,i])));
+            document.getElementById('task-group-count').value = view.names.length;
+        }
+        message.textContent = proposal.capped ? '已到八组上限，部分大表归入其余组，可手动调整。'
+            : proposal.groups.length >= 2 ? '已生成建议，可修改组名和归属。' : '未形成多个建议组，可以手动分配。';
+        renderTaskGrouping(view);
+    } catch (error) {
+        if (state.taskGrouping === view) message.textContent = error.message;
+    } finally {
+        view.busy = false;
+        if (state.taskGrouping === view) updateGroupConfirmation(view);
+    }
+}
+
+async function applyTaskGroups() {
+    const view = state.taskGrouping;
+    if (!view || view.busy || !document.getElementById('confirm-task-group-full').checked) return;
+    const groups = view.names.map((name,i) => ({name,tables:view.task.tables.filter(table => view.assignments.get(table) === i)}));
+    if (groups.some(group => !group.name || !group.tables.length)) { showToast('请填写组名并为每个组分配表'); return; }
+    view.busy = true;
+    updateGroupConfirmation(view);
+    try {
+        await api(`/api/tasks/${encodeURIComponent(view.task.id)}/table-groups`,{method:'POST',
+            body:JSON.stringify({groups,confirmFreshSnapshots:true,revision:view.task.updatedAt})});
+        if (state.taskGrouping === view) closeModal('task-group-modal');
+        showToast('独立表组已创建，可以分别启动');
+        await loadTasks();
+    } finally {
+        view.busy = false;
+        if (state.taskGrouping === view) updateGroupConfirmation(view);
+    }
+}
+
+async function operateTaskFamily(id, start) {
+    if (!confirm(start ? '确认启动全部表组？没有检查点的组将执行全量快照。' : '确认停止全部表组？')) return;
+    const outcome = await api(`/api/task-groups/${encodeURIComponent(id)}/${start?'start':'stop'}`,{method:'POST'});
+    const rejected = outcome.filter(row => row.status === 'REJECTED');
+    if (rejected.length) openTextModal('部分表组操作失败',rejected.map(row => row.error).join('\n'));
+    else showToast(start ? '已提交表组启动请求' : '已提交表组停止请求');
+    await loadTasks();
+}
+
+function taskCardMarkup(t) {
         const rt = t.runtime || { status: 'STOPPED' };
-        const running = ['RUNNING', 'STARTING', 'RESTARTING', 'FAILING', 'STOPPING', 'UNKNOWN'].includes(rt.status);
+        const running = ['QUEUED', 'RUNNING', 'STARTING', 'RESTARTING', 'FAILING', 'STOPPING', 'UNKNOWN'].includes(rt.status);
         const statusLabel = {
-            STARTING: '启动中', RUNNING: '运行中', RESTARTING: '恢复中',
+            QUEUED: '等待启动', STARTING: '启动中', RUNNING: '运行中', RESTARTING: '恢复中',
             FAILING: '故障处理中', STOPPING: '停止中', STOPPED: '已停止',
             FAILED: '失败', FINISHED: '已完成', UNKNOWN: '状态未知（禁止重复启动）'
         }[rt.status] || rt.status;
+        const sourceType = state.dataSources.find(ds => ds.id === t.sourceId)?.type;
         const capturePhase = {
             CONNECTING: '正在连接源库',
             SNAPSHOTTING: '全量快照中',
@@ -559,18 +1105,22 @@ async function loadTasks(silent = false) {
         const canManageHandoff = tiDbDraft && state.user?.role === 'ADMIN';
         const chips = (t.tables || []).slice(0, 12).map(tbl => `<span class="table-chip">${esc(tbl)}</span>`).join('')
             + ((t.tables || []).length > 12 ? `<span class="table-chip">+${t.tables.length - 12} 张表...</span>` : '');
+        const canSplit = state.user?.role === 'ADMIN' && !t.groupParentId && !running
+            && t.tables?.length > 1 && !t.workerNode && !t.remoteFlinkCluster && !t.postgresFencing
+            && !t.allowSharedTarget && state.dataSources.some(ds => ds.id === t.sourceId
+                && ['mysql', 'mariadb', 'postgres', 'postgresql', 'kingbase', 'dameng'].includes(ds.type));
         const cityBadge = t.cityTagColumn
             ? `<span class="badge badge-PASS">🏷️ ${esc(t.cityTagColumn)}=${esc(t.cityTagValue || '')}${t.appendCityTagToPrimaryKey ? ' (联合PK)' : ''}</span>`
             : '';
         const nextStart = rt.positionManaged === false
-            ? '<span>同步位点: <code>远程集群自行管理</code></span>'
+            ? '<span>同步位点: <code>由执行节点管理</code></span>'
             : rt.positionError
                 ? `<span>同步位点: <code>${esc(rt.positionError)}</code></span>`
                 : rt.positionResetPending
                     ? '<span>下次启动: <code>配置已变化，旧位点保留；请还原配置或由管理员重置</code></span>'
                     : rt.resumeCheckpointId != null
-                        ? `<span>下次启动: 从检查点 <code>#${esc(rt.resumeCheckpointId)}</code> (${esc(new Date(rt.resumeCheckpointTime).toLocaleString())}) 恢复</span>`
-                        : `<span>下次启动: <code>按 ${esc(t.startupMode)} 全新开始</code></span>`;
+                        ? `<span>下次启动: 从检查点 <code>#${esc(rt.resumeCheckpointId)}</code> (${esc(new Date(rt.resumeCheckpointTime).toLocaleString())}) 恢复，源端位点待验证</span>`
+                        : `<span>下次启动: <code>${!t.startupMode || t.startupMode === 'initial' ? '将执行全量快照' : '按 ' + esc(t.startupMode) + ' 启动'}</code></span>`;
         const canResetPosition = state.user?.role === 'ADMIN' && !running && rt.positionManaged !== false
             && (rt.resumeCheckpointId != null || rt.positionResetPending);
         return `
@@ -578,6 +1128,7 @@ async function loadTasks(silent = false) {
             data-list-search="${esc([t.name, t.sourceName, t.sinkName, t.targetDatabase, ...(t.tables || [])].join(' ').toLowerCase())}">
             <div class="task-head">
                 <div class="task-title">
+                    <input type="checkbox" data-task-select="${esc(t.id)}" aria-label="选择 ${esc(t.name)}">
                     <h3>${esc(t.name)}</h3>
                     <span class="badge badge-${esc(rt.status)}" title="${esc(rt.flinkStatus || rt.status)}">${esc(statusLabel)}</span>
                     ${capturePhase ? `<span class="badge">Debezium · ${esc(capturePhase)}</span>` : ''}
@@ -587,21 +1138,31 @@ async function loadTasks(silent = false) {
                 <div class="task-actions">
                     ${canManageHandoff && !handoff?.confirmedAt ? `<button class="btn btn-outline btn-sm" data-action="tidb-handoff" data-id="${esc(t.id)}">${handoff ? '确认全量导入' : '准备全量交接'}</button>` : ''}
                     ${tiDbDraft && !handoff?.confirmedAt && !running ? '' : running
-                ? `<button class="btn btn-danger btn-sm" data-action="stop-task" data-id="${esc(t.id)}" ${rt.status === 'STOPPING' ? 'disabled' : ''}>⏹ 停止</button>`
+                ? `<button class="btn btn-danger btn-sm" data-action="stop-task" data-id="${esc(t.id)}" ${rt.status === 'STOPPING' ? 'disabled' : ''}>${rt.status === 'QUEUED' ? '取消排队' : '⏹ 停止'}</button>`
                 : `<button class="btn btn-secondary btn-sm" data-action="start-task" data-id="${esc(t.id)}">▶ 启动同步</button>`}
                     ${state.user?.role==='ADMIN'&&t.postgresFencing&&t.workerNode==='AUTO'&&rt.workerNode&&(!running||rt.migrationState==='PENDING')?`<button class="btn btn-outline btn-sm" data-action="migrate-task" data-id="${esc(t.id)}">${rt.migrationState==='PENDING'?'重试迁移':'迁移节点'}</button>`:''}
                     ${state.dataSources.some(d => (d.id === t.sinkId && ['doris', ...NON_JDBC_SINKS].includes(d.type)) || (d.id === t.sourceId && ['oracle', 'mongodb', 'tidb', 'db2', 'vitess'].includes(d.type)))
                         ? '' : `<button class="btn btn-outline btn-sm" data-action="open-parity" data-id="${esc(t.id)}">对账</button>`}
+                    <button class="btn btn-outline btn-sm" data-action="table-progress" data-id="${esc(t.id)}">表级进度</button>
                     <button class="btn btn-outline btn-sm" data-action="logs-task" data-id="${esc(t.id)}">任务诊断</button>
                     <button class="btn btn-outline btn-sm" data-action="edit-task" data-id="${esc(t.id)}" ${running ? 'disabled' : ''}>编辑</button>
-                    <details class="task-more" data-id="${esc(t.id)}" ${expanded.has(t.id) ? 'open' : ''}>
+                    <details class="task-more" data-id="${esc(t.id)}" >
                         <summary class="btn btn-outline btn-sm">更多操作</summary>
                         <div class="task-more-actions">
+                            ${state.user?.role === 'ADMIN' && rt.status === 'RUNNING' && rt.initialSlotHeld && !rt.capturePhase
+                               ? `<button class="btn btn-outline btn-sm" data-action="confirm-initial-complete" data-id="${esc(t.id)}">确认全量完成</button>` : ''}
+                            ${state.user?.role === 'ADMIN' && t.groupParentId && !running && t.tables?.length > 1
+                                ? `<button class="btn btn-outline btn-sm" data-action="open-task-rebalance" data-id="${esc(t.id)}">划出独立表组</button>` : ''}
+                            ${canSplit ? `<button class="btn btn-outline btn-sm" data-action="open-task-groups" data-id="${esc(t.id)}">按表分组</button>` : ''}
+                            ${['postgres','postgresql','kingbase'].includes(sourceType)
+                                ? `<button class="btn btn-outline btn-sm" data-action="open-task-wal" data-id="${esc(t.id)}">复制槽与 WAL</button>` : ''}
+                            <button class="btn btn-outline btn-sm" data-action="launch-inspection" data-id="${esc(t.id)}">上线体检</button>
+                            ${!running ? `<button class="btn btn-outline btn-sm" data-action="preflight-task" data-id="${esc(t.id)}">启动预检</button>` : ''}
                             <button class="btn btn-outline btn-sm" data-action="clone-task" data-id="${esc(t.id)}">📋 克隆</button>
                             ${tiDbDraft ? '' : `<button class="btn btn-outline btn-sm" data-action="yaml-task" data-id="${esc(t.id)}">📄 YAML</button>`}
                             ${canResetPosition ? `<button class="btn btn-ghost btn-sm" data-action="reset-position" data-id="${esc(t.id)}">重置同步位点</button>` : ''}
                             ${state.user?.role==='ADMIN'&&rt.remoteGuarded&&rt.status==='UNKNOWN'?`<button class="btn btn-danger btn-sm" data-action="confirm-remote-stopped" data-id="${esc(t.id)}">确认远程已终止</button>`:''}
-                            <button class="btn btn-ghost btn-sm" data-action="delete-task" data-id="${esc(t.id)}">删除</button>
+                            ${t.groupParentId ? '' : `<button class="btn btn-ghost btn-sm" data-action="delete-task" data-id="${esc(t.id)}">删除</button>`}
                         </div>
                     </details>
                 </div>
@@ -615,22 +1176,27 @@ async function loadTasks(silent = false) {
             <div class="task-meta">
                 ${rt.captureCheckpointId != null ? `<span>已确认位点的检查点 <code>#${esc(rt.captureCheckpointId)}</code></span>` : ''}
                 ${nextStart}
+                ${rt.status === 'QUEUED' && rt.queueReason ? `<span>${esc({REPAIR:'等待补数结束', SNAPSHOT_CAPACITY:'等待全量并发配额',
+                    INCREMENTAL_PRESSURE:'同端点增量积压，全量暂缓', WAITING_DISPATCH:'等待队列调度'}[rt.queueReason] || '等待启动')}</span>` : ''}
                 <span>模式: <code>${esc(t.startupMode)}</code></span>
                 <span>执行: <code>${esc(rt.workerNode || (t.workerNode ? 'Worker '+t.workerNode : t.remoteFlinkCluster ? '远程 Flink' : '内置'))}</code></span>
                 ${t.postgresFencing ? `<span>Fencing: <code>${esc(rt.leaseState||'未运行')}${rt.leaseEpoch?' / '+esc(rt.leaseEpoch):''}</code></span>` : ''}
+                ${t.replicationSlot ? `<span>复制槽 <code>${esc(t.replicationSlot)}</code></span>` : ''}
                 <span>DDL 演进: <code>${t.schemaChangeEnabled ? '开启' : '关闭'}</code></span>
                 ${t.snapshotChunkSize > 0 ? `<span>快照分片: <code>${t.snapshotChunkSize} 行</code></span>` : ''}
                 ${rt.flinkJobId ? `<span>作业 ID: <code>${esc(rt.flinkJobId)}</code></span>` : ''}
             </div>
+            ${rt.timeline ? `<div class="task-meta task-delay">
+                <span>采集 <code>${esc(diagnosticTime(rt.timeline.lastCaptureAt))}</code></span>
+                <span>目标提交 <code>${esc(diagnosticTime(rt.timeline.lastCommitAt))}</code></span>
+                <span>检查点 <code>${esc(diagnosticTime(rt.timeline.lastCheckpointAt))}</code></span>
+                <span>${esc(diagnosticStateLabels[rt.timeline.state] || statusLabel)}</span>
+            </div>` : ''}
             <div class="task-tables">${chips}</div>
             ${rt.errorMessage ? `<div class="alert-error">最近异常: ${esc(rt.errorMessage)}</div>` : ''}
         </article>`;
-    }).join('') + `<p class="list-empty">${state.tasks.length ? '未找到匹配的同步任务' : '暂无同步任务，点击「新建同步任务」开始配置。'}</p>`;
-    filterTasks();
-    if (!silent) {
-        await loadDashboard();
-    }
 }
+
 
 async function migrateWorkerTask(id){
     const rt=await api('/api/tasks/'+encodeURIComponent(id)+'/logs');
@@ -705,13 +1271,16 @@ async function openTaskModal(taskId) {
     fence.checked=!!existing?.postgresFencing;
     fence.disabled=state.user?.role!=='ADMIN'||!!existing?.postgresFencing;
     state.selectedTables = new Set(existing ? (existing.tables || []) : []);
+    state.batchTableKeys = {};
     state.editingTablePrimaryKeys = existing && existing.tablePrimaryKeys ? { ...existing.tablePrimaryKeys } : {};
     document.getElementById('task-prefix').value = existing ? (existing.tablePrefix || '') : 'dm8_';
+    document.getElementById('task-allow-shared-target').checked = !!existing?.allowSharedTarget;
     document.getElementById('task-startup-mode').value = existing ? (existing.startupMode || 'initial') : 'initial';
     document.getElementById('task-specific-scn').value = existing && existing.specificScn >= 0 ? existing.specificScn : '';
     document.getElementById('task-poll-ms').value = existing ? (existing.pollIntervalMs || 1000) : 1000;
     document.getElementById('task-flush-ms').value = existing ? (existing.flushIntervalMs || 2000) : 2000;
     document.getElementById('task-chunk-size').value = existing && existing.snapshotChunkSize !== undefined ? existing.snapshotChunkSize : 100000;
+    document.getElementById('task-snapshot-batch-delay').value = existing?.snapshotBatchDelayMs || 0;
     document.getElementById('task-chunk-sleep-ms').value = existing && existing.snapshotChunkSleepMs !== undefined ? existing.snapshotChunkSleepMs : 0;
     updateStarRocksTextOption(existing?.truncateOversizedStarRocksText);
     document.getElementById('task-sink-batch-size').value = existing && existing.sinkBatchSize ? existing.sinkBatchSize : 1000;
@@ -773,6 +1342,7 @@ function updateTaskParameterVisibility() {
     const jdbc = !!sink && !['starrocks', 'doris', ...NON_JDBC_SINKS].includes(sink.type);
     const scopes = {
         dameng, starrocks, jdbc,
+        'direct-snapshot': source?.type === 'kingbase' || (dameng && source.captureEngine === 'debezium'),
         kingbase: source?.type === 'kingbase',
         postgres: sink?.type === 'postgres',
         replica: starrocks || sink?.type === 'doris',
@@ -925,7 +1495,9 @@ function collectTaskForm() {
     const tablePrimaryKeys = {};
     const discoveredMap = new Map(state.discoveredTables.map(t => [t.fullName, t.primaryKeys || []]));
     tables.forEach(tbl => {
-        if (discoveredMap.has(tbl) && discoveredMap.get(tbl).length > 0) {
+        if (state.batchTableKeys?.[tbl]) {
+            tablePrimaryKeys[tbl] = state.batchTableKeys[tbl];
+        } else if (discoveredMap.has(tbl) && discoveredMap.get(tbl).length > 0) {
             tablePrimaryKeys[tbl] = discoveredMap.get(tbl);
         } else if (state.editingTablePrimaryKeys && state.editingTablePrimaryKeys[tbl]) {
             tablePrimaryKeys[tbl] = state.editingTablePrimaryKeys[tbl];
@@ -948,12 +1520,15 @@ function collectTaskForm() {
         targetDatabase: document.getElementById('task-target-db').value,
         tablePrefix: document.getElementById('task-prefix').value.trim(),
         lowerCaseTableName: document.getElementById('task-lower-case').checked,
+        allowSharedTarget: document.getElementById('task-allow-shared-target').checked,
         startupMode: document.getElementById('task-startup-mode').value,
         specificScn: scnRaw ? parseInt(scnRaw, 10) : -1,
         pollIntervalMs: parseInt(document.getElementById('task-poll-ms').value, 10) || 1000,
         flushIntervalMs: parseInt(document.getElementById('task-flush-ms').value, 10) || 2000,
         snapshotChunkSize: isNaN(chunkRaw) ? 100000 : Math.max(0, chunkRaw),
         snapshotChunkSleepMs: isNaN(chunkSleepRaw) ? 0 : Math.max(0, chunkSleepRaw),
+        snapshotBatchDelayMs: document.getElementById('task-snapshot-batch-delay').disabled
+            ? 0 : Number(document.getElementById('task-snapshot-batch-delay').value || 0),
         sinkBatchSize: isNaN(sinkBatchRaw) || sinkBatchRaw <= 0 ? 1000 : sinkBatchRaw,
         sinkBatchMaxMiB: Number(document.getElementById('task-sink-batch-mib').value),
         sinkEventMaxMiB: Number(document.getElementById('task-sink-event-mib').value),
@@ -985,26 +1560,304 @@ async function previewTaskYaml() {
     openTextModal('实时管道 YAML 配置预览', res.yaml);
 }
 
-document.getElementById('task-form').addEventListener('submit', async e => {
-    e.preventDefault();
+function inspectionFindingsMarkup(findings) {
+    return (findings || []).map(item => `<p>${esc({BLOCKING: '需处理', WARNING: '风险', VERIFY: '待核实'}[item.severity] || item.severity)}
+        ${item.field ? ' · ' + esc(item.field) : ''} · ${esc(item.message)}</p>`).join('');
+}
+
+function openBatchTableConfig() {
+    const draft = collectTaskForm();
+    if (!draft.tables.length) { showToast('请先选择要设置的表'); return; }
+    state.batchTableConfig = {draft};
+    document.getElementById('batch-table-database').value = draft.targetDatabase;
+    document.getElementById('batch-table-prefix').value = draft.tablePrefix;
+    document.getElementById('batch-table-lowercase').checked = draft.lowerCaseTableName;
+    document.getElementById('batch-table-replace').checked = false;
+    document.getElementById('batch-table-keys').checked = true;
+    document.getElementById('batch-table-summary').textContent = `已选 ${draft.tables.length} 张表`;
+    document.getElementById('batch-table-preview').replaceChildren();
+    document.getElementById('apply-batch-table-config').disabled = true;
+    document.getElementById('batch-table-config-modal').classList.remove('hidden');
+}
+
+function batchTableOptions() {
+    return {
+        targetDatabase: document.getElementById('batch-table-database').value.trim(),
+        prefix: document.getElementById('batch-table-prefix').value.trim(),
+        lowerCase: document.getElementById('batch-table-lowercase').checked,
+        replaceCustomRoutes: document.getElementById('batch-table-replace').checked,
+        refreshKeys: document.getElementById('batch-table-keys').checked
+    };
+}
+
+async function previewBatchTableConfig() {
+    const view = state.batchTableConfig;
+    if (!view) return;
+    const request = batchTableOptions();
+    view.request = request;
+    view.preview = null;
+    const control = document.getElementById('apply-batch-table-config');
+    const summary = document.getElementById('batch-table-summary');
+    control.disabled = true;
+    summary.textContent = '正在读取主键并检查路由…';
+    let result;
+    try {
+        result = await api('/api/tasks/batch-table-configuration',{method:'POST',
+            body:JSON.stringify({draft:view.draft,...request})});
+    } catch (error) {
+        if (state.batchTableConfig === view && view.request === request) summary.textContent = error.message;
+        return;
+    }
+    if (state.batchTableConfig !== view || view.request !== request) return;
+    view.preview = result;
+    document.getElementById('batch-table-preview').innerHTML = result.rows.map(row =>
+        `<article class="task-incident"><strong>${esc(row.table)} → ${esc(row.target)}</strong>
+        <p>主键 ${esc(row.keys.join('、') || '未识别')}</p>
+        ${row.issues.map(issue => `<p>${esc(issue)}</p>`).join('')}
+        ${(row.warnings || []).map(warning => `<p>待核实 · ${esc(warning)}</p>`).join('')}</article>`).join('');
+    summary.textContent = [result.valid ? `已预览 ${result.rows.length} 张表，可应用到草稿。` : '请先修正有问题的表或路由规则。',
+        result.inspectedTables < result.rows.length ? `已尝试读取前 ${result.inspectedTables} 张表的结构。` : '',
+        ...(result.warnings || [])].filter(Boolean).join(' ');
+    control.disabled = !result.valid || JSON.stringify(request) !== JSON.stringify(batchTableOptions());
+}
+
+function applyBatchTableConfig() {
+    const view = state.batchTableConfig;
+    if (!view?.preview?.valid || JSON.stringify(view.request) !== JSON.stringify(batchTableOptions())
+        || JSON.stringify(view.draft) !== JSON.stringify(collectTaskForm())) {
+        showToast('配置已变化，请关闭后重新预览'); return;
+    }
+    const database = document.getElementById('task-target-db');
+    if (![...database.options].some(option => option.value === view.request.targetDatabase))
+        database.add(new Option(view.request.targetDatabase,view.request.targetDatabase));
+    database.value = view.request.targetDatabase;
+    document.getElementById('task-prefix').value = view.request.prefix;
+    document.getElementById('task-lower-case').checked = view.request.lowerCase;
+    for (const [table,route] of Object.entries(view.preview.routes)) state.customMappings.set(table,route);
+    state.batchTableKeys = Object.fromEntries(Object.entries(view.preview.keys));
+    refreshMappingTables();
+    displayMapping();
+    closeModal('batch-table-config-modal');
+    showToast('已应用到任务草稿');
+}
+
+document.getElementById('batch-table-config-modal').addEventListener('input', () => {
+    document.getElementById('apply-batch-table-config').disabled = true;
+});
+
+const probeStates={DISABLED:'探针未启用',WAITING:'等待发送',AWAITING_TARGET:'已提交，正在等待目标可查',
+    DELIVERED:'已在目标查到本次探针',DELAYED:'目标可查超过阈值',SOURCE_ERROR:'源端无法提交',
+    SOURCE_COMMIT_UNKNOWN:'源端提交待确认',TARGET_ERROR:'目标端无法查询',TASK_STOPPED:'任务当前未运行',
+    CONFIGURATION_CHANGED:'任务配置已变化，请重新配置探针',DEFERRED:'相关操作正在执行，探针等待'};
+
+function renderProbe(view,probe,settings) {
+    const suffix=probe.latencyMs!=null?' · 最近一次测量 '+probe.latencyMs+' ms':'';
+    document.getElementById('task-probe-status').textContent=(probeStates[probe.state]||probe.state)+suffix;
+    if(!settings)return;
+    const tables=(view.task.tables||[]).filter(table=>/\.dsp_cdc_probe$/i.test(table));
+    const table=document.getElementById('task-probe-table');
+    table.replaceChildren(...tables.map(name=>new Option(name,name)));
+    if(probe.settings?.table)table.value=probe.settings.table;
+    document.getElementById('task-probe-enabled').checked=!!probe.settings?.enabled;
+    document.getElementById('task-probe-interval').value=probe.settings?.intervalSeconds||60;
+    document.getElementById('task-probe-threshold').value=probe.settings?.alertAfterSeconds||30;
+    document.getElementById('task-probe-save').disabled=!tables.length&&!probe.settings;
+    if(!tables.length&&!probe.settings)
+        document.getElementById('task-probe-status').textContent+=' · 当前任务没有专用表 dsp_cdc_probe';
+}
+
+function renderTrendChart(view) {
+    const metric=document.getElementById('task-trend-metric').value;
+    const canvas=document.getElementById('task-trends-chart');
+    const paint=canvas.getContext('2d');
+    paint.clearRect(0,0,canvas.width,canvas.height);
+    const history=view.points||[];
+    const measured=history.filter(point=>point[metric]!=null&&Number.isFinite(Number(point[metric])));
+    const summary=document.getElementById('task-trends-summary');
+    canvas.classList.toggle('hidden',!measured.length);
+    if(!measured.length)summary.textContent='最近 24 小时暂无该指标样本。';
+    else {
+        const numbers=measured.map(point=>Number(point[metric]));
+        const minimum=Math.min(0,...numbers), maximum=Math.max(1,...numbers);
+        const left=46, right=canvas.width-20, top=12, bottom=canvas.height-28;
+        const end=Date.now(), start=end-86400000;
+        const color=getComputedStyle(document.documentElement).getPropertyValue('--text').trim()||'#52617a';
+        paint.strokeStyle=color;paint.fillStyle=color;paint.font='12px sans-serif';
+        paint.globalAlpha=.35;paint.beginPath();paint.moveTo(left,top);paint.lineTo(left,bottom);paint.lineTo(right,bottom);paint.stroke();
+        paint.globalAlpha=1;paint.fillText(maximum.toLocaleString(),4,22);
+        paint.fillText('24 小时前',left,bottom+18);paint.fillText('现在',right-28,bottom+18);
+        paint.strokeStyle='#628dff';paint.fillStyle='#628dff';paint.lineWidth=2;
+        let previous=null;
+        for(const point of history) {
+            if(point[metric]==null||!Number.isFinite(Number(point[metric]))) {previous=null;continue;}
+            const x=left+(right-left)*Math.min(1,Math.max(0,(point.observedAt-start)/86400000));
+            const y=bottom-(bottom-top)*(Number(point[metric])-minimum)/(maximum-minimum);
+            if(previous&&point.observedAt-previous.at<=180000) {
+                paint.beginPath();paint.moveTo(previous.x,previous.y);paint.lineTo(x,y);paint.stroke();
+            }
+            paint.fillRect(x-1,y-1,3,3);previous={x,y,at:point.observedAt};
+        }
+        summary.textContent=`有 ${measured.length} 个观测点 · 最近 ${measured.at(-1)[metric]} · ${diagnosticTime(measured.at(-1).observedAt)}`;
+    }
+    document.getElementById('task-trends-values').innerHTML=measured.slice(-20).reverse().map(point=>
+        `<p>${esc(diagnosticTime(point.observedAt))} · ${esc(point[metric])}</p>`).join('');
+}
+
+async function openTaskTrends(id,settings=true) {
+    const task=state.tasks.find(item=>item.id===id);
+    const view={id,task:task||{name:id,tables:[]}};
+    state.taskTrends=view;
+    document.getElementById('task-trends-title').textContent='同步探针与趋势 · '+view.task.name;
+    document.getElementById('task-trends-modal').classList.remove('hidden');
+    document.getElementById('task-probe-config').classList.toggle('hidden',state.user?.role!=='ADMIN');
+    document.getElementById('task-probe-status').textContent='正在读取…';
+    if(settings) document.getElementById('task-probe-save').disabled=true;
+    document.getElementById('task-trends-summary').textContent='正在读取…';
+    document.getElementById('task-trends-chart').classList.add('hidden');
+    document.getElementById('task-trends-values').replaceChildren();
+    const base='/api/tasks/'+encodeURIComponent(id);
+    const [probe,points]=await Promise.allSettled([api(base+'/sync-probe'),api(base+'/sync-trends')]);
+    if(state.taskTrends!==view)return;
+    if(probe.status==='fulfilled') renderProbe(view,probe.value,settings);
+    else document.getElementById('task-probe-status').textContent=probe.reason.message;
+    if(points.status==='fulfilled') {view.points=points.value;renderTrendChart(view);}
+    else document.getElementById('task-trends-summary').textContent=points.reason.message;
+}
+
+async function saveTaskProbe() {
+    const view=state.taskTrends;
+    if(!view)return;
+    const enabled=document.getElementById('task-probe-enabled').checked;
+    if(enabled&&!confirm('确认两端都是专用探针表？启用后控制台会定期更新源表中主键为 1 的探针记录。'))return;
+    const probe=await api('/api/tasks/'+encodeURIComponent(view.id)+'/sync-probe',{method:'PUT',
+        body:JSON.stringify({enabled,table:document.getElementById('task-probe-table').value,
+            intervalSeconds:Number(document.getElementById('task-probe-interval').value),
+            alertAfterSeconds:Number(document.getElementById('task-probe-threshold').value)})});
+    if(state.taskTrends===view)renderProbe(view,probe,true);
+}
+
+document.getElementById('task-trend-metric').addEventListener('change',()=>{
+    if(state.taskTrends)renderTrendChart(state.taskTrends);
+});
+
+async function openTaskWal(id, refresh = false) {
+    const previous = refresh && state.taskWal?.id === id ? state.taskWal.previous : new Map();
+    const view = {id,previous};
+    state.taskWal = view;
+    const summary = document.getElementById('task-wal-summary');
+    const rows = document.getElementById('task-wal-rows');
+    const request = document.getElementById('refresh-task-wal');
+    request.disabled = true;
+    summary.textContent = '正在读取复制槽…';
+    if (!refresh) rows.replaceChildren();
+    document.getElementById('task-wal-modal').classList.remove('hidden');
+    try {
+        const data = await api('/api/tasks/' + encodeURIComponent(id) + '/wal-slots');
+        if (state.taskWal !== view) return;
+        const labels = {ACTIVE:'活跃',INACTIVE:'未活跃',MISSING:'槽不存在',OTHER_DATABASE:'属于其他数据库',
+            NO_RESTART_LSN:'没有保留起点',UNAVAILABLE:'无法读取'};
+        const bytes = value => /^-?\d+$/.test(value || '') ? BigInt(value).toLocaleString() + ' 字节' : '暂无';
+        rows.innerHTML = data.slots.map(slot => {
+            const prior = previous.get(slot.name);
+            const motion = prior && slot.confirmedLsn
+                ? prior === slot.confirmedLsn ? ' · 确认位点较上次未变化' : ' · 确认位点较上次有变化' : '';
+            return `<article class="task-incident"><strong>${esc(slot.taskName)}${slot.archived ? ' · 归档原任务' : ''}</strong>
+              <p><code>${esc(slot.name)}</code> · ${esc(labels[slot.state] || slot.state)}${motion}</p>
+              <p>保留起点 ${esc(slot.restartLsn || '暂无')} · 已确认 ${esc(slot.confirmedLsn || '暂无')}</p>
+              <p>保留 WAL ${esc(bytes(slot.retainedBytes))} · 待确认 WAL ${esc(bytes(slot.unconfirmedBytes))}</p></article>`;
+        }).join('');
+        view.previous = new Map(data.slots.filter(slot => slot.confirmedLsn).map(slot => [slot.name,slot.confirmedLsn]));
+        summary.textContent = '最近读取 ' + diagnosticTime(data.observedAt) + (data.byteMetrics ? '' : ' · 当前数据库未返回 WAL 字节数');
+    } catch (error) {
+        if (state.taskWal === view) summary.textContent = error.message;
+    } finally {
+        if (state.taskWal === view) request.disabled = false;
+    }
+}
+
+async function previewTaskChange(payload) {
+    const view = {payload};
+    state.taskChange = view;
+    const content = document.getElementById('task-change-content');
+    const save = document.getElementById('confirm-task-change');
+    save.disabled = true;
+    content.textContent = '正在核对草稿、同步位点及表结构…';
+    document.getElementById('task-change-modal').classList.remove('hidden');
+    try {
+        const result = await api('/api/tasks/' + encodeURIComponent(payload.id) + '/change-preview', {
+            method: 'POST', body: JSON.stringify(payload)
+        });
+        if (state.taskChange !== view) return;
+        view.revision = result.revision;
+        content.innerHTML = `<article class="task-incident"><strong>下次启动</strong><p>${esc(result.startup.message)}</p>
+            ${result.startup.checkpointId != null ? `<p>检查点 #${esc(result.startup.checkpointId)}</p>` : ''}
+            ${(result.changedSettings || []).length ? `<p>配置变化 · ${esc(result.changedSettings.join('、'))}</p>` : ''}
+            ${inspectionFindingsMarkup(result.findings)}</article>`;
+        const findings = new Map(result.inspected.map(item => [item.sourceTable, item.findings]));
+        for (const change of result.changes) {
+            const row = document.createElement('article');
+            row.className = 'task-incident';
+            let label = {ADDED: '新增', REMOVED: '移除', CHANGED: '修改'}[change.kind];
+            row.innerHTML = `<strong>${esc(change.table)} · ${esc(label)}</strong>
+                <p>路由 ${esc(change.previousTarget || '无')} → ${esc(change.proposedTarget || '无')}</p>
+                <p>主键 ${esc(change.previousKeys.join('、') || '未声明')} → ${esc(change.proposedKeys.join('、') || '未声明')}</p>
+                ${change.changedFields.length ? `<p>映射变更字段 ${change.changedFields.map(field => esc(`${field.sourceField}（${field.previousTarget || '忽略'} → ${field.proposedTarget || '忽略'}）`)).join('、')}</p>` : ''}
+                ${inspectionFindingsMarkup(findings.get(change.table))}`;
+            content.append(row);
+        }
+        if (!result.changes.length) content.insertAdjacentHTML('beforeend', '<p>表范围、映射和主键未变更。</p>');
+        if (result.inspected.length < result.totalTablesToInspect) {
+            const note = document.createElement('p');
+            note.textContent = `已读元数据 ${result.inspected.length} / ${result.totalTablesToInspect} 张表。可在上线体检中分批核查剩余表。`;
+            content.append(note);
+        }
+        save.disabled = false;
+    } catch (error) {
+        if (state.taskChange === view) content.textContent = error.message;
+    }
+}
+
+async function saveTaskPayload(payload, revision) {
+    if (payload.id) {
+        await api('/api/tasks/' + encodeURIComponent(payload.id), {
+            method: 'PUT', headers: {'X-Task-Revision': revision}, body: JSON.stringify(payload)
+        });
+        closeModal('task-change-modal');
+    } else {
+        await api('/api/tasks', {method: 'POST', body: JSON.stringify(payload)});
+    }
+    closeModal('task-modal');
+    showToast('同步任务已保存');
+    await refreshAll();
+}
+
+document.getElementById('task-form').addEventListener('submit', async event => {
+    event.preventDefault();
     const payload = collectTaskForm();
-    if (payload.tables.length === 0) {
-        showToast('请至少勾选一张需要同步的达梦 8 表');
+    if (!payload.tables.length) {
+        showToast('请至少选择一张同步表');
         return;
     }
     try {
-        if (payload.id) {
-            await api('/api/tasks/' + payload.id, { method: 'PUT', body: JSON.stringify(payload) });
-        } else {
-            await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
-        }
-        closeModal('task-modal');
-        showToast('同步任务已保存');
-        await refreshAll();
-    } catch (err) {
-        showToast('保存失败: ' + err.message);
+        if (payload.id) await previewTaskChange(payload);
+        else await saveTaskPayload(payload);
+    } catch (error) {
+        showToast('保存失败 · ' + error.message);
     }
 });
+
+async function confirmTaskChange() {
+    const view = state.taskChange;
+    if (!view?.revision) return;
+    const save = document.getElementById('confirm-task-change');
+    if (save.disabled) return;
+    save.disabled = true;
+    try { await saveTaskPayload(view.payload,view.revision); }
+    catch (error) {
+        showToast(error.message);
+        if (state.taskChange === view) save.disabled = false;
+    }
+}
 
 async function manageTiDbHandoff(id) {
     const task = state.tasks.find(item => item.id === id);
@@ -1031,10 +1884,122 @@ async function manageTiDbHandoff(id) {
     showToast(handoff ? '全量导入已确认' : '全量交接已准备');
 }
 
+async function showTableProgress(id) {
+    const request = {};
+    state.tableProgressView = {id, request};
+    const task = state.tasks.find(item => item.id === id);
+    document.getElementById('table-progress-title').textContent = `表级同步进度 · ${task?.name || id}`;
+    const summary = document.getElementById('table-progress-summary');
+    const content = document.getElementById('table-progress-content');
+    content.replaceChildren();
+    summary.textContent = '正在读取进度…';
+    document.getElementById('table-progress-modal').classList.remove('hidden');
+    try {
+        const rows = await api('/api/tasks/' + encodeURIComponent(id) + '/table-progress');
+        if (state.tableProgressView?.request !== request) return;
+        const phases = {CONNECTING: '连接源库', SNAPSHOT_PENDING: '等待全量读取', SNAPSHOT_SEEN: '全量已读取部分数据',
+            SNAPSHOT_COMPLETE: '全量已完成', STREAMING: '增量采集中', UNAVAILABLE: '暂无阶段数据'};
+        summary.textContent = rows.length ? '按源表显示。多个源表汇聚到同一目标时，共用该目标表的提交时间。' : '当前任务没有同步表';
+        content.innerHTML = rows.length ? `<div class="table-wrap"><table class="data-table parity-field-table">
+            <thead><tr><th>源表</th><th>目标表</th><th>采集阶段</th><th>最近采集</th><th>最近目标提交</th></tr></thead>
+            <tbody>${rows.map(row => `<tr><th scope="row">${esc(row.sourceTable)}</th><td>${esc(row.targetTable)}</td>
+                <td>${esc(phases[row.phase] || row.phase)}</td><td>${esc(diagnosticTime(row.lastCaptureAt))}</td>
+                <td>${esc(diagnosticTime(row.lastCommitAt))}</td></tr>`).join('')}</tbody></table></div>` : '';
+    } catch (error) {
+        if (state.tableProgressView?.request === request) summary.textContent = error.message;
+    }
+}
+
+async function showTargetConflicts() {
+    const task = collectTaskForm();
+    if (!task.sinkId || !task.tables.length) throw new Error('请选择目标数据源和源表');
+    const rows = await api('/api/tasks/target-conflicts', {method: 'POST', body: JSON.stringify(task)});
+    openTextModal('目标表冲突检查', rows.length ? rows.map(row => row.kind === 'IMPLICIT_MERGE'
+        ? `${row.targetTable} · 同一任务中多表映射到此表，请补充显式目标映射`
+        : `${row.targetTable} · 与任务「${row.otherTask || row.otherTaskId}」共享，请核对主键`).join('\n')
+        : '当前可解析的目标表未发现冲突。通配符路由需要在运行前另外核对。');
+}
+
+const inspectionSeverity = {
+    BLOCKING: ['上线阻塞', 'badge-FAILED'],
+    WARNING: ['建议处理', 'badge-WARN'],
+    VERIFY: ['待实测', 'badge-info']
+};
+
+function inspectionFindings(rows) {
+    return rows.length ? `<ul class="inspection-findings">${rows.map(row => {
+        const [label, css] = inspectionSeverity[row.severity] || inspectionSeverity.VERIFY;
+        return `<li><span class="badge ${css}">${label}</span>
+            ${row.field ? `<code>${esc(row.field)}</code>` : ''} ${esc(row.message)}</li>`;
+    }).join('')}</ul>` : '<p>已检查项未发现问题</p>';
+}
+
+async function openLaunchInspection(id, offset = 0, previousOffsets = []) {
+    const view = {id, offset, previousOffsets, nextOffset: null};
+    state.launchInspection = view;
+    const task = state.tasks.find(row => row.id === id);
+    document.getElementById('launch-inspection-title').textContent = `任务上线体检 · ${task?.name || id}`;
+    const header = document.getElementById('launch-inspection-status');
+    const summary = document.getElementById('launch-inspection-summary');
+    const tables = document.getElementById('launch-inspection-tables');
+    const next = document.querySelector('[data-action="inspection-next"]');
+    const previous = document.querySelector('[data-action="inspection-previous"]');
+    next.disabled = previous.disabled = true;
+    header.textContent = '正在检查连接和表结构…';
+    summary.replaceChildren();
+    tables.replaceChildren();
+    document.getElementById('launch-inspection-modal').classList.remove('hidden');
+    try {
+        const result = await api('/api/tasks/' + encodeURIComponent(id) + '/launch-inspection?offset=' + offset);
+        if (state.launchInspection !== view) return;
+        view.nextOffset = result.nextOffset;
+        next.disabled = result.nextOffset == null;
+        previous.disabled = previousOffsets.length === 0;
+        header.textContent = result.tables.length
+            ? `显示第 ${offset + 1}–${offset + result.tables.length} 张，共 ${result.totalTables} 张表`
+            : '没有可检查的同步表';
+        summary.innerHTML = `<div class="diagnostic-summary">
+            <strong>连接与启动位点</strong>
+            <p>${esc(result.startup.message)}${result.startup.checkpointId == null ? '' : ' · #' + esc(result.startup.checkpointId)}</p>
+            ${inspectionFindings(result.findings)}</div>`;
+        tables.innerHTML = result.tables.map(row => `<article class="task-incident">
+            <div class="task-incident-heading"><strong>${esc(row.sourceTable)}</strong><code>${esc(row.targetTable)}</code></div>
+            ${inspectionFindings(row.findings)}</article>`).join('');
+    } catch (error) {
+        if (state.launchInspection !== view) return;
+        previous.disabled = previousOffsets.length === 0;
+        header.textContent = error.message;
+    }
+}
+
+async function showStartPreflight(id) {
+    const result = await api('/api/tasks/' + encodeURIComponent(id) + '/preflight');
+    const readiness = {
+        READY: '源库可连接，基础 CDC 参数检查通过',
+        CHECK_REQUIRED: '源库可连接，部分 CDC 条件待确认',
+        UNREACHABLE: '控制台未能通过源库连接检查',
+        NOT_CHECKED: '尚未检查源库'
+    };
+    const lines = [result.message, readiness[result.sourceReadiness]];
+    if (result.checkpointId != null) {
+        lines.push(`检查点 #${result.checkpointId} · ${new Date(result.checkpointTime).toLocaleString()}`);
+    }
+    openTextModal('启动预检', lines.filter(Boolean).join('\n'));
+}
+
 async function startTask(id) {
     try {
-        const result=await api(`/api/tasks/${id}/start`, { method: 'POST' });
-        showToast(result.status==='UNKNOWN'?'提交状态未知，禁止重复启动':result.status==='FAILED'?'节点启动失败，请检查节点日志':'同步作业已提交启动');
+        const path = '/api/tasks/' + encodeURIComponent(id);
+        const preflight = await api(path + '/preflight');
+        if (preflight.blocked) { showToast(preflight.message); return; }
+        if (preflight.mode === 'RESUME') {
+            const risk = await api(path + '/log-retention-risk').catch(() => null);
+            if (risk?.state === 'RISK' && !confirm(risk.message + '\n仍要提交恢复请求？')) return;
+        }
+        if (['FULL', 'CONFIGURED', 'EXTERNAL'].includes(preflight.mode) && !confirm(preflight.message + '\n确认启动？')) return;
+        const result=await api(path + '/start', { method: 'POST' });
+        showToast(result.status === 'QUEUED' ? '任务已排队，原因见任务卡片' : result.status === 'UNKNOWN'
+            ? '提交状态未知，禁止重复启动' : result.status === 'FAILED' ? '节点启动失败，请检查节点日志' : '同步作业已提交启动');
         await loadTasks();
     } catch (e) {
         showToast('启动失败: ' + e.message);
@@ -1090,6 +2055,7 @@ function openCloneTaskModal(id) {
     document.getElementById('clone-city-name-val').value = '';
     document.getElementById('clone-target-db').value = '';
     document.getElementById('clone-table-prefix').value = '';
+    document.getElementById('clone-allow-shared-target').checked = false;
     document.getElementById('clone-modal').classList.remove('hidden');
 }
 
@@ -1105,7 +2071,8 @@ document.getElementById('clone-form').addEventListener('submit', async e => {
                 cityTagValue: document.getElementById('clone-city-val').value.trim(),
                 cityNameValue: document.getElementById('clone-city-name-val').value.trim(),
                 targetDatabase: document.getElementById('clone-target-db').value.trim(),
-                tablePrefix: document.getElementById('clone-table-prefix').value.trim()
+                tablePrefix: document.getElementById('clone-table-prefix').value.trim(),
+                allowSharedTarget: String(document.getElementById('clone-allow-shared-target').checked),
             })
         });
         closeModal('clone-modal');
@@ -1116,29 +2083,262 @@ document.getElementById('clone-form').addEventListener('submit', async e => {
     }
 });
 
+const diagnosticStateLabels = {
+    SOURCE_IDLE: '近期未观察到源端变更', SOURCE_CONNECTING: '正在连接源库',
+    SINK_BACKLOG: '目标写入缓冲持续积压', SINK_COMMIT_DELAY: '目标提交长时间未确认', CHECKPOINT_FAILURES: '检查点连续中止', CHECKPOINT_STALLED: '有采集活动，检查点长时间未完成',
+    OBSERVING: '运行中', RECOVERING: '作业正在恢复', FAILED: '作业失败', STOPPED: '已停止',
+    STARTING: '正在启动', STOPPING: '正在停止', FINISHED: '已完成', UNKNOWN: '作业状态待确认'
+};
+
+const diagnosticTime = millis => millis > 0 ? new Date(millis).toLocaleString() : '暂无记录';
+
 async function showTaskLogs(id) {
-    const rt = await api(`/api/tasks/${id}/logs`);
-    const counters = rt.captureCounters;
     const task = state.tasks.find(item => item.id === id);
-    const phase = {CONNECTING: '连接源端', SNAPSHOTTING: '全量快照', SNAPSHOT_COMPLETE: '快照已结束，准备切换增量', STREAMING: '实时增量'};
-    const time = millis => millis == null ? '' : new Date(millis).toLocaleString();
-    const recovery = rt.positionError || (rt.positionResetPending ? '配置已变更，旧位点不可直接恢复'
-        : rt.resumeCheckpointId != null ? `从 checkpoint #${rt.resumeCheckpointId} 续跑（${time(rt.resumeCheckpointTime)}）`
-        : rt.positionManaged ? `无可用 checkpoint，按 ${task?.startupMode || 'initial'} 启动` : '由执行节点或外部 Flink 管理');
-    const lines = [
-        `运行状态：${rt.status}    作业：${rt.flinkJobId || '—'}`,
-        `采集阶段：${phase[rt.capturePhase] || '暂无采集阶段数据'}`,
-        `上次启动加载位点：${rt.restoredCheckpointId == null ? '暂无恢复记录' : '#' + rt.restoredCheckpointId + ' · ' + time(rt.restoredCheckpointTime)}`,
-        `下次启动：${recovery}`,
-        rt.captureCheckpointId == null ? '' : `采集已确认 checkpoint：#${rt.captureCheckpointId}`,
-        counters ? `近一分钟采集事件：${counters.lastMinuteEvents}（折合 ${(counters.lastMinuteEvents / 60).toFixed(1)} 条/秒）` : '暂无采集计数',
-        '目标已提交数量与写入速度：当前连接器尚未提供可核验的提交指标',
-        ...Object.entries(counters?.eventsByTable || {}).sort(([a], [b]) => a.localeCompare(b))
-            .map(([table, count]) => `  ${table}：${count} 条采集事件`),
-        rt.errorMessage ? `最近异常（${rt.failureStage === 'LAUNCH' ? '启动阶段' : rt.failureStage === 'EXECUTION' ? '执行阶段' : '环节未知'}）：${rt.errorMessage}` : '',
-        '', ...(rt.logs?.length ? rt.logs : ['暂无该任务日志'])
-    ];
-    openTextModal(`任务诊断 · ${task?.name || id}`, lines.join('\n'));
+    const modal = document.getElementById('task-diagnostics-modal');
+    const request = {};
+    state.taskDiagnostics = {id, request};
+    document.getElementById('task-diagnostics-title').textContent = `任务诊断 · ${task?.name || id}`;
+    const summary = document.getElementById('task-diagnostics-summary');
+    const timeline = document.getElementById('task-diagnostics-timeline');
+    const logs = document.getElementById('task-diagnostics-logs');
+    summary.textContent = '正在读取诊断…';
+    timeline.replaceChildren();
+    logs.textContent = '';
+    document.getElementById('diagnostics-incidents-button').classList.toggle('hidden', state.user?.role !== 'ADMIN');
+    const parityButton = document.getElementById('diagnostics-parity-button');
+    parityButton.classList.toggle('hidden', !taskCards.get(id)?.card.querySelector('[data-action="open-parity"]'));
+    modal.classList.remove('hidden');
+    let rt;
+    try {
+        rt = await api('/api/tasks/' + encodeURIComponent(id) + '/diagnostics');
+    } catch (error) {
+        if (state.taskDiagnostics?.request === request) summary.textContent = error.message;
+        return;
+    }
+    if (state.taskDiagnostics?.request !== request) return;
+    const signals = rt.timeline || {};
+    const verification = rt.latestVerification;
+    const checkpoint = signals.lastCheckpointId ?? rt.resumeCheckpointId;
+    const checkpointTime = signals.lastCheckpointAt || rt.resumeCheckpointTime;
+    const commitSignal = {
+        JDBC_ACK: 'JDBC 事务提交', STARROCKS_TRANSACTION_ACK: 'StarRocks 事务提交'
+    }[signals.commitSignal];
+    summary.innerHTML = `<div class="diagnostic-summary">
+        <strong>${esc(diagnosticStateLabels[signals.state || rt.status] || rt.status)}</strong>
+        ${rt.flinkJobId ? `<code>${esc(rt.flinkJobId)}</code>` : ''}
+        ${rt.errorMessage ? `<p>${esc(rt.errorMessage)}</p>` : ''}
+        </div><dl class="diagnostic-signals">
+        <div><dt>最近采集</dt><dd>${esc(diagnosticTime(signals.lastCaptureAt))}</dd></div>
+        <div><dt>最近目标提交</dt><dd>${esc(diagnosticTime(signals.lastCommitAt))}</dd>
+            <small>${esc(commitSignal || '当前连接器暂无可核验信号')}</small></div>
+        <div><dt>最近成功检查点</dt><dd>${checkpoint == null ? '暂无记录' : '#'+esc(checkpoint)+' · '+esc(diagnosticTime(checkpointTime))}</dd></div>
+        </dl>`;
+    const events = [
+        [rt.startedAt, '作业启动', ''],
+        [rt.startedAt, rt.restoredCheckpointId == null ? '' : '从检查点恢复', `#${rt.restoredCheckpointId} · ${diagnosticTime(rt.restoredCheckpointTime)}`],
+        [signals.lastCaptureAt, '收到源端变更', ''],
+        [signals.lastCommitAt, commitSignal, ''],
+        [signals.lastCheckpointAt, '检查点完成', checkpoint == null ? '' : `#${checkpoint}`],
+        [signals.oldestBufferedAt, '仍有目标写入等待提交', ''],
+        [signals.lastCheckpointAbortAt, '检查点中止', `当前连续中止 ${signals.consecutiveCheckpointAborts || 0} 次`],
+        [signals.lastWriteFailureAt, '目标写入失败', ''],
+        [signals.lastFailureAt, '作业异常', rt.failureStage === 'LAUNCH' ? '启动阶段' : '执行阶段'],
+        [verification?.finishedAt, rt.startedAt && verification?.startedAt >= rt.startedAt ? '本次启动后对账' : '历史对账',
+            verification ? `${verification.table} · ${verification.status === 'MATCH' ? '一致' : '仍有差异'} · 源 ${verification.sourceRows} 行 / 目标 ${verification.targetRows} 行` : '']
+    ].filter(([at, title]) => at > 0 && title).sort(([left], [right]) => right - left);
+    timeline.innerHTML = events.map(([at, title, detail]) => `<li>
+        <time>${esc(diagnosticTime(at))}</time><div><strong>${esc(title)}</strong>
+        ${detail ? `<span>${esc(detail)}</span>` : ''}</div></li>`).join('');
+    logs.textContent = rt.logs?.length ? rt.logs.join('\n') : '暂无该任务日志';
+}
+
+async function openTaskSchema(id, offset = null) {
+    const task = state.tasks.find(item => item.id === id);
+    const view = {id};
+    state.taskSchema = view;
+    const status = document.getElementById('task-schema-status');
+    const findings = document.getElementById('task-schema-findings');
+    const history = document.getElementById('task-schema-events');
+    const sample = document.getElementById('sample-task-schema');
+    const next = document.getElementById('next-task-schema');
+    document.getElementById('task-schema-title').textContent = `表结构变更 · ${task?.name || id}`;
+    document.getElementById('task-schema-modal').classList.remove('hidden');
+    status.textContent = '正在读取…';
+    findings.replaceChildren();
+    history.replaceChildren();
+    sample.classList.toggle('hidden', state.user?.role !== 'ADMIN');
+    sample.disabled = true;
+    next.classList.add('hidden');
+    try {
+        const base = '/api/tasks/' + encodeURIComponent(id) + '/schema-history';
+        const result = offset == null ? await api(base) : await api(base + '?offset=' + offset, {method: 'POST'});
+        if (state.taskSchema !== view) return;
+        view.next = result.nextOffset;
+        next.classList.toggle('hidden', result.nextOffset == null);
+        status.textContent = result.observedAt ? '最近采样 ' + diagnosticTime(result.observedAt) : '尚未建立结构基线';
+        findings.innerHTML = result.findings.filter(item => item.findings.length).map(item =>
+            `<article class="task-incident"><strong>${esc(item.sourceTable)} → ${esc(item.targetTable)}</strong>
+            ${inspectionFindingsMarkup(item.findings)}</article>`).join('');
+        const types = {COLUMN_ADDED: '新增字段', COLUMN_REMOVED: '字段被移除', COLUMN_TYPE_CHANGED: '字段类型变化',
+            PRIMARY_KEY_CHANGED: '主键变化', TABLE_MISSING: '表不存在', TABLE_PRESENT: '表已存在', MAPPING_INVALID: '字段或主键映射失效'};
+        history.innerHTML = result.changes.map(change => `<article class="task-incident">
+            <strong>${esc(change.table)} · ${esc(types[change.kind])}</strong>
+            ${change.reviewRequired ? '<span class="badge badge-WARN">需要核查</span>' : ''}
+            <p>${esc({SOURCE: '源端', TARGET: '目标端', ROUTE: '映射'}[change.side])} · ${esc(diagnosticTime(change.observedAt))}
+            ${change.field ? ' · ' + esc(change.field) : ''}</p>
+            ${change.before || change.after ? `<p>${esc(change.before || '无')} → ${esc(change.after || '无')}</p>` : ''}
+        </article>`).join('') || '<p>暂无检测到的结构变化。</p>';
+    } catch (error) {
+        if (state.taskSchema === view) status.textContent = error.message;
+    } finally {
+        if (state.taskSchema === view) sample.disabled = false;
+    }
+}
+
+async function openIncidents(id, refresh = false) {
+    const task = state.tasks.find(item => item.id === id);
+    const request = {};
+    const outcomes = refresh && state.incidentView?.id === id ? state.incidentView.outcomes : null;
+    state.incidentView = {id, request, selected: new Set(), outcomes};
+    const modal = document.getElementById('task-incidents-modal');
+    document.getElementById('task-incidents-title').textContent = `死信处置 · ${task?.name || id}`;
+    if (!refresh) {
+        document.getElementById('task-incidents-search').value = '';
+        document.getElementById('task-incidents-filter').value = '';
+    }
+    const summary = document.getElementById('task-incidents-summary');
+    summary.textContent = '正在读取死信记录…';
+    document.getElementById('replay-incidents').disabled = true;
+    document.getElementById('select-incidents').disabled = true;
+    document.getElementById('task-incidents-list').replaceChildren();
+    modal.classList.remove('hidden');
+    try {
+        const page = await api('/api/tasks/' + encodeURIComponent(id) + '/incidents');
+        if (state.incidentView?.request !== request) return;
+        state.incidentView.page = page;
+        renderIncidents();
+    } catch (error) {
+        if (state.incidentView?.request === request) summary.textContent = error.message;
+    }
+}
+
+const incidentReasons = {
+    '22001': '字段值超过长度限制', '22003': '数值超出范围', '22007': '日期或时间格式无效',
+    '22021': '字符编码无效', '22P02': '字段类型转换失败'
+};
+
+function renderIncidents() {
+    const view = state.incidentView;
+    const page = view?.page;
+    if (!page) return;
+    const query = document.getElementById('task-incidents-search').value.trim().toLowerCase();
+    const filter = document.getElementById('task-incidents-filter').value;
+    const rows = page.rows.filter(({incident, handling}) => {
+        const keys = Object.entries(incident.keys || {}).flat();
+        return (!filter || (filter === 'verified') === !!handling) &&
+            [incident.table, incident.sqlState, incident.id, ...keys].join(' ').toLowerCase().includes(query);
+    });
+    const selectable = rows.filter(({incident, handling, sourceTable}) => !handling && sourceTable
+        && ['INSERT', 'UPDATE', 'REPLACE'].includes(incident.operation));
+    for (const id of view.selected) {
+        if (!selectable.some(({incident}) => incident.id === id)) view.selected.delete(id);
+    }
+    view.selectable = selectable.map(entry => entry.incident.id);
+    const select = document.getElementById('select-incidents');
+    select.classList.toggle('hidden', !page.replayAvailable);
+    select.disabled = !selectable.length || !!view.replaying;
+    select.textContent = selectable.length > 25 ? '选择前 25 条' : '选择筛选结果';
+    const replay = document.getElementById('replay-incidents');
+    replay.classList.toggle('hidden', !page.replayAvailable);
+    replay.disabled = !view.selected.size || !!view.replaying;
+    replay.textContent = view.selected.size ? `重放所选 ${view.selected.size} 条` : '重放所选死信';
+    document.getElementById('task-incidents-summary').textContent = page.rows.length
+        ? `显示 ${rows.length} / ${page.rows.length} 条${page.truncated ? ' · 仅展示最近记录' : ''}`
+        : '当前任务暂无可在控制台查看的死信记录';
+    document.getElementById('task-incidents-list').innerHTML = rows.map(({incident, handling, sourceTable}) => {
+        const selectableRow = page.replayAvailable && selectable.some(entry => entry.incident.id === incident.id);
+        const outcome = view.outcomes?.rows.find(item => item.id === incident.id);
+        const keys = Object.entries(incident.keys || {}).map(([name, value]) => `${name}=${value}`).join('，');
+        return `<article class="task-incident">
+            <div class="task-incident-heading"><strong>${esc(incident.table)}</strong>
+            ${selectableRow ? `<label class="inline-check"><input type="checkbox" data-incident-select="${esc(incident.id)}"
+                ${view.selected.has(incident.id) ? 'checked' : ''} ${view.replaying ? 'disabled' : ''}>选中重放</label>` : ''}
+            <span class="badge ${handling ? 'badge-PASS' : 'badge-WARN'}">${handling ? '已核验' : '待处置'}</span></div>
+            <p>${esc(diagnosticTime(incident.timestamp))} · ${esc(incident.operation)} · ${esc(incidentReasons[incident.sqlState] || '目标拒绝该行')}
+            · SQLSTATE ${esc(incident.sqlState || '未知')} · 错误码 ${esc(incident.vendorCode)}</p>
+            <p>脱敏主键 <code>${esc(keys || '暂无')}</code></p>
+            ${handling ? `<p>核验人 ${esc(handling.actor)} · ${esc(diagnosticTime(handling.handledAt))}</p>` : ''}
+            ${outcome ? `<p>${outcome.state === 'VERIFIED' ? '重放已核验' : '重放未确认'} ${esc(outcome.message || '')}</p>` : ''}
+            <div class="task-actions">
+                ${page.resumeAvailable ? `<button class="btn btn-outline btn-sm" data-action="incident-resume" data-id="${esc(incident.id)}">从检查点恢复</button>` : ''}
+                ${sourceTable ? `<button class="btn btn-outline btn-sm" data-action="incident-parity" data-table="${esc(sourceTable)}">对账补数</button>` : ''}
+                ${handling ? '' : `<button class="btn btn-ghost btn-sm" data-action="incident-verified" data-id="${esc(incident.id)}">标记已核验</button>`}
+            </div>
+        </article>`;
+    }).join('');
+    if (!rows.length && page.rows.length) document.getElementById('task-incidents-list').textContent = '没有匹配的记录';
+}
+
+for (const id of ['task-incidents-search', 'task-incidents-filter']) {
+    document.getElementById(id).addEventListener(id.endsWith('search') ? 'input' : 'change', renderIncidents);
+}
+
+document.getElementById('task-incidents-list').addEventListener('change', event => {
+    const view = state.incidentView;
+    const id = event.target.dataset.incidentSelect;
+    if (!id || !view || view.replaying) return;
+    if (!event.target.checked) view.selected.delete(id);
+    else if (view.selected.size < 25) view.selected.add(id);
+    else showToast('每批最多选择 25 条死信');
+    renderIncidents();
+});
+
+async function replayIncidents() {
+    const view = state.incidentView;
+    if (!view?.selected.size || view.replaying) return;
+    if (!confirm('确认相关同步任务及源、目标表均已停写？将读取这些主键当前的源数据并写入目标。')) return;
+    view.replaying = true;
+    renderIncidents();
+    try {
+        const result = await api(`/api/tasks/${encodeURIComponent(view.id)}/incidents/replay`, {
+            method: 'POST', body: JSON.stringify({ids: [...view.selected], confirmQuiesced: true})
+        });
+        if (state.incidentView === view) {
+            view.outcomes = result;
+            document.getElementById('task-incidents-filter').value = '';
+            await openIncidents(view.id, true);
+        }
+        showToast(`已核验 ${result.verified} 条，未确认 ${result.failed} 条`);
+    } finally {
+        view.replaying = false;
+        if (state.incidentView === view) renderIncidents();
+    }
+}
+
+async function handleIncident(id, action) {
+    const view = state.incidentView;
+    if (!view) return;
+    const prompt = action === 'resume' ? '已修复源数据或目标结构，确认从现有检查点恢复？' : '确认已核对目标数据并完成处置？';
+    if (!confirm(prompt)) return;
+    const outcome = await api(`/api/tasks/${encodeURIComponent(view.id)}/incidents/${encodeURIComponent(id)}/${action}`, {method: 'POST'});
+    if (state.incidentView === view) await openIncidents(view.id, true);
+    if (action === 'resume') {
+        showToast(outcome.status === 'FAILED' || outcome.status === 'UNKNOWN'
+            ? '恢复未确认，请查看任务诊断' : '已提交恢复请求，请查看任务诊断');
+        await loadTasks();
+    }
+}
+
+async function openIncidentParity(table) {
+    const id = state.incidentView?.id;
+    if (!id) return;
+    closeModal('task-incidents-modal');
+    await openParity(id);
+    const select = document.getElementById('parity-table');
+    if (state.parityTask === id && Array.from(select.options).some(option => option.value === table)) {
+        select.value = table;
+        select.dispatchEvent(new Event('input'));
+    }
 }
 
 // ---- Monitor & StarRocks Verification ----
@@ -1387,10 +2587,15 @@ function openParity(id) {
     document.getElementById('parity-result').textContent = '';
     document.getElementById('heal-parity').disabled = true;
     document.getElementById('heal-parity').classList.toggle('hidden', state.user.role !== 'ADMIN');
-    document.getElementById('quality-save').disabled = state.user.role !== 'ADMIN';
-    document.getElementById('quality-history').textContent = '';
+    document.getElementById('quality-save').disabled = true;
+    document.getElementById('quality-table').replaceChildren(new Option('请选择源表', ''),
+        ...(task.tables || []).map(table => new Option(table, table)));
+    document.getElementById('quality-next').textContent = '';
+    document.getElementById('quality-history').replaceChildren();
     document.getElementById('quality-plans').replaceChildren();
     loadQuality(true).catch(e=>showToast(e.message));
+    document.getElementById('open-table-resync').classList.toggle('hidden', state.user?.role !== 'ADMIN');
+    document.getElementById('open-table-resync').textContent = '单表重同步';
     document.getElementById('parity-modal').classList.remove('hidden');
 }
 
@@ -1413,12 +2618,196 @@ function parityPayload() {
     };
 }
 
+const activeResyncStates = new Set(['SCANNING', 'APPLYING', 'VERIFYING', 'CANCELLING']);
+const resyncLabels = {
+    SCANNING: '正在扫描两端数据', APPLYING: '正在分批写入并校验', VERIFYING: '正在重新对账',
+    CANCELLING: '正在取消，等待当前批次结束', CANCELLED: '已取消，已确认写入的批次保留',
+    INTERRUPTED: '作业已中断，确认停写后可续跑已暂存的差异',
+    COMPLETED: '重同步完成，源目标一致', TARGET_ONLY_RETAINED: '缺失和内容差异已修复，目标多余记录已保留',
+    DIFFERENCES_REMAIN: '重同步结束，复核发现仍有差异', FAILED: '重同步未完成'
+};
+
+function syncResyncButtons(view) {
+    const job = view?.job;
+    const active = !!job && activeResyncStates.has(job.state);
+    document.getElementById('start-table-resync').disabled = !view || view.loading || active
+        || !document.getElementById('resync-confirm').checked;
+    const resume = document.getElementById('resume-table-resync');
+    resume.classList.toggle('hidden', !job?.resumable);
+    resume.disabled = !job?.resumable || view.loading || !document.getElementById('resync-confirm').checked;
+    document.getElementById('resync-history').disabled = !view || view.loading || active;
+    document.getElementById('resync-write-mode').disabled = !view || view.loading || active;
+    const cancel = document.getElementById('cancel-table-resync');
+    cancel.classList.toggle('hidden', !active);
+    cancel.disabled = job?.state === 'CANCELLING' || view?.cancelling;
+    document.getElementById('resync-confirm').disabled = active || !!view?.loading;
+}
+
+function renderTableResync(view) {
+    const job = view.job;
+    syncResyncButtons(view);
+    if (!job) return;
+    const result = job.result;
+    document.getElementById('resync-scope').textContent = formatResyncScope(view.scope);
+    if (job.id) document.getElementById('resync-history').value = job.id;
+    document.getElementById('resync-status').textContent = [
+        `${resyncLabels[job.state] || job.state} · ${job.table} → ${job.targetTable}`,
+        `扫描源 ${job.sourceScanned} 行 · 目标 ${job.targetScanned} 行 · 耗时 ${Math.floor(job.elapsedMs / 1000)} 秒`,
+        `新增 ${job.inserted} 行 · 更新 ${job.updated} 行 · 已验证写入 ${job.verified} 行`,
+        `已验证批次 ${job.batches || 0} · 最近批次 ${job.lastBatchMs || 0} ms · 扫描 ${job.scanMs || 0} ms · 写入及批次验证 ${job.applyMs || 0} ms · 最终复核 ${job.verifyMs || 0} ms`,
+        `作业${formatResyncScope(job)} · ${job.writeMode === 'STREAM_LOAD' ? 'Stream Load' : 'JDBC'}`,
+        result ? `复查源 ${result.sourceRows} 行 · 目标 ${result.targetRows} 行 · 缺失 ${result.missingTarget} · 内容差异 ${result.contentDifferences} · 仅目标 ${result.targetOnly}` : '',
+        result?.sourceRowsTruncated ? `按现有规则比较了 ${result.sourceRowsTruncated} 行超限文本` : '',
+        job.error || ''
+    ].filter(Boolean).join('\n');
+}
+
+async function pollTableResync(view) {
+    while (state.tableResync === view && activeResyncStates.has(view.job?.state)) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        if (state.tableResync !== view) return;
+        try {
+            const result = await api(view.base + '/' + encodeURIComponent(view.job.id));
+            if (state.tableResync !== view) return;
+            view.job = result;
+            if (!activeResyncStates.has(result.state))
+                setResyncHistory(view, view.history.map(job => job.id === result.id ? result : job));
+            renderTableResync(view);
+        } catch (error) {
+            if (state.tableResync !== view) return;
+            document.getElementById('resync-status').textContent = '暂时无法读取进度。已提交的作业可能仍在运行，重新打开查看。';
+            return;
+        }
+    }
+}
+
+function formatResyncScope(scope) {
+    const spans = [];
+    if (scope.timeColumn) spans.push(`${scope.timeColumn} [${scope.from}, ${scope.to})`);
+    if (scope.keyFrom || scope.keyTo) spans.push(`主键 [${scope.keyFrom || '无下界'}, ${scope.keyTo || '无上界'})`);
+    return spans.join(' · ') || '范围为整张表';
+}
+
+function setResyncHistory(view, jobs) {
+    view.history = jobs;
+    const select = document.getElementById('resync-history');
+    select.replaceChildren(new Option('选择历史记录', ''), ...jobs.map(job =>
+        new Option(`${diagnosticTime(job.startedAt)} · ${job.table} · ${formatResyncScope(job)} · ${resyncLabels[job.state] || job.state}`, job.id)));
+    select.value = view.job?.id || '';
+}
+
+document.getElementById('resync-history').addEventListener('change', event => {
+    const view = state.tableResync;
+    if (!view || view.loading || activeResyncStates.has(view.job?.state)) return;
+    view.job = view.history.find(job => job.id === event.target.value);
+    document.getElementById('resync-status').textContent = '';
+    document.getElementById('resync-confirm').checked = false;
+    renderTableResync(view);
+});
+
+async function openTableResync() {
+    const table = document.getElementById('parity-table').value;
+    if (!table || !state.parityTask) throw new Error('请先选择源表');
+    const scope = parityPayload();
+    if ((scope.timeColumn || scope.from || scope.to) && !(scope.timeColumn && scope.from && scope.to))
+        throw new Error('按业务时间补数须填写时间字段、起点和终点');
+    if (scope.timeColumn && JSON.stringify(state.parityReport?.scope)!==JSON.stringify(scope))
+        throw new Error('请先对当前时间范围运行一次对账，再确认补数');
+    const target = document.getElementById('parity-target-table').value;
+    const view = {table, scope, base: '/api/tasks/' + encodeURIComponent(state.parityTask) + '/table-resync', loading: true};
+    state.tableResync = view;
+    const task = state.tasks.find(item => item.id === state.parityTask);
+    const sink = state.dataSources.find(source => source.id === task?.sinkId);
+    document.getElementById('resync-write-mode-row').classList.toggle('hidden', (sink?.type || task?.sinkType) !== 'starrocks');
+    document.getElementById('resync-write-mode').value = 'JDBC';
+    document.getElementById('resync-source').textContent = table;
+    document.getElementById('resync-target').textContent = target;
+    const status = document.getElementById('resync-status');
+    status.textContent = '正在检查当前作业…';
+    document.getElementById('resync-scope').textContent = formatResyncScope(scope);
+    document.getElementById('resync-confirm').checked = false;
+    document.getElementById('table-resync-modal').classList.remove('hidden');
+    syncResyncButtons(view);
+    try {
+        const jobs = await api(view.base + '/history');
+        if (state.tableResync !== view) return;
+        view.job = jobs.find(job => activeResyncStates.has(job.state)) || jobs.find(job => job.table === table);
+        setResyncHistory(view, jobs);
+        view.loading = false;
+        status.textContent = '';
+        renderTableResync(view);
+        await pollTableResync(view);
+    } catch (error) {
+        if (state.tableResync === view) status.textContent = error.message;
+    }
+}
+
+async function startTableResync(resume = false) {
+    const view = state.tableResync;
+    if (!view || view.loading || activeResyncStates.has(view.job?.state)
+        || !document.getElementById('resync-confirm').checked) return;
+    view.loading = true;
+    syncResyncButtons(view);
+    try {
+        const previous = resume ? view.job : null;
+        if (resume && !previous?.resumable) throw new Error('无法续跑当前记录');
+        const scope = previous || view.scope;
+        view.job = await api(view.base, {method: 'POST', body: JSON.stringify({
+            table: previous?.table || view.table, confirmQuiesced: true,
+            keyFrom: scope.keyFrom || null, keyTo: scope.keyTo || null,
+            timeColumn: scope.timeColumn || null, from: scope.from || null, to: scope.to || null, resumeId: previous?.id || null,
+            writeMode: previous?.writeMode || document.getElementById('resync-write-mode').value
+        })});
+        if (state.tableResync !== view) return;
+        setResyncHistory(view, [view.job, ...view.history.filter(job => job.id !== view.job.id)]);
+        invalidateParity();
+        view.loading = false;
+        document.getElementById('resync-confirm').checked = false;
+        renderTableResync(view);
+        await pollTableResync(view);
+    } catch (error) {
+        if (state.tableResync === view) {
+            view.loading = false;
+            syncResyncButtons(view);
+            document.getElementById('resync-status').textContent = error.message;
+        }
+    }
+}
+
+async function cancelTableResync() {
+    const view = state.tableResync;
+    if (!view || view.cancelling || !activeResyncStates.has(view.job?.state)) return;
+    view.cancelling = true;
+    syncResyncButtons(view);
+    try {
+        view.job = await api(view.base + '/' + encodeURIComponent(view.job.id), {method: 'DELETE'});
+        if (state.tableResync === view) renderTableResync(view);
+    } finally {
+        view.cancelling = false;
+        if (state.tableResync === view) syncResyncButtons(view);
+    }
+}
+
+document.getElementById('resync-confirm').addEventListener('change', () => syncResyncButtons(state.tableResync));
+
 function invalidateParity() {
+    if (state.parityRequest?.jobUrl && state.token) {
+        api(state.parityRequest.jobUrl, {method: 'DELETE'}).catch(() => {});
+    }
+    document.getElementById('cancel-parity-job').classList.add('hidden');
     state.parityRequest = null;
     state.parityRun = null;
     state.parityReport = null;
+    state.parityRecheck = null;
+    const repairDetails = document.getElementById('parity-repair-result');
+    repairDetails.open = false;
+    repairDetails.classList.add('hidden');
+    document.getElementById('parity-repair-rows').replaceChildren();
+    document.getElementById('parity-recheck').classList.add('hidden');
     document.getElementById('check-parity').disabled = false;
-    document.getElementById('heal-parity').disabled = true;
+    const heal = document.getElementById('heal-parity');
+    heal.disabled = true;
+    heal.textContent = '直接补数';
     document.getElementById('export-parity').disabled = true;
     const details = document.getElementById('parity-details');
     details.open = false;
@@ -1428,58 +2817,228 @@ function invalidateParity() {
     document.getElementById('parity-difference-picker').classList.add('hidden');
     document.getElementById('parity-difference-list').replaceChildren();
     document.getElementById('parity-difference-filter').value = '';
+    document.getElementById('parity-key-search').value = '';
 }
 
 for (const field of ['parity-table', 'parity-time-column', 'parity-from', 'parity-to', 'parity-key-from', 'parity-key-to']) {
     document.getElementById(field).addEventListener('input', () => {
         invalidateParity();
         updateParityTargetTable();
+        document.getElementById('open-table-resync').textContent =
+            document.getElementById('parity-time-column').value.trim() ? '按业务时间补数' : '单表重同步';
     });
 }
 
 const parityDifferenceLabels = {TARGET_ONLY: '仅目标存在', MISSING_TARGET: '目标缺失', DIFFERENT: '内容差异'};
 
+function parityFieldValue(field) {
+    if (field.nullValue) return '<code>NULL</code>';
+    const preview = field.preview === null ? '' :
+        `<code>${esc(field.preview)}${field.previewTruncated ? '…' : ''}</code>`;
+    const metadata = field.previewTruncated || field.unit === '字节'
+        ? `<small>${esc(field.length)} ${esc(field.unit)} · SHA-256 ${esc(field.checksum)}</small>` : '';
+    return preview + metadata;
+}
+
+function parityFieldDetails(run, key, index) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'btn btn-ghost btn-sm parity-field-toggle';
+    button.textContent = '字段差异';
+    const content = document.createElement('div');
+    content.id = `parity-field-${index}`;
+    content.className = 'parity-field-content hidden';
+    content.setAttribute('aria-live', 'polite');
+    button.setAttribute('aria-expanded', 'false');
+    button.setAttribute('aria-controls', content.id);
+    let pending = false;
+    let loaded = false;
+    button.addEventListener('click', async () => {
+        const opening = content.classList.toggle('hidden') === false;
+        button.setAttribute('aria-expanded', String(opening));
+        button.textContent = opening ? '收起详情' : '字段差异';
+        if (!opening || pending || loaded || state.parityRun !== run) return;
+        pending = true;
+        content.textContent = '正在读取该主键的差异字段…';
+        try {
+            const data = await api('/api/tasks/' + encodeURIComponent(run.task) + '/parity-detail', {
+                method: 'POST', body: JSON.stringify({previewId: run.previewId, key})
+            });
+            if (state.parityRun !== run) return;
+            const rows = data.fields.map(({sourceColumn, targetColumn, source, target}) => `<tr>
+                <th scope="row">${esc(sourceColumn)}${sourceColumn !== targetColumn ? ' → ' + esc(targetColumn) : ''}</th>
+                <td><small>${esc(source.type)}</small>${parityFieldValue(source)}</td>
+                <td><small>${esc(target.type)}</small>${parityFieldValue(target)}</td></tr>`).join('');
+            content.innerHTML = `<p>差异字段 ${esc(data.differingColumns)} 个${data.differingColumns > data.fields.length ?
+                `，显示前 ${esc(data.fields.length)} 个` : ''}。</p>
+                ${data.sourceTextTruncated ? '<p>源端超限文本按当前任务的截断规则比较，长度和哈希对应参与对账的内容。</p>' : ''}
+                <div class="table-wrap"><table class="data-table parity-field-table">
+                <thead><tr><th>字段</th><th>源端</th><th>目标端</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+            loaded = true;
+        } catch (error) {
+            if (state.parityRun === run) content.textContent = error.message + '。可收起后重新打开。';
+        } finally {
+            pending = false;
+        }
+    });
+    return { button, content };
+}
+
+const parityRepairLabels = {
+    COMPLETED: '补数完成', PARTIAL: '部分补数完成', FAILED: '补数未完成', UNKNOWN: '部分写入结果待复查',
+    INSERTED: '已新增并验证', UPDATED: '已更新并验证', UNCHANGED: '已一致并验证',
+    ROLLED_BACK: '已回滚', NOT_ATTEMPTED: '未执行'
+};
+
+
+function repairRowsTable(rows) {
+    const table = document.createElement('div');
+    table.className = 'table-wrap';
+    table.innerHTML = `<table class="data-table parity-field-table"><thead><tr>
+        <th>主键</th><th>结果</th><th>说明</th></tr></thead><tbody>${rows.map(row => `<tr>
+        <th scope="row">${esc(row.key)}</th><td>${esc(parityRepairLabels[row.state] || row.state)}</td>
+        <td>${esc(row.message || '')}</td></tr>`).join('')}</tbody></table>`;
+    return table;
+}
+
+function createParityDifferenceRow(run, row, index) {
+    const item = document.createElement('li');
+    item.className = 'parity-difference-row';
+    const header = document.createElement('div');
+    header.className = 'parity-difference-header';
+    const label = document.createElement('label');
+    label.className = 'parity-difference-key';
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.disabled = !run.repairable.has(row.key);
+    const key = document.createElement('code');
+    key.textContent = row.key;
+    key.title = row.key;
+    label.append(checkbox, key);
+    const badge = document.createElement('span');
+    badge.className = 'parity-difference-label';
+    badge.dataset.state = row.state;
+    badge.textContent = parityDifferenceLabels[row.state] || row.state;
+    header.append(label, badge);
+    item.append(header);
+    if (row.state === 'DIFFERENT' && run.repairable.has(row.key)) {
+        const {button, content} = parityFieldDetails(run, row.key, index);
+        header.append(button);
+        item.append(content);
+    }
+    checkbox.addEventListener('change', () => {
+        if (checkbox.checked) run.selected.add(row.key);
+        else run.selected.delete(row.key);
+        updateParitySelection(run);
+    });
+    return { key: row.key, state: row.state, item, checkbox };
+}
+
+function updateParitySelection(run) {
+    for (const {key, item, checkbox} of run.listRows) {
+        checkbox.checked = run.selected.has(key);
+        item.classList.toggle('is-selected', checkbox.checked);
+    }
+    const visible = run.listRows.filter(row => !row.item.classList.contains('hidden'));
+    const selected = run.selected.size;
+    document.getElementById('parity-selection-count').textContent =
+        `显示 ${visible.length} / ${run.listRows.length} 条 · 已选 ${selected} 条`;
+    const heal = document.getElementById('heal-parity');
+    heal.disabled = selected === 0;
+    heal.textContent = selected ? `直接补数（${selected}）` : '直接补数';
+    document.querySelector('[data-action="select-repair-visible"]').disabled =
+        !visible.some(row => !row.checkbox.disabled && !row.checkbox.checked);
+    document.querySelector('[data-action="clear-parity-selection"]').disabled = selected === 0;
+    document.getElementById('parity-picker-empty').classList.toggle('hidden', visible.length !== 0);
+}
+
 function renderParityDifferences() {
     const run = state.parityRun;
     if (!run) return;
     const filter = document.getElementById('parity-difference-filter').value;
-    const list = document.getElementById('parity-difference-list');
-    list.replaceChildren();
-    for (const row of run.rows) {
-        if (filter && row.state !== filter) continue;
-        const label = document.createElement('label');
-        label.className = 'inline-check';
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.disabled = !run.repairable.has(row.key);
-        checkbox.checked = run.selected.has(row.key);
-        checkbox.addEventListener('change', () => {
-            if (checkbox.checked) run.selected.add(row.key);
-            else run.selected.delete(row.key);
-            document.getElementById('heal-parity').disabled = run.selected.size === 0;
-        });
-        label.append(checkbox, document.createTextNode(`${row.key} · ${parityDifferenceLabels[row.state] || row.state}`));
-        const line = document.createElement('div');
-        line.append(label);
-        list.append(line);
+    const search = document.getElementById('parity-key-search').value.trim().toLowerCase();
+    if (!run.listRows) {
+        const list = document.getElementById('parity-difference-list');
+        run.listRows = run.rows.map((row, index) => createParityDifferenceRow(run, row, index));
+        list.replaceChildren(...run.listRows.map(row => row.item));
+        list.parentElement.scrollTop = 0;
     }
-    if (!list.childElementCount) list.textContent = '当前筛选没有差异';
-    document.getElementById('heal-parity').disabled = run.selected.size === 0;
-    document.querySelector('[data-action="select-repair-visible"]').disabled = !run.rows.some(
-        row => (!filter || row.state === filter) && run.repairable.has(row.key));
+    for (const row of run.listRows) {
+        row.item.classList.toggle('hidden', (filter !== '' && row.state !== filter)
+            || !row.key.toLowerCase().includes(search));
+    }
+    updateParitySelection(run);
 }
 
 document.getElementById('parity-difference-filter').addEventListener('change', renderParityDifferences);
+document.getElementById('parity-key-search').addEventListener('input', renderParityDifferences);
+
 function selectRepairVisible() {
     const run = state.parityRun;
     if (!run) return;
-    const filter = document.getElementById('parity-difference-filter').value;
-    run.rows.filter(row => (!filter || row.state === filter) && run.repairable.has(row.key))
-        .forEach(row => run.selected.add(row.key));
-    renderParityDifferences();
+    for (const row of run.listRows) {
+        if (!row.item.classList.contains('hidden') && !row.checkbox.disabled) run.selected.add(row.key);
+    }
+    updateParitySelection(run);
 }
 
-async function runParity(heal) {
+function clearParitySelection() {
+    if (!state.parityRun) return;
+    state.parityRun.selected.clear();
+    updateParitySelection(state.parityRun);
+}
+
+async function waitForParityJob(task, payload, request, status) {
+    const base = '/api/tasks/' + encodeURIComponent(task) + '/parity-jobs';
+    let job = await api(base, {method: 'POST', body: JSON.stringify(payload)});
+    const url = base + '/' + encodeURIComponent(job.id);
+    if (state.parityRequest !== request) {
+        if (state.token) await api(url, {method: 'DELETE'}).catch(() => {});
+        return null;
+    }
+    request.jobUrl = url;
+    const cancel = document.getElementById('cancel-parity-job');
+    cancel.disabled = false;
+    cancel.classList.remove('hidden');
+    try {
+        while (state.parityRequest === request) {
+            if (job.state === 'COMPLETED') {
+                return {...job.preview.result, previewId: job.preview.previewId, previewExpiresAt: job.preview.previewExpiresAt};
+            }
+            if (job.state === 'CANCELLED') {
+                status.textContent = '对账已取消';
+                return null;
+            }
+            if (job.state === 'FAILED') throw new Error(job.error || '对账失败');
+            const stage = {QUEUED: '等待执行', RUNNING: '正在扫描', CANCELLING: '正在取消'}[job.state];
+            status.textContent = `${stage} · 源 ${job.sourceRows} 行 · 目标 ${job.targetRows} 行 · ${Math.floor(job.elapsedMs / 1000)} 秒`;
+            await new Promise(resolve => setTimeout(resolve, 750));
+            if (state.parityRequest !== request) return null;
+            job = await api(url);
+        }
+        return null;
+    } finally {
+        if (state.parityRequest === request) {
+            request.jobUrl = null;
+            cancel.classList.add('hidden');
+        }
+    }
+}
+
+async function cancelParityJob() {
+    const request = state.parityRequest;
+    if (!request?.jobUrl) return;
+    const cancel = document.getElementById('cancel-parity-job');
+    cancel.disabled = true;
+    try {
+        await api(request.jobUrl, {method: 'DELETE'});
+    } catch (error) {
+        cancel.disabled = false;
+        throw error;
+    }
+}
+
+async function runParity(heal, recheckPlanId) {
     const task = state.parityTask;
     const payload = parityPayload();
     if (!payload.table) throw new Error('请选择源表');
@@ -1498,40 +3057,66 @@ async function runParity(heal) {
     const checkButton = document.getElementById('check-parity');
     const healButton = document.getElementById('heal-parity');
     const result = document.getElementById('parity-result');
-    if (!heal) invalidateParity();
+    if (!heal && !recheckPlanId) invalidateParity();
     const request = {};
     state.parityRequest = request;
     checkButton.disabled = true;
     healButton.disabled = true;
+    healButton.textContent = '直接补数';
     state.parityRun = null;
-    if (heal) document.getElementById('parity-difference-picker').classList.add('hidden');
-    result.textContent = heal ? '正在补数并复核…' : '正在对账…';
+    if (heal) {
+        document.getElementById('parity-difference-picker').classList.add('hidden');
+        document.getElementById('parity-repair-result').classList.add('hidden');
+        document.getElementById('parity-recheck').classList.add('hidden');
+        state.parityRecheck = null;
+    }
+    result.textContent = heal ? '正在补数并复核…' : recheckPlanId ? '正在复查本次未验证的主键…' : '正在对账…';
     try {
-        const data = await api('/api/tasks/' + encodeURIComponent(task) + (heal ? '/heal' : '/parity'),
-            { method: 'POST', body: JSON.stringify(heal ? {previewId: payload.previewId, keys: payload.keys, confirmQuiesced: true} : payload) });
-        if (state.parityRequest !== request) return;
+        const endpoint = heal ? '/heal' : recheckPlanId ? '/parity-recheck' : '/parity';
+        const body = heal ? {previewId: payload.previewId, keys: payload.keys, confirmQuiesced: true}
+            : recheckPlanId ? {planId: recheckPlanId} : payload;
+        const data = !heal && !recheckPlanId
+            ? await waitForParityJob(task, payload, request, result)
+            : await api('/api/tasks/' + encodeURIComponent(task) + endpoint, {method: 'POST', body: JSON.stringify(body)});
+        if (state.parityRequest !== request || !data) return;
         if (heal) {
-            result.textContent = '补数完成：新增 ' + data.result.inserted + ' 条，更新 ' + data.result.updated + ' 条，校验通过 ' + data.result.verified + ' 条。';
+            const repair = data.result;
+            result.textContent = (parityRepairLabels[data.state] || data.state) + '：新增 ' + repair.inserted +
+                ' 条，更新 ' + repair.updated + ' 条，校验通过 ' + repair.verified + ' 条。';
+            const rows = repair.rows || [];
+            if (rows.length) {
+                const details = document.getElementById('parity-repair-result');
+                document.getElementById('parity-repair-rows').replaceChildren(repairRowsTable(rows));
+                details.classList.remove('hidden');
+                details.open = true;
+            }
+            if (repair.verified < rows.length) {
+                state.parityRecheck = data.id;
+                document.getElementById('parity-recheck').classList.remove('hidden');
+                result.textContent += ' 请重新对账确认剩余差异。';
+            }
             loadQuality(false).catch(error => showToast(error.message));
             return;
         }
+        if (recheckPlanId) document.getElementById('parity-recheck').classList.add('hidden');
         const repairable = data.keys.filter(row => row.state !== 'TARGET_ONLY' && row.expected);
         const keys = repairable.map(row => row.key);
         state.parityRun = { task, scope: JSON.stringify(payload), rows: data.keys,
             repairable: new Set(state.user.role === 'ADMIN' && data.previewId ? keys : []),
-            selected: new Set(), previewId: data.previewId };
+            selected: new Set(state.user.role === 'ADMIN' && data.previewId && recheckPlanId ? keys : []),
+            previewId: data.previewId };
         document.getElementById('parity-difference-picker').classList.toggle('hidden', !data.keys.length);
         renderParityDifferences();
         const {previewId, previewExpiresAt, ...report}=data;
         state.parityReport = { task, scope: payload, generatedAt: new Date().toISOString(),
-            ...report, keys: data.keys.map(({key, state}) => ({key, state})) };
+            ...(recheckPlanId ? {recheckPlanId} : {}), ...report, keys: data.keys.map(({key, state}) => ({key, state})) };
         document.getElementById('export-parity').disabled = false;
         loadQuality(false).catch(e=>showToast(e.message));
 
         const checksums = data.segments.map(segment => `${segment.firstKey} ～ ${segment.lastKey}
   源 ${segment.sourceRows} 行  ${segment.sourceChecksum}
   目标 ${segment.targetRows} 行  ${segment.targetChecksum}`);
-        result.textContent = [`源 ${data.sourceRows} 行 · 目标 ${data.targetRows} 行 · 差异 ${data.differences} 条`,
+        result.textContent = [recheckPlanId ? '仅复查本次补数未验证的主键。' : '', `源 ${data.sourceRows} 行 · 目标 ${data.targetRows} 行 · 差异 ${data.differences} 条`,
             `目标缺失 ${data.missingTarget} · 仅目标存在 ${data.targetOnly} · 内容差异 ${data.changed}`,
             data.differences > data.keys.length ? '差异明细达到数量或主键长度预算，仅展示前部分记录。' : '',
             data.truncationEnabled
@@ -1539,6 +3124,7 @@ async function runParity(heal) {
                 : '',
             data.segmentsTruncated ? '分段详情达到上限；总计仍包含所有扫描行。' : '',
             keys.length ? `本次预览可补数 ${keys.length} 条。` : '',
+            recheckPlanId ? `已勾选 ${state.parityRun.selected.size} 条本次仍有差异的待补记录。` : '',
             '运行期间的结果仅供诊断，补数必须停写。'].filter(Boolean).join('\n');
         document.getElementById('parity-detail-content').textContent = checksums.join('\n');
         document.getElementById('parity-details').classList.toggle('hidden', checksums.length === 0);
@@ -1549,26 +3135,85 @@ async function runParity(heal) {
     }
 }
 
+function fillQualitySettings() {
+    const table = document.getElementById('quality-table').value;
+    const schedule = state.parityView?.qualitySchedules?.find(item => item.settings.table === table);
+    const cfg = schedule?.settings;
+    document.getElementById('quality-time-column').value = cfg?.timeColumn || '';
+    document.getElementById('quality-interval').value = cfg?.intervalMinutes ?? 60;
+    document.getElementById('quality-lookback').value = cfg?.lookbackMinutes ?? 60;
+    document.getElementById('quality-lag').value = cfg?.lagMinutes ?? 5;
+    document.getElementById('quality-enabled').checked = !!cfg?.enabled;
+    showQualityNext(schedule);
+}
+
+function showQualityNext(schedule) {
+    document.getElementById('quality-next').textContent = schedule?.settings.enabled
+        ? `下次执行 ${diagnosticTime(schedule.nextAt)} · ${schedule.settings.table}`
+        : '所选表未启用定时对账';
+    document.getElementById('quality-save').disabled = state.user?.role !== 'ADMIN'
+        || !document.getElementById('quality-table').value || !state.parityView?.qualitySchedules;
+}
+
+document.getElementById('quality-table').addEventListener('change', fillQualitySettings);
+
+function renderQualityReports(reports, view) {
+    const history = document.getElementById('quality-history');
+    const entries = reports.filter(report => report.origin === 'SCHEDULED');
+    const labels = {MATCH: '一致', DIFFERENCES: '有差异', FAILED: '失败',
+        RUNNING: '运行中', INTERRUPTED: '已中断', CANCELLED: '已取消'};
+    history.replaceChildren();
+    if (!entries.length) history.textContent = '暂无定时对账记录';
+    for (const report of entries) {
+        const row = document.createElement('article');
+        row.className = 'task-incident';
+        const title = document.createElement('strong');
+        title.textContent = `${report.table} · ${labels[report.status] || report.status}`;
+        const summary = document.createElement('p');
+        summary.textContent = `${diagnosticTime(report.startedAt)} · 源 ${report.sourceRows} · 目标 ${report.targetRows} · 缺失 ${report.missing} · 仅目标 ${report.extra} · 内容差异 ${report.changed}`;
+        const scope = document.createElement('p');
+        scope.textContent = report.from ? `${report.timeColumn || '时间窗口'} [${report.from}, ${report.to})` : '整表';
+        if (report.error) scope.textContent += ` · ${report.error}`;
+        row.append(title, summary, scope);
+        if (['DIFFERENCES', 'FAILED', 'INTERRUPTED'].includes(report.status)) {
+            const button = document.createElement('button');
+            button.className = 'btn btn-outline btn-sm';
+            button.textContent = '按此范围重新对账';
+            button.addEventListener('click', () => {
+                if (view !== state.parityView) return;
+                const table = document.getElementById('parity-table');
+                if (![...table.options].some(item => item.value === report.table) || (report.from && !report.timeColumn)) {
+                    showToast('历史记录的表或时间字段不可用，请手动选择对账范围');
+                    return;
+                }
+                table.value = report.table;
+                for (const [id, value] of Object.entries({
+                    'parity-time-column': report.timeColumn, 'parity-from': report.from, 'parity-to': report.to,
+                    'parity-key-from': report.keyFrom, 'parity-key-to': report.keyTo
+                })) document.getElementById(id).value = value || '';
+                updateParityTargetTable();
+                runParity(false).catch(error => showToast(error.message));
+            });
+            row.append(button);
+        }
+        history.append(row);
+    }
+}
+
 async function loadQuality(loadSettings) {
     const task=state.parityTask;
     const view = state.parityView;
     if(!task)return;
     const base='/api/tasks/'+encodeURIComponent(task);
-    const [schedule,reports,plans]=await Promise.all([
-        api(base+'/quality-schedule'),api(base+'/quality-reports'),api(base+'/repair-plans')]);
+    const [schedules,reports,plans]=await Promise.all([
+        api(base+'/quality-schedules'),api(base+'/quality-reports'),api(base+'/repair-plans')]);
     if(view !== state.parityView)return;
-    if(loadSettings){
-        const cfg=schedule?.settings;
-        document.getElementById('quality-interval').value=cfg?.intervalMinutes??60;
-        document.getElementById('quality-lookback').value=cfg?.lookbackMinutes??0;
-        document.getElementById('quality-lag').value=cfg?.lagMinutes??0;
-        document.getElementById('quality-enabled').checked=!!cfg?.enabled;
-    }
-    document.getElementById('quality-history').textContent=[
-        schedule?.settings?.enabled?'下次计划：'+new Date(schedule.nextAt).toLocaleString()+' / '+schedule.settings.table:'未启用定时对账',
-        ...reports.map(r=>new Date(r.startedAt).toLocaleString()+' '+r.origin+' '+r.table+' '+r.status+
-            ' 源 '+r.sourceRows+' 目标 '+r.targetRows+' 缺失 '+r.missing+' 多余 '+r.extra+' 差异 '+r.changed+
-            (r.from?' ['+r.from+' ~ '+r.to+']':'')+(r.error?' '+r.error:''))].join('\n');
+    view.qualitySchedules = schedules;
+    const table = document.getElementById('quality-table');
+    if (!table.value && schedules.length) table.value = schedules[0].settings.table;
+    if (loadSettings) fillQualitySettings();
+    else showQualityNext(schedules.find(item => item.settings.table === table.value));
+    renderQualityReports(reports, view);
     const list=document.getElementById('quality-plans');
     list.replaceChildren();
     for(const p of plans){
@@ -1578,9 +3223,9 @@ async function loadQuality(loadSettings) {
             (p.approver?' / 审批 '+p.approver:'')+' | 到期 '+new Date(p.expiresAt).toLocaleString()+
             (p.timeColumn?' | 时间字段 '+p.timeColumn:'')+(p.from?' | 范围 '+p.from+' ~ '+p.to:'')+(p.result?' | 已验证 '+p.result.verified+' 条':'');
         const detail=document.createElement('details');
-        const summary=document.createElement('summary');summary.textContent='查看主键';
+        const summary=document.createElement('summary');summary.textContent=p.result?.rows?.length?'查看逐行结果':'查看主键';
         const pre=document.createElement('pre');pre.textContent=p.keys.join('\n');
-        detail.append(summary,pre);box.append(label,detail);
+        detail.append(summary,p.result?.rows?.length ? repairRowsTable(p.result.rows) : pre);box.append(label,detail);
         if(state.user.role==='ADMIN'){
             const actions = p.state === 'APPROVED' ? ['execute'] : [];
             for(const action of actions){
@@ -1603,8 +3248,8 @@ async function loadQuality(loadSettings) {
 }
 async function saveQuality(){
     const task=state.parityTask;
-    const payload=parityPayload();
-    const settings={table:payload.table,timeColumn:payload.timeColumn,
+    const settings={table:document.getElementById('quality-table').value,
+        timeColumn:document.getElementById('quality-time-column').value.trim(),
         intervalMinutes:Number(document.getElementById('quality-interval').value),
         lookbackMinutes:Number(document.getElementById('quality-lookback').value),
         lagMinutes:Number(document.getElementById('quality-lag').value),
@@ -1698,6 +3343,20 @@ function closeModal(id) {
         state.importPayload = null;
         state.importPreviewRequest = null;
     }
+    if (id === 'table-coverage-modal') state.tableCoverage = null;
+    if (id === 'task-sla-modal') state.taskSla = null;
+    if (id === 'task-rebalance-modal') state.taskRebalance = null;
+    if (id === 'task-trends-modal') state.taskTrends = null;
+    if (id === 'task-wal-modal') state.taskWal = null;
+    if (id === 'batch-table-config-modal') state.batchTableConfig = null;
+    if (id === 'task-group-modal') state.taskGrouping = null;
+    if (id === 'task-change-modal') state.taskChange = null;
+    if (id === 'task-schema-modal') state.taskSchema = null;
+    if (id === 'task-diagnostics-modal') state.taskDiagnostics = null;
+    if (id === 'table-progress-modal') state.tableProgressView = null;
+    if (id === 'table-resync-modal') state.tableResync = null;
+    if (id === 'launch-inspection-modal') state.launchInspection = null;
+    if (id === 'task-incidents-modal') state.incidentView = null;
     if (id === 'parity-modal') {
         state.parityView = null;
         invalidateParity();
@@ -1720,6 +3379,7 @@ document.addEventListener('click', e => {
             break;
         case 'open-parity': openParity(id); break;
         case 'select-repair-visible': selectRepairVisible(); break;
+        case 'clear-parity-selection': clearParitySelection(); break;
         case 'export-parity':
             if (state.parityReport) downloadJson('datasyncpilot-parity-' + Date.now() + '.json', state.parityReport);
             break;
@@ -1735,8 +3395,18 @@ document.addEventListener('click', e => {
             if(confirm('必须已在外部 Flink 集群核实旧作业实际终止（含提交结果未知的作业），确认后才允许重新启动。继续？'))
                 api('/api/tasks/'+encodeURIComponent(id)+'/confirm-remote-stopped',{method:'POST',body:JSON.stringify({confirmed:true})}).then(()=>loadTasks()).catch(e=>showToast(e.message));
             break;
+        case 'open-table-resync': openTableResync().catch(error => showToast(error.message)); break;
+        case 'start-table-resync': startTableResync(); break;
+        case 'resume-table-resync': startTableResync(true); break;
+        case 'cancel-table-resync': cancelTableResync().catch(error => showToast(error.message)); break;
         case 'check-parity': runParity(false).catch(error => showToast(error.message)); break;
+        case 'cancel-parity-job': cancelParityJob().catch(error => showToast(error.message)); break;
         case 'heal-parity': runParity(true).catch(error => showToast(error.message)); break;
+        case 'recheck-parity':
+            if (state.parityRecheck && !document.getElementById('check-parity').disabled) {
+                runParity(false, state.parityRecheck).catch(error => showToast(error.message));
+            }
+            break;
         case 'query-audit': queryAudit(false).catch(error => showToast(error.message)); break;
         case 'export-audit': queryAudit(true).catch(error => showToast(error.message)); break;
         case 'export-backup':
@@ -1762,12 +3432,108 @@ document.addEventListener('click', e => {
         case 'delete-ds': deleteDataSource(id); break;
         case 'tidb-handoff': manageTiDbHandoff(id).catch(error => showToast(error.message)); break;
         case 'migrate-task': migrateWorkerTask(id).catch(e=>showToast(e.message)); break;
+        case 'confirm-initial-complete':
+            if (confirm('已确认该任务的全量快照结束？确认后，队列可启动同端点的下一个全量任务。')) {
+                api('/api/tasks/' + encodeURIComponent(id) + '/confirm-initial-complete', {method: 'POST'})
+                    .then(() => loadTasks()).catch(error => showToast(error.message));
+            }
+            break;
+        case 'check-target-conflicts': showTargetConflicts().catch(error => showToast(error.message)); break;
+        case 'table-progress': showTableProgress(id); break;
+        case 'refresh-table-progress':
+            if (state.tableProgressView) showTableProgress(state.tableProgressView.id);
+            break;
+        case 'select-visible-tasks': selectVisibleTasks(); break;
+        case 'clear-task-selection': selectedTaskIds.clear(); updateTaskSelection(); break;
+        case 'batch-start-tasks': operateSelectedTasks(true).catch(error => showToast(error.message)); break;
+        case 'batch-stop-tasks': operateSelectedTasks(false).catch(error => showToast(error.message)); break;
+        case 'open-batch-table-config': openBatchTableConfig(); break;
+        case 'preview-batch-table-config': previewBatchTableConfig().catch(error => showToast(error.message)); break;
+        case 'apply-batch-table-config': applyBatchTableConfig(); break;
+        case 'open-table-coverage': openTableCoverage(); break;
+        case 'scan-table-coverage': scanTableCoverage().catch(error=>showToast(error.message));break;
+        case 'preview-table-coverage': previewTableCoverage().catch(error=>showToast(error.message));break;
+        case 'apply-table-coverage': applyTableCoverage().catch(error=>showToast(error.message));break;
+        case 'open-history-retention': openHistoryRetention().catch(error=>showToast(error.message));break;
+        case 'save-history-retention': saveHistoryRetention().catch(error=>showToast(error.message));break;
+        case 'sweep-history-retention': sweepHistoryRetention().catch(error=>showToast(error.message));break;
+        case 'diagnostic-table-sla': if(state.taskDiagnostics)openTaskSla(state.taskDiagnostics.id);break;
+        case 'save-table-sla': saveTableSla(true).catch(error=>showToast(error.message));break;
+        case 'disable-table-sla': saveTableSla(false).catch(error=>showToast(error.message));break;
+        case 'open-task-rebalance': openTaskRebalance(id); break;
+        case 'preview-task-rebalance': previewTaskRebalance().catch(error=>showToast(error.message)); break;
+        case 'apply-task-rebalance': applyTaskRebalance().catch(error=>showToast(error.message)); break;
+        case 'diagnostic-trends': if(state.taskDiagnostics) openTaskTrends(state.taskDiagnostics.id).catch(error=>showToast(error.message)); break;
+        case 'save-task-probe': saveTaskProbe().catch(error=>showToast(error.message)); break;
+        case 'refresh-task-trends': if(state.taskTrends) openTaskTrends(state.taskTrends.id,false).catch(error=>showToast(error.message)); break;
+        case 'open-task-wal': openTaskWal(id); break;
+        case 'refresh-task-wal': if (state.taskWal) openTaskWal(state.taskWal.id,true); break;
+        case 'open-task-groups': openTaskGroups(id); break;
+        case 'suggest-task-groups': suggestTaskGroups(); break;
+        case 'apply-task-groups': applyTaskGroups().catch(error => showToast(error.message)); break;
+        case 'start-task-family':
+        case 'stop-task-family': operateTaskFamily(id,action === 'start-task-family').catch(error => showToast(error.message)); break;
         case 'start-task': startTask(id); break;
+        case 'launch-inspection': openLaunchInspection(id); break;
+        case 'inspection-previous':
+        case 'inspection-next':
+        case 'inspection-refresh': {
+            const view = state.launchInspection;
+            if (!view) break;
+            if (action === 'inspection-next' && view.nextOffset != null)
+                openLaunchInspection(view.id, view.nextOffset, [...view.previousOffsets, view.offset]);
+            else if (action === 'inspection-previous' && view.previousOffsets.length)
+                openLaunchInspection(view.id, view.previousOffsets.at(-1), view.previousOffsets.slice(0, -1));
+            else if (action === 'inspection-refresh') openLaunchInspection(view.id, view.offset, view.previousOffsets);
+            break;
+        }
+        case 'preflight-task': showStartPreflight(id).catch(error => showToast(error.message)); break;
         case 'stop-task': stopTask(id); break;
         case 'reset-position': resetTaskPosition(id); break;
         case 'clone-task': openCloneTaskModal(id); break;
         case 'yaml-task': showTaskYaml(id); break;
         case 'logs-task': showTaskLogs(id).catch(error => showToast(error.message)); break;
+        case 'refresh-task-diagnostics':
+            if (state.taskDiagnostics) showTaskLogs(state.taskDiagnostics.id).catch(error => showToast(error.message));
+            break;
+        case 'confirm-task-change': confirmTaskChange(); break;
+        case 'diagnostic-schema': {
+            const taskId = state.taskDiagnostics?.id;
+            if (taskId) openTaskSchema(taskId);
+            break;
+        }
+        case 'sample-task-schema':
+        case 'next-task-schema': {
+            const view = state.taskSchema;
+            if (view) openTaskSchema(view.id, action === 'sample-task-schema' ? 0 : view.next);
+            break;
+        }
+        case 'diagnostic-incidents':
+        case 'diagnostic-parity': {
+            const diagnosticId = state.taskDiagnostics?.id;
+            if (diagnosticId) {
+                closeModal('task-diagnostics-modal');
+                if (action === 'diagnostic-incidents') openIncidents(diagnosticId).catch(error => showToast(error.message));
+                else openParity(diagnosticId);
+            }
+            break;
+        }
+        case 'select-incidents': {
+            const view = state.incidentView;
+            if (view?.page?.replayAvailable && !view.replaying) {
+                view.selected = new Set(view.selectable.slice(0, 25));
+                renderIncidents();
+            }
+            break;
+        }
+        case 'replay-incidents': replayIncidents().catch(error => showToast(error.message)); break;
+        case 'refresh-incidents':
+            if (state.incidentView) openIncidents(state.incidentView.id, true).catch(error => showToast(error.message));
+            break;
+        case 'incident-parity': openIncidentParity(btn.dataset.table).catch(error => showToast(error.message)); break;
+        case 'incident-resume': handleIncident(id, 'resume').catch(error => showToast(error.message)); break;
+        case 'incident-verified': handleIncident(id, 'verified').catch(error => showToast(error.message)); break;
+
         case 'edit-task': openTaskModal(id); break;
         case 'delete-task': deleteTask(id); break;
         case 'delete-user': deleteUser(id); break;
@@ -1776,6 +3542,13 @@ document.addEventListener('click', e => {
 });
 
 document.addEventListener('change', e => {
+    const selectedId = e.target.dataset.taskSelect;
+    if (selectedId) {
+        if (!e.target.checked) selectedTaskIds.delete(selectedId);
+        else if (selectedTaskIds.size < MAX_BATCH_TASKS) selectedTaskIds.add(selectedId);
+        else showToast(`每次最多选择 ${MAX_BATCH_TASKS} 项`);
+        updateTaskSelection();
+    }
     const el = e.target;
     if (el.dataset && el.dataset.action === 'toggle-table') {
         toggleTablePick(el.dataset.table, el.checked);
@@ -1793,6 +3566,7 @@ document.getElementById('task-source-id').addEventListener('change', () => {
     updateTaskParameterVisibility();
     state.selectedTables.clear();
     state.editingTablePrimaryKeys = {};
+    state.batchTableKeys = {};
     state.tableColumns.clear();
     state.customMappings.clear();
     state.discoveredTables = [];

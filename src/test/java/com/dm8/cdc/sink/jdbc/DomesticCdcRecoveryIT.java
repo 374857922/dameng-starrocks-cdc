@@ -38,6 +38,8 @@ class DomesticCdcRecoveryIT {
 
     record Digest(long count,String sha256) {}
 
+    private static final boolean ORACLE_TYPES = "YES".equals(System.getenv("CDC_E2E_KINGBASE_ORACLE_TYPES"));
+
     private static final boolean STRESS = "YES".equals(System.getenv("CDC_KB_STRESS"));
     private static final Path METRICS = Path.of("target/kingbase-stress");
     private static void metric(String phase, long events, double seconds) throws Exception {
@@ -56,6 +58,10 @@ class DomesticCdcRecoveryIT {
         assertEquals("YES", System.getenv("CDC_E2E_ALLOW_DDL"), "Use only isolated databases and explicitly authorize fixture DDL");
         var source = config("SOURCE", List.of("dameng", "kingbase", "mysql", "postgres"));
         var target = config("TARGET", List.of("starrocks", "mysql", "postgres"));
+        if (ORACLE_TYPES) {
+            assertEquals("kingbase", source.type, "Oracle type fixtures require a Kingbase source");
+            verifyKingbaseVariant(source);
+        }
         String token = UUID.randomUUID().toString().replace("-", "").substring(0, 16);
         String sourceNamespace = identifier(required("SOURCE_NAMESPACE"));
         String targetNamespace = identifier(required("TARGET_NAMESPACE"));
@@ -116,6 +122,7 @@ class DomesticCdcRecoveryIT {
                 src.update(1, "committed update 中文", "5.4321");
                 src.insert(4, LARGE + "new", "-0.0010");
                 src.rollbackInsert(99);
+                if (ORACLE_TYPES) src.insertGeneratedIdentity();
                 awaitParity(process, src, dst, "streaming CRUD and rollback");
                 metric("streaming_verified", 2L * burst + 2, elapsed(streamStart));
                 if (STRESS) sustainedUpdates(process, src, dst, bulkRows);
@@ -161,6 +168,22 @@ class DomesticCdcRecoveryIT {
                     Files.deleteIfExists(yaml);
                     if (STRESS) collectWindowMetrics(firstLog,secondLog);
                 }
+            }
+        }
+    }
+
+    private static void verifyKingbaseVariant(DataSourceConfig source) throws SQLException {
+        String expected = required("KINGBASE_EXPECT_VERSION");
+        try (var connection = DriverManager.getConnection(DiagnosticService.buildJdbcUrl(source), source.username, source.password);
+             var statement = connection.createStatement()) {
+            try (var rows = statement.executeQuery("SELECT version()")) {
+                assertTrue(rows.next());
+                String actual = rows.getString(1);
+                assertTrue(actual.startsWith("KingbaseES " + expected + " "), "Unexpected server build: " + actual);
+            }
+            try (var rows = statement.executeQuery("SHOW database_mode")) {
+                assertTrue(rows.next());
+                assertEquals("oracle", rows.getString(1).toLowerCase(java.util.Locale.ROOT));
             }
         }
     }
@@ -376,9 +399,13 @@ class DomesticCdcRecoveryIT {
                 case "dameng" -> "CLOB";
                 case "mysql" -> "LONGTEXT";
                 case "starrocks" -> "VARCHAR(1048576)";
+                case "kingbase" -> ORACLE_TYPES ? "CLOB" : "TEXT";
                 default -> "TEXT";
             };
-            String columns = id + " BIGINT NOT NULL, " + body + " " + text + ", " + amount + " DECIMAL(18,4)";
+            boolean oracle = ORACLE_TYPES && "kingbase".equals(config.type);
+            String keyType = oracle ? " BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 42) NOT NULL" : " BIGINT NOT NULL";
+            String numericType = oracle ? " NUMBER(18,4)" : " DECIMAL(18,4)";
+            String columns = id + keyType + ", " + body + " " + text + ", " + amount + numericType;
             String sql = "CREATE TABLE " + table + " (" + columns;
             if ("starrocks".equals(config.type)) {
                 sql += ") PRIMARY KEY (" + id + ") DISTRIBUTED BY HASH(" + id + ") BUCKETS 4 PROPERTIES (\"replication_num\"=\"1\")";
@@ -400,10 +427,22 @@ class DomesticCdcRecoveryIT {
         }
 
         private void insert(Connection conn, long key, String value, String number) throws SQLException {
-            try (var ps = conn.prepareStatement("INSERT INTO " + table + " (" + id + "," + body + "," + amount + ") VALUES (?,?,?)")) {
+            String override = ORACLE_TYPES && "kingbase".equals(config.type) ? " OVERRIDING SYSTEM VALUE" : "";
+            try (var ps = conn.prepareStatement("INSERT INTO " + table + " (" + id + "," + body + "," + amount + ")"
+                    + override + " VALUES (?,?,?)")) {
                 ps.setLong(1, key); ps.setString(2, value); ps.setBigDecimal(3, number == null ? null : new BigDecimal(number));
                 assertEquals(1, ps.executeUpdate());
             }
+        }
+
+        void insertGeneratedIdentity() throws SQLException {
+            try (var connection = open(); var insert = connection.prepareStatement(
+                    "INSERT INTO " + table + " (" + body + "," + amount + ") VALUES (?,?)")) {
+                insert.setString(1, "generated identity");
+                insert.setBigDecimal(2, new BigDecimal("123.4567"));
+                assertEquals(1, insert.executeUpdate());
+            }
+            assertTrue(hasKey(42L), "Generated identity must keep the source-assigned key");
         }
 
         void update(long key, String value, String number) throws SQLException {

@@ -24,6 +24,7 @@ public final class WorkerDispatch implements AutoCloseable {
     public record SealRequest(String taskId,String attempt,String fingerprint){}
     public record AdoptRequest(String taskId,String attempt,String fingerprint,SharedCheckpointStorage.TransferProof proof){}
     public record TaskRequest(String taskId,String attempt){}
+    public record IncidentRequest(String taskId, String attempt, String incidentId, String actor) {}
     public record CancelStartRequest(String taskId,String attempt,String previousAttempt){}
     private record Node(NodeConfig config,URI uri,String token){}
     private volatile Map<String,Node> nodes=Map.of();
@@ -160,8 +161,14 @@ public final class WorkerDispatch implements AutoCloseable {
         return n;
     }
     public synchronized Map<String,Object> start(SyncTaskConfig task,DataSourceConfig src,DataSourceConfig sink) throws IOException{
+        return start(task, src, sink, false);
+    }
+
+    synchronized Map<String,Object> start(SyncTaskConfig task,DataSourceConfig src,DataSourceConfig sink,
+                                          boolean requireCheckpoint) throws IOException {
         if(ledger.get("migration:"+task.id)!=null)throw new IllegalStateException("Task migration pending; retry migration first");
         var previous=ledger.get(task.id);
+        if (requireCheckpoint && previous == null) throw new IllegalStateException("任务没有已分配的 Worker 检查点");
         String desired=task.workerNode==null||task.workerNode.isBlank()?"AUTO":task.workerNode;
         Node n;
         if(previous!=null){
@@ -184,7 +191,7 @@ public final class WorkerDispatch implements AutoCloseable {
                 "start-intent:"+task.id,new NodeLedger.Entry(n.config.id,previous==null?"NONE":previous.attempt())));
         // An ambiguous network result is UNKNOWN, never a retry on a different node.
         try{
-            var result=annotate(call(n,"start",request),n.config.id);
+            var result=annotate(call(n, requireCheckpoint ? "start-from-checkpoint" : "start", request),n.config.id);
             if(!"UNKNOWN".equals(result.get("status")))ledger.remove("start-intent:"+task.id);
             return result;
         }
@@ -238,6 +245,36 @@ public final class WorkerDispatch implements AutoCloseable {
         try{return annotate(call(required(e.node()),"status",new TaskRequest(task,e.attempt())),e.node());}
         catch(Exception ex){return unknown(e.node());}
     }
+    public List<TaskRunnerService.TableProgress> tableProgress(String task) throws IOException {
+        var response = incidentAction(task, "table-progress", null, null);
+        return json.convertValue(response.get("rows"), new com.fasterxml.jackson.core.type.TypeReference<>() {});
+    }
+
+    public com.dm8.cdc.sink.jdbc.JdbcIncidentStore.Page incidents(String task) throws IOException {
+        var result = incidentAction(task, "incidents", null, null);
+        return json.convertValue(Map.of("entries", result.get("entries"), "truncated", result.get("truncated")),
+                com.dm8.cdc.sink.jdbc.JdbcIncidentStore.Page.class);
+    }
+
+    public com.dm8.cdc.sink.jdbc.JdbcIncidentStore.Handling verifyIncident(String task, String id, String actor)
+            throws IOException {
+        var result = incidentAction(task, "incident-verify", id, actor);
+        return json.convertValue(Map.of("actor", result.get("actor"), "handledAt", result.get("handledAt")),
+                com.dm8.cdc.sink.jdbc.JdbcIncidentStore.Handling.class);
+    }
+
+    private Map<String, Object> incidentAction(String task, String action, String id, String actor) throws IOException {
+        var entry = ledger.get(task);
+        if (entry == null || ledger.get("migration:" + task) != null)
+            throw new IllegalStateException("Worker 归属尚未确认");
+        try {
+            return call(required(entry.node()), action, new IncidentRequest(task, entry.attempt(), id, actor));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Worker 死信请求已中断", e);
+        }
+    }
+
     public synchronized Map<String,Object> stop(String task){
         if(ledger.get("migration:"+task)!=null)return status(task);
         var e=ledger.get(task);
@@ -271,7 +308,7 @@ public final class WorkerDispatch implements AutoCloseable {
         return Map.of("status","UNKNOWN","workerNode",node,"executionMode","WORKER","positionManaged",true,
                 "errorMessage","Worker execution not confirmed; no automatic migration or duplicate start","logs",List.of());
     }
-    private static boolean longOperation(String action){return Set.of("start","stop","cancel-start","seal","adopt","transfer-preview","transfer-ready").contains(action);}
+    private static boolean longOperation(String action){return Set.of("start","start-from-checkpoint","stop","cancel-start","seal","adopt","transfer-preview","transfer-ready").contains(action);}
     private Map<String,Object> call(Node n,String action,Object body) throws IOException,InterruptedException{
         var req=HttpRequest.newBuilder(n.uri.resolve("worker/"+action)).timeout(Duration.ofSeconds(longOperation(action)?40:5))
                 .header("Authorization","Bearer "+n.token).header("Content-Type","application/json")

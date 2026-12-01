@@ -61,6 +61,11 @@ public final class JdbcDataSinkOptions {
                     .defaultValue(false)
                     .withDescription("Quarantine row errors in local JSON and fail the job without skipping the event.");
 
+    public static final ConfigOption<String> DLQ_TASK = ConfigOptions.key("sink.dlq-task-id")
+            .stringType().defaultValue("").withDescription("Managed task id for incident routing.");
+    public static final ConfigOption<String> DLQ_PATH = ConfigOptions.key("sink.dlq-directory")
+            .stringType().defaultValue("").withDescription("Local incident root on the execution node.");
+
     public static final ConfigOption<Boolean> ALLOW_KEYLESS =
             ConfigOptions.key("sink.allow-keyless")
                     .booleanType()

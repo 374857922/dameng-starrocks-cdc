@@ -81,12 +81,15 @@ public final class WorkerServer implements AutoCloseable {
                 if(body.length>1024*1024)throw new IllegalArgumentException("Request too large");
                 String path=ex.getRequestURI().getPath();
                 if("/worker/health".equals(path))response=Map.of("nodeId",id,"capacity",capacity,"active",runner.countActiveLocalExecutions(),"metrics",WorkerMetrics.snapshot(dataDir),"transferProtocol",1,"sharedStorageIdentity",runner.sharedStorageIdentity());
-                else if("/worker/start".equals(path))response=startTask(json.readValue(body,WorkerDispatch.StartRequest.class));
+                else if("/worker/start".equals(path) || "/worker/start-from-checkpoint".equals(path))
+                    response=startTask(json.readValue(body,WorkerDispatch.StartRequest.class), "/worker/start-from-checkpoint".equals(path));
                 else if("/worker/cancel-start".equals(path))response=cancelStart(json.readValue(body,WorkerDispatch.CancelStartRequest.class));
                 else if("/worker/transfer-preview".equals(path))response=transferPreview(json.readValue(body,WorkerDispatch.SealRequest.class));
                 else if("/worker/transfer-ready".equals(path))response=transferReady(json.readValue(body,WorkerDispatch.AdoptRequest.class));
                 else if("/worker/seal".equals(path))response=seal(json.readValue(body,WorkerDispatch.SealRequest.class));
                 else if("/worker/adopt".equals(path))response=adopt(json.readValue(body,WorkerDispatch.AdoptRequest.class));
+                else if (java.util.Set.of("/worker/incidents", "/worker/incident-verify", "/worker/table-progress").contains(path))
+                    response=incidentAction(path, json.readValue(body, WorkerDispatch.IncidentRequest.class));
                 else {
                     var request=json.readValue(body,WorkerDispatch.TaskRequest.class);
                     response=taskAction(path,request);
@@ -109,7 +112,7 @@ public final class WorkerServer implements AutoCloseable {
             throw new IllegalArgumentException("Invalid execution identifiers");
         UUID.fromString(attempt);
     }
-    private synchronized Map<String,Object> startTask(WorkerDispatch.StartRequest req) throws Exception{
+    private synchronized Map<String,Object> startTask(WorkerDispatch.StartRequest req, boolean requireCheckpoint) throws Exception{
         if(req==null)throw new IllegalArgumentException("Missing start");
         validate(req.taskId(),req.attempt());
         var prior=ledger.get(req.taskId());
@@ -133,7 +136,9 @@ public final class WorkerServer implements AutoCloseable {
             task.workerNode="";
             task.generatedYaml=null;
             store.saveDataSource(src);store.saveDataSource(sink);store.saveTask(task);
-            runner.startTask(task.id);return status(task.id);
+            if (requireCheckpoint) runner.startTaskFromCheckpoint(task.id);
+            else runner.startTask(task.id);
+            return status(task.id);
         }catch(Exception e){
             // An exception before asynchronous launch is safe; if a job is active, return actual status.
             var actual=status(req.taskId());
@@ -196,6 +201,24 @@ public final class WorkerServer implements AutoCloseable {
         ledger.put("adopt-ready:"+req.taskId(),reservation);
         return Map.of("adopted",true);
     }
+    private synchronized Map<String, Object> incidentAction(String path, WorkerDispatch.IncidentRequest request)
+            throws IOException {
+        if (request == null) throw new IllegalArgumentException("Missing request");
+        validate(request.taskId(), request.attempt());
+        var entry = ledger.get(request.taskId());
+        if (entry == null || !entry.attempt().equals(request.attempt()))
+            throw new IllegalStateException("Execution not known");
+        if ("/worker/table-progress".equals(path)) return Map.of("rows", runner.tableProgress(request.taskId()));
+        if ("/worker/incidents".equals(path)) {
+            var page = runner.localIncidentPage(request.taskId());
+            return Map.of("entries", page.entries(), "truncated", page.truncated());
+        }
+        if (request.actor() == null || request.actor().isBlank() || request.actor().length() > 128)
+            throw new IllegalArgumentException("Invalid operator");
+        var verified = runner.verifyLocalIncident(request.taskId(), request.incidentId(), request.actor());
+        return Map.of("actor", verified.actor(), "handledAt", verified.handledAt());
+    }
+
     private Map<String,Object> status(String task){
         var actual=new LinkedHashMap<>(runner.getRuntimeStatus(task));
         // Raw SQL/driver logs can contain row data; do not transport them through the worker API.

@@ -65,9 +65,24 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
     private boolean failed,closed;
     private volatile long bufferedBytes,peakBufferedBytes,committedEvents,committedBatches,retries,flushFailures,lastFlushMillis,maxFlushMillis;
     private volatile int bufferedEvents;
+    private volatile long lastCommitAt, oldestBufferedAt, lastWriteFailureAt;
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> tableCommits = new java.util.concurrent.ConcurrentHashMap<>();
+
+    Map<String, Long> tableCommits() { return Map.copyOf(tableCommits); }
+
+    private void recordTableCommit(DataChangeEvent event) {
+        String table = event.tableId().identifier();
+        if (tableCommits.size() < 1000 || tableCommits.containsKey(table)) tableCommits.put(table, lastCommitAt);
+    }
+
+    private String jobId;
+    void bindJob(String id) { jobId = id; }
+    long lastCommitAt() { return lastCommitAt; }
+    long oldestBufferedAt() { return oldestBufferedAt; }
+    long lastWriteFailureAt() { return lastWriteFailureAt; }
     public record Statistics(long bufferedBytes,long peakBufferedBytes,int bufferedEvents,long committedEvents,long committedBatches,long retries,long flushFailures,long lastFlushMillis,long maxFlushMillis){}
     public Statistics statistics(){return new Statistics(bufferedBytes,peakBufferedBytes,bufferedEvents,committedEvents,committedBatches,retries,flushFailures,lastFlushMillis,maxFlushMillis);}
-    private void clearBuffer(){buffer.clear();bufferedBytes=0;bufferedEvents=0;}
+    private void clearBuffer(){buffer.clear();bufferedBytes=0;bufferedEvents=0;oldestBufferedAt=0;}
     private final java.nio.file.Path dlqDirectory;
     private long lastFlushTimeMs = System.currentTimeMillis();
 
@@ -107,7 +122,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
             JdbcSinkConfig config,
             org.apache.flink.api.common.operators.ProcessingTimeService timeService)
             throws IOException {
-        this(config, timeService, java.nio.file.Path.of(System.getenv().getOrDefault("CDC_DLQ_DIR", "data/dlq")));
+        this(config, timeService, config.dlqDirectory());
     }
 
     JdbcEventSinkWriter(JdbcSinkConfig config,
@@ -184,8 +199,9 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
             try{
                 if(state==null)throw new IOException("Received data before schema registration");
                 bytes=JdbcEventBudget.estimate(change,state.fieldGetters,config.getEventBytes());
-            }catch(IOException|RuntimeException e){failed=true;flushFailures++;clearBuffer();throw e;}
+            }catch(IOException|RuntimeException e){failed=true;flushFailures++;lastWriteFailureAt=System.currentTimeMillis();clearBuffer();throw e;}
             if(!buffer.isEmpty()&&bytes>config.getBatchBytes()-bufferedBytes)flushBuffer();
+            if (buffer.isEmpty()) oldestBufferedAt = System.currentTimeMillis();
             buffer.add(change);bufferedBytes+=bytes;bufferedEvents=buffer.size();
             peakBufferedBytes=Math.max(peakBufferedBytes,bufferedBytes);
             long now = System.currentTimeMillis();
@@ -209,7 +225,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
             flushBufferInternal();
         } catch (IOException | RuntimeException | Error e) {
             // Latch unexpected driver errors too. Never flush again on close after a failed write.
-            failed = true;flushFailures++;clearBuffer();
+            failed = true;flushFailures++;lastWriteFailureAt=System.currentTimeMillis();clearBuffer();
             throw e;
         }finally{
             if(nonempty){
@@ -239,7 +255,8 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 committing=true;
                 connection.commit();
                 committing=false;
-                committedEvents+=buffer.size();committedBatches++;
+                committedEvents+=buffer.size();committedBatches++;lastCommitAt=System.currentTimeMillis();
+                for (var committed : buffer) recordTableCommit(committed);
                 LOG.debug(
                         "[JDBC Sink:{}] Flushed {} change events in batch successfully",
                         dialect.name(),
@@ -314,7 +331,8 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 throw new IOException("JDBC row quarantined; fix source/target and recover from checkpoint", e);
             }
             try {
-                connection.commit();committedEvents++;committedBatches++;
+                connection.commit();committedEvents++;committedBatches++;lastCommitAt=System.currentTimeMillis();
+                recordTableCommit(event);
             } catch (SQLException e) {
                 throw new IOException("Failed to commit JDBC row", e);
             }
@@ -323,7 +341,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         clearBuffer();
     }
 
-    static String targetFingerprint(String url) {
+    public static String targetFingerprint(String url) {
         try {
             byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
                     .digest(url.getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -341,7 +359,8 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         String incidentId = java.util.UUID.randomUUID().toString();
         entry.put("incidentId", incidentId);
         entry.put("recoveryPolicy", "FIX_AND_RESUME_CHECKPOINT");
-        entry.put("timestamp", System.currentTimeMillis());
+        long timestamp = System.currentTimeMillis();
+        entry.put("timestamp", timestamp);
         entry.put("table", event.tableId().identifier());
         entry.put("targetFingerprint", targetFingerprint(config.getUrl()));
         entry.put("operation", event.op().name());
@@ -356,8 +375,10 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                 "precision", org.apache.flink.cdc.common.types.DataTypes.getPrecision(column.getType()).orElse(0),
                 "scale", org.apache.flink.cdc.common.types.DataTypes.getScale(column.getType()).orElse(0)
         )).toList());
-        entry.put("before", deadLetterRow(state, event.before()));
-        entry.put("after", deadLetterRow(state, event.after()));
+        var before = deadLetterRow(state, event.before());
+        var after = deadLetterRow(state, event.after());
+        entry.put("before", before);
+        entry.put("after", after);
         entry.put("schemaFingerprint", targetFingerprint(DEAD_LETTER_JSON.writeValueAsString(
                 List.of(entry.get("primaryKeys"), entry.get("columns")))));
         byte[] json = DEAD_LETTER_JSON.writeValueAsBytes(entry);
@@ -369,6 +390,12 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
             }
             java.nio.file.Files.move(temporary, directory.resolve(incidentId + ".json"),
                     java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            if (config.dlqTask() != null && !config.dlqTask().isBlank()) {
+                JdbcIncidentStore.writeSummary(directory, new JdbcIncidentStore.Incident(incidentId, timestamp,
+                        event.tableId().identifier(), event.op().name(), error.getSQLState(), error.getErrorCode(),
+                        jobId, targetFingerprint(config.getUrl()),
+                        JdbcIncidentStore.maskedKeys(state.schema.primaryKeys(), after == null ? before : after)));
+            }
         } finally {
             java.nio.file.Files.deleteIfExists(temporary);
         }
@@ -683,6 +710,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
             if (!failed) flushBuffer();
         } finally {
             closed=true;clearBuffer();
+            JdbcSinkObservations.closed(jobId, this);
             closeConnectionQuietly();
         }
     }

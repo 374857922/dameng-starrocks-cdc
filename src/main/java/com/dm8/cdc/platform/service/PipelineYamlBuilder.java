@@ -167,12 +167,18 @@ public final class PipelineYamlBuilder {
             case "oceanbase":
             case "mariadb":
             case "mysql":
-                int sidStart = 5400 + ThreadLocalRandom.current().nextInt(1, 4000);
-                sb.append("  server-id: ").append(yamlScalar(sidStart + "-" + (sidStart + 4))).append("\n");
+                int sidStart = task.groupServerId >= TaskGroups.FIRST_SERVER_ID
+                        ? task.groupServerId : 5400 + ThreadLocalRandom.current().nextInt(1, 4000);
+                int range = task.groupServerId >= TaskGroups.FIRST_SERVER_ID ? TaskGroups.SERVER_IDS_PER_GROUP : 5;
+                sb.append("  server-id: ").append(yamlScalar(sidStart + "-" + (sidStart + range - 1))).append("\n");
                 break;
             case "postgres":
-                String pgSlot = sanitizeSlot("flink_cdc_" + (task.id != null ? task.id : "pg"));
+                String pgSlot = replicationSlotName("postgres", task.id);
                 sb.append("  slot.name: ").append(yamlScalar(pgSlot)).append("\n");
+                if (task.groupParentId != null) {
+                    sb.append("  debezium.publication.name: ").append(yamlScalar(TaskGroups.publication(pgSlot))).append("\n");
+                    sb.append("  debezium.publication.autocreate.mode: filtered\n");
+                }
                 sb.append("  decoding.plugin.name: \"pgoutput\"\n");
                 sb.append("  table-id.include-database: true\n");
                 break;
@@ -181,11 +187,13 @@ public final class PipelineYamlBuilder {
                         || !isBlank(task.remoteFlinkCluster)) {
                     throw new IllegalArgumentException("Kingbase Debezium 仅支持内置 Flink、并行度 1 和 initial 启动");
                 }
-                String kbSlot = sanitizeSlot("dbz_kb_" + (task.id != null ? task.id : "kb"));
+                String kbSlot = replicationSlotName("kingbase", task.id);
                 sb.append("  database-name: ")
                         .append(yamlScalar(isBlank(src.databaseName) ? "test" : src.databaseName))
                         .append("\n");
                 sb.append("  slot.name: ").append(yamlScalar(kbSlot)).append("\n");
+                if (task.groupParentId != null)
+                    sb.append("  publication.name: ").append(yamlScalar(TaskGroups.publication(kbSlot))).append("\n");
                 sb.append("  decoding.plugin.name: \"syslogical_output\"\n");
                 sb.append("  poll-interval-ms: ")
                         .append(task.pollIntervalMs > 0 ? task.pollIntervalMs : 1000)
@@ -204,6 +212,10 @@ public final class PipelineYamlBuilder {
             default:
                 break;
         }
+        if (task.snapshotBatchDelayMs < 0 || task.snapshotBatchDelayMs > 5000)
+            throw new IllegalArgumentException("快照批次间隔须为 0–5000 毫秒");
+        if (task.snapshotBatchDelayMs > 0 && Set.of("kingbase-debezium","dameng-debezium").contains(sourceConnector))
+            sb.append("  snapshot.batch-delay-ms: ").append(task.snapshotBatchDelayMs).append("\n");
         if (supportsStarRocksTextLimit(sourceConnector, sinkType)) {
             // StarRocks auto-created STRING columns are VARCHAR(1048576) bytes; fail with table/column/key instead.
             sb.append("  debezium.string-max-bytes: ").append(com.dm8.cdc.util.Utf8TextLimit.STARROCKS_MAX_BYTES).append("\n");
@@ -647,6 +659,14 @@ public final class PipelineYamlBuilder {
         }
     }
 
+    static String replicationSlotName(String type, String taskId) {
+        return switch (type) {
+            case "kingbase" -> sanitizeSlot("dbz_kb_" + (taskId != null ? taskId : "kb"));
+            case "postgres" -> sanitizeSlot("flink_cdc_" + (taskId != null ? taskId : "pg"));
+            default -> throw new IllegalArgumentException("源类型没有平台管理的复制槽");
+        };
+    }
+
     private static String sanitizeSlot(String raw) {
         return raw.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9_]", "_");
     }
@@ -655,7 +675,7 @@ public final class PipelineYamlBuilder {
         return s == null || s.isBlank();
     }
 
-    private static String yamlScalar(String val) {
+    static String yamlScalar(String val) {
         if (val == null)
             return "\"\"";
         return "\"" + val.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";

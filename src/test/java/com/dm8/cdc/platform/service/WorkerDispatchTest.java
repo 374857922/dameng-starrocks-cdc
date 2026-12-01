@@ -27,6 +27,7 @@ class WorkerDispatchTest {
         String attempt;
         String status="STOPPED";
         AtomicInteger starts=new AtomicInteger();
+        AtomicInteger checkpointStarts = new AtomicInteger();
         FakeWorker(String id,int active) throws Exception{
             this.id=id;this.active=active;
             server=HttpServer.create(new InetSocketAddress("127.0.0.1",0),0);
@@ -56,6 +57,11 @@ class WorkerDispatchTest {
                         }
                         attempt=next;status="STOPPED";response=Map.of("nodeId",id,"status",status);
                     }
+                    else if(action.endsWith("/start-from-checkpoint")){
+                        checkpointStarts.incrementAndGet();
+                        attempt=body.get("attempt").asText();status="RUNNING";
+                        response=Map.of("nodeId",id,"status",status);
+                    }
                     else if(action.endsWith("/start")){
                         if(dropBeforeStart){ex.sendResponseHeaders(503,-1);return;}
                         if(sealed){ex.sendResponseHeaders(409,-1);return;}
@@ -78,6 +84,24 @@ class WorkerDispatchTest {
     }
     WorkerDispatch dispatch(Path config) throws Exception{return new WorkerDispatch(dir.resolve("master.json"),config,ignored->TOKEN);}
     private static SyncTaskConfig task(){var t=new SyncTaskConfig();t.id="task-123";t.workerNode="AUTO";return t;}
+    @Test void incidentResumeSelectsCheckpointOnlyWorkerEndpoint() throws Exception {
+        try (var worker = new FakeWorker("a", 0)) {
+            Path config = dir.resolve("nodes.json");
+            JSON.writeValue(config.toFile(), List.of(worker.config()));
+            try (var dispatch = dispatch(config)) {
+                var task = task();
+                var source = new DataSourceConfig();
+                var sink = new DataSourceConfig();
+                assertThrows(IllegalStateException.class, () -> dispatch.start(task, source, sink, true));
+                assertEquals("RUNNING", dispatch.start(task, source, sink).get("status"));
+                assertEquals("STOPPED", dispatch.stop(task.id).get("status"));
+                assertEquals("RUNNING", dispatch.start(task, source, sink, true).get("status"));
+                assertEquals(1, worker.starts.get());
+                assertEquals(1, worker.checkpointStarts.get());
+            }
+        }
+    }
+
     @Test void durablePinSurvivesAmbiguousStartAndRestart() throws Exception{
         try(var a=new FakeWorker("a",1);var b=new FakeWorker("b",0)){
             Path config=dir.resolve("nodes.json");JSON.writeValue(config.toFile(),List.of(a.config(),b.config()));

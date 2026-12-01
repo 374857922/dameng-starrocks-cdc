@@ -12,6 +12,10 @@ public final class ConnectorTypes {
     static final Set<String> NON_JDBC_SINKS =
             Set.of("kafka", "elasticsearch", "fluss", "hudi", "iceberg", "maxcompute", "paimon");
 
+    public static boolean hasJdbcTarget(String type) {
+        return type != null && !NON_JDBC_SINKS.contains(type.strip().toLowerCase(java.util.Locale.ROOT));
+    }
+
     /** Sinks located by a warehouse path or service endpoint in {@link DataSourceConfig#uri}. */
     static final Set<String> URI_SINKS = Set.of("hudi", "iceberg", "maxcompute", "paimon");
 

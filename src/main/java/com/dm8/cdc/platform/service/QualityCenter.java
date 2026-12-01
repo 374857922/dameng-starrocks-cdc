@@ -38,7 +38,8 @@ public final class QualityCenter implements AutoCloseable {
     public record ScheduleInput(String table,String timeColumn,int intervalMinutes,int lookbackMinutes,int lagMinutes,boolean enabled){}
     public record Schedule(String taskId,ScheduleInput settings,String fingerprint,long nextAt){}
     public record Report(String id,String taskId,String origin,String table,String from,String to,long startedAt,long finishedAt,
-                         String status,long sourceRows,long targetRows,long missing,long extra,long changed,String error){}
+                         String status,long sourceRows,long targetRows,long missing,long extra,long changed,String error,
+                         String timeColumn,String keyFrom,String keyTo){}
     public record Plan(String id,String taskId,String requester,String approver,long createdAt,long expiresAt,
                        String state,String fingerprint,ParityService.Request request,ParityService.RepairResult result){}
     public record PlanView(String id,String taskId,String requester,String approver,long createdAt,long expiresAt,
@@ -61,7 +62,7 @@ public final class QualityCenter implements AutoCloseable {
             // A crash after a repair was claimed never permits automatic retry.
             var plans=state.plans.stream().map(p->"EXECUTING".equals(p.state)?transition(p,"UNKNOWN",p.approver,null):p).toList();
             var reports=state.reports.stream().map(r->"RUNNING".equals(r.status)?
-                new Report(r.id,r.taskId,r.origin,r.table,r.from,r.to,r.startedAt,clock.millis(),"INTERRUPTED",0,0,0,0,0,"Controller restarted"):r).toList();
+                new Report(r.id,r.taskId,r.origin,r.table,r.from,r.to,r.startedAt,clock.millis(),"INTERRUPTED",0,0,0,0,0,"控制台已重启",r.timeColumn,r.keyFrom,r.keyTo):r).toList();
             if(!plans.equals(state.plans)||!reports.equals(state.reports)) save(new State(state.schedules,reports,plans));
         } catch(IOException e){throw new IllegalStateException("Cannot load quality state",e);}
     }
@@ -109,7 +110,7 @@ public final class QualityCenter implements AutoCloseable {
     public synchronized Schedule configure(String taskId,ScheduleInput input){
         validateSchedule(input);
         var c=context(taskId);validateTable(c,input.table);
-        var next=new ArrayList<>(state.schedules);next.removeIf(s->s.taskId.equals(taskId));
+        var next=new ArrayList<>(state.schedules);next.removeIf(s->s.taskId.equals(taskId) && s.settings.table.equals(input.table));
         if(next.size()>=MAX_SCHEDULES)throw new IllegalStateException("定时对账数量达到上限");
         var schedule=new Schedule(taskId,input,c.fingerprint,clock.millis()+input.intervalMinutes*60_000L);
         next.add(schedule);save(new State(next,state.reports,state.plans));return schedule;
@@ -117,9 +118,22 @@ public final class QualityCenter implements AutoCloseable {
     public synchronized Schedule schedule(String taskId){
         return state.schedules.stream().filter(s->s.taskId.equals(taskId)).findFirst().orElse(null);
     }
+    public synchronized List<Schedule> schedules(String taskId) {
+        return state.schedules.stream().filter(schedule -> schedule.taskId.equals(taskId)).toList();
+    }
+
     public synchronized List<Report> reports(String taskId){
         return state.reports.stream().filter(r->r.taskId.equals(taskId)).toList();
     }
+    synchronized int purgeReportsBefore(long cutoff) {
+        var kept=state.reports.stream().filter(item->"RUNNING".equals(item.status)||item.finishedAt>=cutoff).toList();
+        int count=state.reports.size()-kept.size();
+        if(count>0)save(new State(state.schedules,kept,state.plans));
+        return count;
+    }
+
+    synchronized int reportCount() {return state.reports.size();}
+
     private synchronized void putReport(Report report){
         var next=new ArrayList<>(state.reports);next.removeIf(r->r.id.equals(report.id));
         next.add(0,report);
@@ -132,10 +146,17 @@ public final class QualityCenter implements AutoCloseable {
         save(new State(state.schedules,next,state.plans));
     }
     public ManualPreview checkPreview(String taskId,ParityService.Request request,String actor) throws java.sql.SQLException{
+        return checkPreview(taskId, request, actor, (left, right) -> {});
+    }
+
+    ManualPreview checkPreview(String taskId, ParityService.Request request, String actor,
+                               java.util.function.BiConsumer<Long, Long> progress) throws java.sql.SQLException {
         if(request==null)throw new IllegalArgumentException("缺少对账参数");
         validateScope(request);
         var c=context(taskId);validateTable(c,request.table());
-        var result=runCheck(c,taskId,request,"MANUAL",null);
+        var result=runCheck(c,taskId,request,"MANUAL",UUID.randomUUID().toString(),progress);
+        if (!context(taskId).fingerprint.equals(c.fingerprint))
+            throw new IllegalStateException("对账期间配置已变化，请重新对账");
         return rememberPreview(c,actor,request,result);
     }
     synchronized ManualPreview rememberPreview(Context c,String actor,ParityService.Request scope,ParityService.Result result){
@@ -150,13 +171,56 @@ public final class QualityCenter implements AutoCloseable {
         previews.put(id,new Preview(c.task.id,actor,c.fingerprint,now+PREVIEW_TTL,request));
         return new ManualPreview(id,now+PREVIEW_TTL,result);
     }
+    public record DetailInput(String previewId, String key) {}
+
+    public ParityService.DifferenceDetail previewDetail(String taskId, String actor, DetailInput input)
+            throws java.sql.SQLException {
+        if (input == null || input.previewId() == null || input.key() == null)
+            throw new IllegalArgumentException("缺少对账预览或主键");
+        Context c;
+        Preview preview;
+        synchronized (this) {
+            c = context(taskId);
+            preview = requirePreview(taskId, actor, input.previewId(), c);
+        }
+        String proof = preview.request.expected().get(input.key());
+        if (proof == null) throw new IllegalArgumentException("主键不在对账预览中");
+        return parity.detail(c.source, c.target, c.task, preview.request, input.key(), proof);
+    }
+
+    private Preview requirePreview(String taskId, String actor, String previewId, Context c) {
+        var preview = previews.get(previewId);
+        if (preview == null || preview.expiresAt <= clock.millis() || !preview.taskId.equals(taskId)
+                || !preview.actor.equalsIgnoreCase(actor) || !c.fingerprint.equals(preview.fingerprint))
+            throw new IllegalStateException("对账预览已失效，请重新对账");
+        return preview;
+    }
+
+    public record RecheckInput(String planId) {}
+
+    public ManualPreview recheckRepair(String taskId, String actor, RecheckInput input) throws java.sql.SQLException {
+        if (input == null || input.planId() == null) throw new IllegalArgumentException("缺少补数记录");
+        Context c;
+        Plan plan;
+        synchronized (this) {
+            c = context(taskId);
+            plan = get(taskId, input.planId());
+            if (!plan.requester.equalsIgnoreCase(actor)) throw new SecurityException("补数记录不属于当前用户");
+            if (!plan.fingerprint.equals(c.fingerprint)) throw new IllegalStateException("任务配置已变化，请重新对账");
+            if (plan.result == null || !Set.of("PARTIAL", "FAILED", "UNKNOWN").contains(plan.state))
+                throw new IllegalStateException("该补数记录没有可复查的逐行结果");
+        }
+        var keys = plan.result.rows().stream().filter(row -> !row.state().verified())
+                .map(ParityService.RepairRow::key).toList();
+        if (keys.isEmpty()) throw new IllegalStateException("没有待复查的主键");
+        var result = parity.recheck(c.source, c.target, c.task, plan.request, keys);
+        return rememberPreview(c, actor, plan.request, result);
+    }
+
     public synchronized PlanView createFromPreview(String taskId,String actor,PlanInput input){
         if(input==null||input.previewId==null||input.keys==null||input.keys.isEmpty()||input.keys.size()>500)
             throw new IllegalArgumentException("请先完成对账并选择待修复记录");
-        var preview=previews.get(input.previewId);
-        if(preview==null||preview.expiresAt<=clock.millis()||!preview.taskId.equals(taskId)
-                ||!preview.actor.equalsIgnoreCase(actor)||!context(taskId).fingerprint.equals(preview.fingerprint))
-            throw new IllegalStateException("对账预览已失效，请重新对账");
+        var preview = requirePreview(taskId, actor, input.previewId, context(taskId));
         var expected=new LinkedHashMap<String,String>();
         for(String key:input.keys){
             String proof=preview.request.expected().get(key);
@@ -171,63 +235,95 @@ public final class QualityCenter implements AutoCloseable {
         if(request.timeColumn()!=null&&request.timeColumn().length()>128||request.from()!=null&&request.from().length()>64
                 ||request.to()!=null&&request.to().length()>64)throw new IllegalArgumentException("对账范围过长");
     }
-    private ParityService.Result runCheck(Context c,String taskId,ParityService.Request request,String origin,String expectedFingerprint) throws java.sql.SQLException{
-        long start=clock.millis();String id=UUID.randomUUID().toString();
-        putReport(new Report(id,taskId,origin,request.table(),request.from(),request.to(),start,0,"RUNNING",0,0,0,0,0,null));
-        try{
-            if(expectedFingerprint!=null&&!expectedFingerprint.equals(c.fingerprint))throw new IllegalStateException("定时配置已变化");
-            var result=parity.check(c.source,c.target,c.task,request);
-            putReport(new Report(id,taskId,origin,request.table(),request.from(),request.to(),start,clock.millis(),
-                result.differences()==0?"MATCH":"DIFFERENCES",result.sourceRows(),result.targetRows(),result.missingTarget(),result.targetOnly(),result.changed(),null));
+    private static Report report(String id,String taskId,String origin,ParityService.Request request,long started, long finished,
+                                 String status,ParityService.Result result,String error) {
+        return new Report(id,taskId,origin,request.table(),request.from(),request.to(),started,finished,status,
+                result == null ? 0 : result.sourceRows(), result == null ? 0 : result.targetRows(),
+                result == null ? 0 : result.missingTarget(), result == null ? 0 : result.targetOnly(),
+                result == null ? 0 : result.changed(),error,request.timeColumn(),request.keyFrom(),request.keyTo());
+    }
+
+    private ParityService.Result runCheck(Context c,String taskId,ParityService.Request request,String origin,String id,
+                                          java.util.function.BiConsumer<Long, Long> progress) throws java.sql.SQLException {
+        long start=clock.millis();
+        putReport(report(id,taskId,origin,request,start,0,"RUNNING",null,null));
+        try {
+            var result=parity.check(c.source,c.target,c.task,request,progress);
+            if (!context(taskId).fingerprint.equals(c.fingerprint))
+                throw new IllegalStateException("对账期间配置已变化");
+            putReport(report(id,taskId,origin,request,start,clock.millis(),
+                    result.differences()==0?"MATCH":"DIFFERENCES",result,null));
             return result;
-        }catch(java.sql.SQLException|RuntimeException e){
-            putReport(new Report(id,taskId,origin,request.table(),request.from(),request.to(),start,clock.millis(),"FAILED",0,0,0,0,0,
-                e instanceof java.sql.SQLException?"Database check failed":"Check or configuration failed"));
+        } catch (java.sql.SQLException | RuntimeException e) {
+            boolean interrupted = Thread.interrupted();
+            boolean cancelled = interrupted || e instanceof java.util.concurrent.CancellationException;
+            try {
+                putReport(report(id,taskId,origin,request,start,clock.millis(),cancelled ? "CANCELLED" : "FAILED",
+                        null,cancelled ? null : e instanceof java.sql.SQLException ? "数据库对账失败" : "检查或配置失败"));
+            } finally {
+                if (interrupted) Thread.currentThread().interrupt();
+            }
             throw e;
         }
     }
+
     static ParityService.Request window(ScheduleInput s,Instant now){
         if(s.lookbackMinutes==0)return new ParityService.Request(s.table,null,null,null,null);
         var end=LocalDateTime.ofInstant(now,WINDOW_ZONE).minusMinutes(s.lagMinutes).withNano(0);
         return new ParityService.Request(s.table,s.timeColumn,end.minusMinutes(s.lookbackMinutes).toString(),end.toString(),null);
     }
-    synchronized Schedule claimDue(){
-        var due=state.schedules.stream().filter(s->s.settings.enabled&&s.nextAt<=clock.millis())
-            .min(Comparator.comparingLong(Schedule::nextAt)).orElse(null);
-        if(due==null)return null;
-        var next=new ArrayList<>(state.schedules);next.remove(due);
-        next.add(new Schedule(due.taskId,due.settings,due.fingerprint,clock.millis()+due.settings.intervalMinutes*60_000L));
-        save(new State(next,state.reports,state.plans));return due;
+
+    synchronized Schedule due() {
+        return state.schedules.stream().filter(s->s.settings.enabled&&s.nextAt<=clock.millis())
+                .min(Comparator.comparingLong(Schedule::nextAt)).orElse(null);
     }
-    private void tick(){
+
+    void tick(){
         if(!slots.tryAcquire())return;
-        try{
-            var due=claimDue();if(due==null)return;
-            var req=window(due.settings,clock.instant());
+        try {
+            var due=due();
+            if (due == null) return;
+            // Anchor the window to its scheduled time so downtime does not silently drop an interval.
+            var request=window(due.settings,Instant.ofEpochMilli(due.nextAt));
+            var id=UUID.nameUUIDFromBytes((due.taskId+"\0"+due.settings.table+"\0"+due.nextAt)
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
             Context c;
-            try{c=context(due.taskId);}
-            catch(IllegalArgumentException e){
-                putReport(new Report(UUID.randomUUID().toString(),due.taskId,"SCHEDULED",req.table(),req.from(),req.to(),
-                        clock.millis(),clock.millis(),"FAILED",0,0,0,0,0,"Task or datasource missing"));
-                disableIfUnchanged(due);return;
+            try { c=context(due.taskId); }
+            catch (IllegalArgumentException e) {
+                putReport(report(id,due.taskId,"SCHEDULED",request,clock.millis(),clock.millis(),
+                        "FAILED",null,"任务或数据源已移除"));
+                updateSchedule(due,false);
+                return;
             }
-            if(!due.fingerprint.equals(c.fingerprint)){
-                putReport(new Report(UUID.randomUUID().toString(),due.taskId,"SCHEDULED",req.table(),req.from(),req.to(),
-                        clock.millis(),clock.millis(),"FAILED",0,0,0,0,0,"Configuration changed; save schedule again"));
-                disableIfUnchanged(due);return;
+            if (!due.fingerprint.equals(c.fingerprint)) {
+                putReport(report(id,due.taskId,"SCHEDULED",request,clock.millis(),clock.millis(),
+                        "FAILED",null,"配置已变化，请重新保存该表的定时配置"));
+                updateSchedule(due,false);
+                return;
             }
-            try{runCheck(c,due.taskId,req,"SCHEDULED",due.fingerprint);}
-            catch(Exception e){LOG.warn("Scheduled quality check failed for task {}",due.taskId);}
-        }catch(RuntimeException e){LOG.error("Quality scheduler state operation failed",e);}
-        finally{slots.release();}
+            if (!finishedScheduledReport(id)) {
+                try { runCheck(c,due.taskId,request,"SCHEDULED",id,(left,right)->{}); }
+                catch(java.sql.SQLException | RuntimeException e) { LOG.warn("Scheduled quality check failed for task {}",due.taskId); }
+            }
+            if (!Thread.currentThread().isInterrupted() && finishedScheduledReport(id)) updateSchedule(due,true);
+        } catch(RuntimeException e) { LOG.error("Quality scheduler state operation failed",e); }
+        finally { slots.release(); }
     }
-    private synchronized void disableIfUnchanged(Schedule due){
-        var current=schedule(due.taskId);
-        if(current==null||!current.fingerprint.equals(due.fingerprint)||!current.settings.equals(due.settings))return;
-        var input=current.settings;
-        var disabled=new Schedule(current.taskId,new ScheduleInput(input.table,input.timeColumn,input.intervalMinutes,
-                input.lookbackMinutes,input.lagMinutes,false),current.fingerprint,current.nextAt);
-        var next=new ArrayList<>(state.schedules);next.remove(current);next.add(disabled);
+
+    private synchronized boolean finishedScheduledReport(String id) {
+        return state.reports.stream().anyMatch(report -> report.id.equals(id)
+                && Set.of("MATCH", "DIFFERENCES", "FAILED").contains(report.status));
+    }
+
+    synchronized void updateSchedule(Schedule due,boolean enabled) {
+        if (!state.schedules.contains(due)) return;
+        var input=due.settings;
+        var settings=enabled ? input : new ScheduleInput(input.table,input.timeColumn,input.intervalMinutes,
+                input.lookbackMinutes,input.lagMinutes,false);
+        long base=input.lookbackMinutes==0 ? clock.millis() : due.nextAt;
+        var next=new ArrayList<>(state.schedules);
+        next.remove(due);
+        next.add(new Schedule(due.taskId,settings,due.fingerprint,base+input.intervalMinutes*60_000L));
         save(new State(next,state.reports,state.plans));
     }
     public synchronized void start(){
@@ -314,6 +410,6 @@ public final class QualityCenter implements AutoCloseable {
     public synchronized PlanView finishRepair(String taskId,String id,ParityService.RepairResult result){
         var p=get(taskId,id);
         if(!"EXECUTING".equals(p.state))throw new IllegalStateException("计划未执行");
-        p=transition(p,result==null?"UNKNOWN":"COMPLETED",p.approver,result);replace(p);return view(p);
+        p=transition(p,result==null?"UNKNOWN":result.state().name(),p.approver,result);replace(p);return view(p);
     }
 }

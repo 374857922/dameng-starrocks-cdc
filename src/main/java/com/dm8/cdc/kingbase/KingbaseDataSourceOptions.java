@@ -56,6 +56,10 @@ public final class KingbaseDataSourceOptions {
                     .defaultValue("flink_cdc_kingbase_slot")
                     .withDescription("Logical replication slot name (lowercase letters, digits, underscore).");
 
+    public static final ConfigOption<String> PUBLICATION_NAME =
+            ConfigOptions.key("publication.name").stringType().defaultValue("")
+                    .withDescription("Optional publication for an isolated table group.");
+
     public static final ConfigOption<String> DECODING_PLUGIN_NAME =
             ConfigOptions.key("decoding.plugin.name")
                     .stringType()

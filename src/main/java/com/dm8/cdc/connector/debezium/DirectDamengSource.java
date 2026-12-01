@@ -39,11 +39,12 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
     private final String identity;
     private final long stringMaxBytes;
     private final boolean truncateOversizedStrings;
+    private final long snapshotBatchDelayMs;
 
     /** Settings that name the capture target; a checkpoint is valid only for the same values. */
     private static final List<String> TARGET_SETTINGS = List.of("capture.connector", "name",
             "database.server.name", "database.hostname", "database.port", "database.dbname", "database.url",
-            "slot.name", "plugin.name");
+            "slot.name", "plugin.name", "publication.name", "publication.autocreate.mode");
 
     DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, CaptureWorker worker) {
         this(settings, schemas, worker, 0, false);
@@ -51,6 +52,14 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
 
     DirectDamengSource(Map<String, String> settings, Map<TableId, Schema> schemas, CaptureWorker worker,
                        long stringMaxBytes, boolean truncateOversizedStrings) {
+        this(settings,schemas,worker,stringMaxBytes,truncateOversizedStrings,0);
+    }
+
+    DirectDamengSource(Map<String,String> settings, Map<TableId,Schema> schemas, CaptureWorker worker,
+                       long stringMaxBytes, boolean truncateOversizedStrings,long snapshotBatchDelayMs) {
+        if (snapshotBatchDelayMs < 0 || snapshotBatchDelayMs > 5000)
+            throw new IllegalArgumentException("快照批次间隔须为 0–5000 毫秒");
+        this.snapshotBatchDelayMs = snapshotBatchDelayMs;
         if (stringMaxBytes < 0) throw new IllegalArgumentException("debezium.string-max-bytes must not be negative");
         this.settings = Map.copyOf(settings);
         this.schemas = Map.copyOf(schemas);
@@ -162,6 +171,7 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
 
     private final class Reader implements SourceReader<Event, Split> {
         private final CompletableFuture<Void> assigned = new CompletableFuture<>();
+        private CompletableFuture<Void> snapshotPause = CompletableFuture.completedFuture(null);
         private final boolean kingbase = "kingbase".equals(settings.get("capture.connector"));
         private DamengDebeziumProjection projection;
         private final ArrayDeque<Event> initialSchemas = new ArrayDeque<>();
@@ -191,7 +201,7 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
         }
 
         @Override public InputStatus pollNext(ReaderOutput<Event> output) throws IOException {
-            if (split == null) return InputStatus.NOTHING_AVAILABLE;
+            if (split == null || !snapshotPause.isDone()) return InputStatus.NOTHING_AVAILABLE;
             if (session == null) open();
             if (!initialSchemas.isEmpty()) {
                 output.collect(initialSchemas.removeFirst());
@@ -210,7 +220,14 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
                 progress.phase(phase.phase());
             }
             session.markDelivered(frame);
-            if (frame instanceof DirectCaptureProtocol.BatchEnd) projectionAtBatchEnd = projection.snapshotState();
+            if (frame instanceof DirectCaptureProtocol.BatchEnd end) {
+                projectionAtBatchEnd = projection.snapshotState();
+                if (end.snapshot() && snapshotBatchDelayMs > 0) {
+                    snapshotPause = CompletableFuture.runAsync(() -> {}, CompletableFuture.delayedExecutor(
+                            snapshotBatchDelayMs, java.util.concurrent.TimeUnit.MILLISECONDS));
+                    return InputStatus.NOTHING_AVAILABLE;
+                }
+            }
             return InputStatus.MORE_AVAILABLE;
         }
 
@@ -263,15 +280,17 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
         }
 
         @Override public void notifyCheckpointComplete(long id) throws IOException {
+            progress.completed(id);
             if (session != null && session.notifyCompleted(id)) progress.checkpoint(id);
         }
 
         @Override public void notifyCheckpointAborted(long id) {
+            progress.aborted(id);
             if (session != null) session.notifyAborted(id);
         }
 
         @Override public CompletableFuture<Void> isAvailable() {
-            return session == null ? assigned : session.isAvailable();
+            return session == null ? assigned : snapshotPause.thenCompose(ignored -> session.isAvailable());
         }
 
         @Override public void notifyNoMoreSplits() {}

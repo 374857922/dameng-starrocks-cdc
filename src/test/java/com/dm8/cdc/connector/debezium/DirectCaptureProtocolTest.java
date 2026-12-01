@@ -20,6 +20,34 @@ class DirectCaptureProtocolTest {
             {"type":"batch-end","batch":1,"sourcePartition":{"server":"dm"},"sourceOffset":{"scn":9223372036854775808},"schemaHistory":"history-record"}
             """;
 
+    @Test
+    void diagnosticCheckpointAbortsAreDeduplicatedAndResetBySuccess() {
+        var progress = new CaptureProgress("diagnostic-fixture");
+        progress.started();
+        try {
+            progress.aborted(4);
+            progress.aborted(4);
+            progress.aborted(5);
+            assertEquals(2, CaptureProgress.activityForJob("diagnostic-fixture").consecutiveAborts());
+            progress.completed(6);
+            progress.aborted(5);
+            var state = CaptureProgress.activityForJob("diagnostic-fixture");
+            assertEquals(6L, state.completedCheckpointId());
+            assertTrue(state.completedCheckpointAt() > 0);
+            assertEquals(0, state.consecutiveAborts());
+            assertEquals(0, state.lastEventAt());
+            progress.record("app.orders");
+            assertTrue(CaptureProgress.activityForJob("diagnostic-fixture").lastEventAt() > 0);
+            progress.phase(CaptureProgress.Phase.STREAMING);
+            progress.record("app.customers");
+            var table = CaptureProgress.tablesForJob("diagnostic-fixture").get("app.customers");
+            assertTrue(table.lastEventAt() > 0);
+            assertEquals(CaptureProgress.Phase.STREAMING, table.lastEventPhase());
+        } finally {
+            progress.closed();
+        }
+    }
+
     private static String batch(long id, long scn, boolean withEvent, String history) {
         String event = withEvent ? "{\"type\":\"event\",\"batch\":" + id
                 + ",\"destination\":\"dm.APP.ORDERS\",\"key\":null,\"value\":\"{}\"}\n" : "";

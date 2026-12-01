@@ -210,6 +210,7 @@
                         <input id="tasks-search" type="search" aria-label="搜索同步任务" placeholder="搜索任务、源库、目标库或表名">
                         <select id="tasks-status-filter" aria-label="任务状态">
                             <option value="">全部状态</option>
+                            <option value="QUEUED">排队中</option>
                             <option value="RUNNING">运行中</option>
                             <option value="STARTING">启动中</option>
                             <option value="RESTARTING">恢复中</option>
@@ -229,7 +230,19 @@
                     <button class="btn btn-outline btn-sm" data-action="reload-workers">重载可信节点配置（管理员）</button>
                     <div id="workers-status" class="code-box">未刷新</div>
                 </details>
+                <div class="list-toolbar task-bulk-toolbar">
+                    <span id="task-bulk-count" role="status">已选 0 项</span>
+                    <div class="list-filters">
+                        <button type="button" class="btn btn-outline btn-sm" data-action="open-table-coverage">表覆盖检查</button>
+                        <button type="button" class="btn btn-outline btn-sm" data-action="open-history-retention">历史保留策略</button>
+                        <button type="button" class="btn btn-outline btn-sm" data-action="select-visible-tasks">勾选当前列表</button>
+                        <button type="button" class="btn btn-ghost btn-sm" data-action="clear-task-selection">清空勾选</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-action="batch-start-tasks">批量启动</button>
+                        <button type="button" class="btn btn-outline btn-sm" data-action="batch-stop-tasks">批量停止</button>
+                    </div>
+                </div>
                 <p id="tasks-count" class="list-count" role="status"></p>
+                <div id="task-family-list" class="task-incident-list"></div>
                 <div id="tasks-list" class="tasks-list"></div>
             </section>
 
@@ -499,6 +512,7 @@
                                 重新拉取源表</button>
                         </div>
                     </div>
+                    <button type="button" class="btn btn-outline btn-sm" data-action="open-batch-table-config">批量配置所选表</button>
                     <div id="task-table-picker" class="table-picker">正在加载源库表...</div>
                     <div class="picker-footer">已选择 <strong id="selected-table-count">0</strong> 张表</div>
                 </div>
@@ -515,6 +529,11 @@
                     <div class="form-group">
                         <label>目标表名前缀 (可选)</label>
                         <input type="text" id="task-prefix" placeholder="如 ods_ 或 dm8_">
+                    </div>
+                    <div class="form-group">
+                        <label class="inline-check"><input type="checkbox" id="task-allow-shared-target">允许与其他任务共享目标表</label>
+                        <small>用于明确配置的汇聚。保存前核对各任务的目标主键，避免相互覆盖。</small>
+                        <button type="button" class="btn btn-outline btn-sm" data-action="check-target-conflicts">检查目标表冲突</button>
                     </div>
                     <div class="form-group">
                         <label>启动模式</label>
@@ -616,6 +635,11 @@
                         <label>快照分片限速休眠 (ms，防打满目标库)</label>
                         <input type="number" id="task-chunk-sleep-ms" value="0" min="0">
                     </div>
+                    <div class="form-group hidden" data-task-scope="direct-snapshot">
+                        <label for="task-snapshot-batch-delay">快照批次间隔（毫秒）</label>
+                        <input type="number" id="task-snapshot-batch-delay" value="0" min="0" max="5000">
+                        <small>仅达梦和金仓 Debezium 快照使用，0 表示不额外等待。</small>
+                    </div>
                     <div class="form-group hidden" data-task-scope="jdbc">
                         <label>JDBC 批量提交条数 (推荐 1000~2000)</label>
                         <input type="number" id="task-sink-batch-size" value="1000" min="1" max="100000">
@@ -656,6 +680,186 @@
         </div>
     </div>
 
+    <div id="batch-table-config-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header"><h3>批量配置所选表</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="batch-table-config-modal" aria-label="关闭">×</button></div>
+            <div class="form-row">
+                <label>目标库或 Schema<input id="batch-table-database"></label>
+                <label>表名前缀<input id="batch-table-prefix" maxlength="64"></label>
+            </div>
+            <div class="form-row">
+                <label class="inline-check"><input type="checkbox" id="batch-table-lowercase">表名转小写</label>
+                <label class="inline-check"><input type="checkbox" id="batch-table-replace">覆盖已有自定义路由</label>
+                <label class="inline-check"><input type="checkbox" id="batch-table-keys" checked>重新读取源主键</label>
+            </div>
+            <p id="batch-table-summary" role="status"></p>
+            <div id="batch-table-preview" class="task-incident-list"></div>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="preview-batch-table-config">预览配置</button>
+                <button class="btn btn-primary" id="apply-batch-table-config" data-action="apply-batch-table-config" disabled>应用到草稿</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="table-coverage-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header"><h3>同步表覆盖检查</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="table-coverage-modal" aria-label="关闭">×</button></div>
+            <div class="form-row">
+                <label>源库<select id="coverage-source"></select></label>
+                <label>Schema（可选）<input id="coverage-schema" maxlength="128"></label>
+                <label>状态<select id="coverage-filter"><option value="">全部异常</option>
+                    <option value="UNMANAGED">未纳管</option><option value="MISSING">目录未找到</option>
+                    <option value="DUPLICATE">重复采集</option><option value="UNVERIFIED">覆盖待核对</option><option value="COVERED">已覆盖</option></select></label>
+                <button class="btn btn-outline" data-action="scan-table-coverage">检查覆盖</button>
+            </div>
+            <p id="coverage-summary" role="status"></p>
+            <div id="coverage-rows" class="task-incident-list"></div>
+            <section id="coverage-onboarding" class="config-panel">
+                <div class="form-row">
+                    <label>模板任务<select id="coverage-template"></select></label>
+                    <label>新组名称<input id="coverage-name" maxlength="100"></label>
+                    <button class="btn btn-outline" data-action="preview-table-coverage">预览接入</button>
+                </div>
+                <div id="coverage-preview" class="task-incident-list" role="status"></div>
+                <button class="btn btn-primary" id="coverage-apply" data-action="apply-table-coverage" disabled>确认创建独立组</button>
+            </section>
+        </div>
+    </div>
+    <div id="history-retention-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header"><h3>历史保留策略</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="history-retention-modal" aria-label="关闭">×</button></div>
+            <p id="history-retention-summary" role="status"></p>
+            <div class="form-row">
+                <label>对账报告（天）<input type="number" min="0" max="365" id="history-report-days"></label>
+                <label>已核验死信（天）<input type="number" min="0" max="365" id="history-incident-days"></label>
+                <label>已完成重同步（天）<input type="number" min="0" max="365" id="history-resync-days"></label>
+                <label>同步趋势（小时）<input type="number" min="1" max="24" id="history-trend-hours"></label>
+            </div>
+            <p>天数为 0 时保留现有规则。保存后按策略定期清理。</p>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="sweep-history-retention">按已保存策略清理</button>
+                <button class="btn btn-primary" data-action="save-history-retention">保存策略</button>
+            </div>
+        </div>
+    </div>
+    <div id="task-sla-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header"><h3>关键表 SLA 与日志保留</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-sla-modal" aria-label="关闭">×</button></div>
+            <section class="config-panel">
+                <h4>源端日志保留</h4><p id="task-log-risk-summary" role="status"></p>
+            </section>
+            <div id="task-sla-rows" class="task-incident-list"></div>
+            <div id="task-sla-editor" class="form-row">
+                <label>关键表<select id="task-sla-table"></select></label>
+                <label>提交新鲜度（分钟）<input type="number" min="0" max="10080" id="task-sla-freshness" value="60"></label>
+                <label>对账有效期（分钟）<input type="number" min="0" max="43200" id="task-sla-parity" value="1440"></label>
+                <label>组探针上限（毫秒）<input type="number" min="0" max="1800000" id="task-sla-probe" value="0"></label>
+                <button class="btn btn-outline" data-action="disable-table-sla">取消该表 SLA</button>
+                <button class="btn btn-primary" data-action="save-table-sla">保存 SLA</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="task-trends-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header"><h3 id="task-trends-title">同步探针与趋势</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-trends-modal" aria-label="关闭">×</button></div>
+            <section id="task-probe-panel" class="config-panel">
+                <h4>端到端同步探针</h4>
+                <p id="task-probe-status" role="status"></p>
+                <div class="form-row" id="task-probe-config">
+                    <label>专用源表<select id="task-probe-table"></select></label>
+                    <label>发送间隔（秒）<input id="task-probe-interval" type="number" min="60" max="3600" value="60"></label>
+                    <label>延迟阈值（秒）<input id="task-probe-threshold" type="number" min="15" max="1800" value="30"></label>
+                    <label class="inline-check"><input id="task-probe-enabled" type="checkbox">启用探针写入</label>
+                    <button class="btn btn-outline btn-sm" id="task-probe-save" data-action="save-task-probe">保存探针</button>
+                </div>
+            </section>
+            <section class="config-panel">
+                <div class="form-row">
+                    <label>近 24 小时指标<select id="task-trend-metric">
+                        <option value="capturePerMinute">采集记录数 / 分钟</option>
+                        <option value="committedPerMinute">JDBC 提交记录数 / 分钟</option>
+                        <option value="checkpointDurationMs">检查点用时（毫秒）</option>
+                        <option value="bufferedAgeMs">最早未提交事件等待（毫秒）</option>
+                        <option value="retainedWalBytes">保留 WAL（字节）</option>
+                        <option value="probeLatencyMs">探针观测延迟（毫秒）</option>
+                    </select></label>
+                    <button class="btn btn-outline btn-sm" data-action="refresh-task-trends">刷新</button>
+                </div>
+                <p id="task-trends-summary" role="status"></p>
+                <canvas id="task-trends-chart" width="900" height="190" aria-label="所选指标随时间变化曲线"></canvas>
+                <details><summary>最近采样值</summary><div id="task-trends-values"></div></details>
+            </section>
+        </div>
+    </div>
+
+    <div id="task-rebalance-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header"><h3 id="task-rebalance-title">从表组划出表</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-rebalance-modal" aria-label="关闭">×</button></div>
+            <label>新组名称<input id="task-rebalance-name" maxlength="60" value="独立表组"></label>
+            <div id="task-rebalance-tables" class="task-incident-list"></div>
+            <p id="task-rebalance-preview" class="parity-summary" role="status"></p>
+            <label class="inline-check"><input id="task-rebalance-confirm" type="checkbox">确认原组已停止，两个新组下次启动各自重新全量</label>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="preview-task-rebalance">预览影响</button>
+                <button class="btn btn-primary" id="task-rebalance-apply" data-action="apply-task-rebalance" disabled>应用重分配</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="task-wal-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header"><h3>复制槽与 WAL</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-wal-modal" aria-label="关闭">×</button></div>
+            <p id="task-wal-summary" role="status"></p>
+            <div id="task-wal-rows" class="task-incident-list"></div>
+            <div class="modal-footer"><button class="btn btn-outline" id="refresh-task-wal" data-action="refresh-task-wal">刷新位点</button></div>
+        </div>
+    </div>
+
+    <div id="task-group-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header">
+                <h3 id="task-group-title">按表分组</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-group-modal" aria-label="关闭">×</button>
+            </div>
+            <div class="form-row">
+                <label>组数<input id="task-group-count" type="number" min="2" max="8" value="2"></label>
+                <label>大表阈值（估算行数）<input id="task-group-threshold" type="number" min="1" max="10000000000" value="1000000"></label>
+                <button class="btn btn-outline" id="suggest-task-groups" data-action="suggest-task-groups">识别大表</button>
+            </div>
+            <p id="task-group-message" role="status"></p>
+            <div id="task-group-names" class="form-row"></div>
+            <div id="task-group-table-list" class="task-incident-list"></div>
+            <p>分组后原任务归档，每组首次启动重新全量。检查点和源端复制槽各自独立，原槽保留。</p>
+            <label class="inline-check"><input id="confirm-task-group-full" type="checkbox"> 确认分组并接受每组重新全量</label>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="close-modal" data-modal="task-group-modal">取消</button>
+                <button class="btn btn-primary" id="apply-task-groups" data-action="apply-task-groups" disabled>创建独立表组</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="task-change-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header">
+                <h3>配置变更预检</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-change-modal" aria-label="关闭">×</button>
+            </div>
+            <div id="task-change-content" class="task-incident-list" role="status"></div>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="close-modal" data-modal="task-change-modal">返回编辑</button>
+                <button class="btn btn-primary" id="confirm-task-change" data-action="confirm-task-change" disabled>确认保存</button>
+            </div>
+        </div>
+    </div>
+
     <div id="parity-modal" class="modal hidden">
         <div class="modal-box modal-lg">
             <div class="modal-header">
@@ -675,18 +879,37 @@
                 <label>主键下界（含） <input id="parity-key-from" type="text" maxlength="80" placeholder="可选，单列数值主键"></label>
                 <label>主键上界（不含） <input id="parity-key-to" type="text" maxlength="80" placeholder="可选，单列数值主键"></label>
             </div>
-            <div class="hidden" id="parity-difference-picker">
-                <div class="form-row">
-                    <label>筛选差异 <select id="parity-difference-filter">
-                        <option value="">全部</option><option value="MISSING_TARGET">目标缺失</option>
-                        <option value="DIFFERENT">内容差异</option><option value="TARGET_ONLY">仅目标存在</option>
-                    </select></label>
-                    <button type="button" class="btn btn-outline btn-sm" data-action="select-repair-visible">勾选本组可补数行</button>
-                </div>
-                <div id="parity-difference-list" class="table-picker"></div>
-            </div>
-            <p>支持数值、字符串和联合主键；每 10,000 个主键生成校验和。大字段流式读取。运行中对账可能反映同步延迟。补数必须停写并重新验证预览。</p>
+            <p>支持数值、字符串和联合主键；每 10,000 个主键生成校验和。运行中对账可能反映同步延迟。补数必须停写并重新验证预览。</p>
             <div id="parity-result" class="parity-summary" role="status"></div>
+            <section class="parity-picker hidden" id="parity-difference-picker" aria-labelledby="parity-picker-title">
+                <div class="parity-picker-tools">
+                    <div class="parity-picker-heading">
+                        <h4 id="parity-picker-title">差异记录</h4>
+                        <span id="parity-selection-count" role="status"></span>
+                    </div>
+                    <div class="parity-picker-filters">
+                        <input id="parity-key-search" type="search" aria-label="搜索主键" placeholder="搜索主键">
+                        <select id="parity-difference-filter" aria-label="差异类型">
+                            <option value="">全部差异</option>
+                            <option value="MISSING_TARGET">目标缺失</option>
+                            <option value="DIFFERENT">内容差异</option>
+                            <option value="TARGET_ONLY">仅目标存在</option>
+                        </select>
+                        <button type="button" class="btn btn-outline btn-sm" data-action="select-repair-visible">勾选筛选结果</button>
+                        <button type="button" class="btn btn-ghost btn-sm" data-action="clear-parity-selection">清空勾选</button>
+                    </div>
+                </div>
+                <div class="parity-picker-scroll" tabindex="0" role="region" aria-label="差异记录列表">
+                    <ul id="parity-difference-list" class="parity-picker-list"></ul>
+                    <p id="parity-picker-empty" class="parity-picker-empty hidden">当前筛选没有差异</p>
+                </div>
+            </section>
+            <details class="config-panel hidden" id="parity-repair-result">
+                <summary>本次补数明细</summary>
+                <div id="parity-repair-rows"></div>
+                <button type="button" class="btn btn-outline btn-sm hidden" id="parity-recheck"
+                        data-action="recheck-parity">重新对账并勾选剩余差异</button>
+            </details>
             <details class="config-panel hidden" id="parity-details">
                 <summary>差异主键与分段校验和</summary>
                 <pre class="code-box" id="parity-detail-content"></pre>
@@ -694,14 +917,20 @@
             <details class="config-panel">
                 <summary>定时对账与历史报告</summary>
                 <div class="form-row">
+                    <label>源表<select id="quality-table"></select></label>
+                    <label>时间字段（增量窗口）<input id="quality-time-column" maxlength="128" placeholder="如 updated_at"></label>
+                </div>
+                <div class="form-row">
                     <label>间隔（分钟）<input id="quality-interval" type="number" min="15" max="10080" value="60"></label>
                     <label>回看（分钟，0 全表）<input id="quality-lookback" type="number" min="0" max="43200" value="0"></label>
                     <label>延迟（分钟）<input id="quality-lag" type="number" min="0" max="1440" value="0"></label>
                 </div>
-                <label class="inline-check"><input id="quality-enabled" type="checkbox"> 启用当前选表定时对账（只读）</label>
+                <label class="inline-check"><input id="quality-enabled" type="checkbox"> 启用所选表的定时对账（只读）</label>
                 <button class="btn btn-outline" data-action="quality-save" id="quality-save">保存定时配置</button>
                 <button class="btn btn-outline" data-action="quality-refresh">刷新历史与计划</button>
-                <pre class="code-box" id="quality-history"></pre>
+                <p id="quality-next" role="status"></p>
+                <p>增量窗口按北京时间计算。延迟用于排除仍在同步的近期数据。</p>
+                <div id="quality-history" class="task-incident-list"></div>
             </details>
             <details class="config-panel">
                 <summary>补数执行记录</summary>
@@ -709,7 +938,9 @@
             </details>
             <div class="modal-footer">
                 <button class="btn btn-outline" data-action="export-parity" id="export-parity" disabled>导出对账报告</button>
+                <button type="button" class="btn btn-outline hidden" data-action="cancel-parity-job" id="cancel-parity-job">取消对账</button>
                 <button class="btn btn-outline" data-action="check-parity" id="check-parity">开始对账</button>
+                <button class="btn btn-outline hidden" data-action="open-table-resync" id="open-table-resync">单表重同步</button>
                 <button class="btn btn-primary" data-action="heal-parity" id="heal-parity" disabled>直接补数</button>
             </div>
         </div>
@@ -724,6 +955,130 @@
             <div class="modal-footer"><button id="import-preview-confirm" class="btn btn-primary">导入为新配置</button></div>
         </div>
     </div>
+    <div id="table-resync-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header">
+                <h3>单表重同步</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="table-resync-modal" aria-label="关闭">×</button>
+            </div>
+            <dl class="diagnostic-signals">
+                <div><dt>选择的源表</dt><dd id="resync-source"></dd></div>
+                <div><dt>对应目标表</dt><dd id="resync-target"></dd></div>
+            </dl>
+            <p>在所选范围内补入缺失行、更新差异行。仅目标存在的行和原任务检查点会保留。</p>
+            <p id="resync-scope"></p>
+            <label id="resync-write-mode-row" class="hidden">写入方式
+                <select id="resync-write-mode">
+                    <option value="JDBC">JDBC 批量写入</option>
+                    <option value="STREAM_LOAD">Stream Load 批量导入</option>
+                </select>
+            </label>
+            <label>历史作业 <select id="resync-history" aria-label="历史作业"></select></label>
+            <label class="inline-check"><input type="checkbox" id="resync-confirm">
+                已停止相关同步任务及源表、目标表的外部写入</label>
+            <div id="resync-status" class="parity-summary" role="status"></div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline hidden" id="cancel-table-resync" data-action="cancel-table-resync">取消重同步</button>
+                <button type="button" class="btn btn-outline hidden" id="resume-table-resync" data-action="resume-table-resync" disabled>从已验证批次续跑</button>
+                <button type="button" class="btn btn-primary" id="start-table-resync" data-action="start-table-resync" disabled>开始重同步</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="launch-inspection-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header">
+                <h3 id="launch-inspection-title">任务上线体检</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="launch-inspection-modal" aria-label="关闭">×</button>
+            </div>
+            <p id="launch-inspection-status" role="status"></p>
+            <div id="launch-inspection-summary"></div>
+            <div id="launch-inspection-tables" class="task-incident-list"></div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-outline btn-sm" data-action="inspection-previous">上一组</button>
+                <button type="button" class="btn btn-outline btn-sm" data-action="inspection-next">下一组</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="inspection-refresh">重新体检</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="table-progress-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header">
+                <h3 id="table-progress-title">表级同步进度</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="table-progress-modal" aria-label="关闭">×</button>
+            </div>
+            <p id="table-progress-summary" role="status"></p>
+            <div id="table-progress-content"></div>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="refresh-table-progress">刷新进度</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="task-diagnostics-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header">
+                <h3 id="task-diagnostics-title">任务诊断</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-diagnostics-modal" aria-label="关闭">×</button>
+            </div>
+            <div id="task-diagnostics-summary" role="status"></div>
+            <ol id="task-diagnostics-timeline" class="diagnostic-timeline"></ol>
+            <details class="config-panel">
+                <summary>任务日志</summary>
+                <pre id="task-diagnostics-logs" class="code-box"></pre>
+            </details>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="refresh-task-diagnostics">刷新诊断</button>
+                <button class="btn btn-outline" data-action="diagnostic-table-sla">关键表与日志保留</button>
+                <button class="btn btn-outline" data-action="diagnostic-trends">探针与趋势</button>
+                <button class="btn btn-outline" data-action="diagnostic-schema">表结构变更</button>
+                <button class="btn btn-outline hidden" id="diagnostics-incidents-button" data-action="diagnostic-incidents">查看死信</button>
+                <button class="btn btn-primary" id="diagnostics-parity-button" data-action="diagnostic-parity">恢复后对账</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="task-schema-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header">
+                <h3 id="task-schema-title">表结构变更</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-schema-modal" aria-label="关闭">×</button>
+            </div>
+            <p id="task-schema-status" role="status"></p>
+            <div id="task-schema-findings" class="task-incident-list"></div>
+            <div id="task-schema-events" class="task-incident-list"></div>
+            <div class="modal-footer">
+                <button class="btn btn-outline" id="sample-task-schema" data-action="sample-task-schema">检查表结构</button>
+                <button class="btn btn-outline hidden" id="next-task-schema" data-action="next-task-schema">检查下一页</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="task-incidents-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header">
+                <h3 id="task-incidents-title">死信处置</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="task-incidents-modal" aria-label="关闭">×</button>
+            </div>
+            <div class="list-toolbar">
+                <div class="list-filters">
+                    <input type="search" id="task-incidents-search" aria-label="搜索死信" placeholder="搜索目标表、脱敏主键或 SQLSTATE">
+                    <select id="task-incidents-filter" aria-label="处理状态">
+                        <option value="">全部状态</option>
+                        <option value="pending">待处置</option>
+                        <option value="verified">已核验</option>
+                    </select>
+                </div>
+                <button class="btn btn-outline btn-sm hidden" id="select-incidents" data-action="select-incidents" disabled>选择筛选结果</button>
+                <button class="btn btn-outline btn-sm hidden" id="replay-incidents" data-action="replay-incidents" disabled>重放所选死信</button>
+                <button class="btn btn-outline btn-sm" data-action="refresh-incidents">刷新</button>
+            </div>
+            <p id="task-incidents-summary" role="status"></p>
+            <div id="task-incidents-list" class="task-incident-list"></div>
+        </div>
+    </div>
+
     <div id="text-modal" class="modal hidden">
         <div class="modal-box modal-lg">
             <div class="modal-header">
@@ -778,6 +1133,7 @@
                         <label>目标表名前缀 (留空沿用模板)</label>
                         <input type="text" id="clone-table-prefix" placeholder="留空保持不变">
                     </div>
+                    <label class="inline-check"><input type="checkbox" id="clone-allow-shared-target">允许与其他任务共享目标表</label>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-outline" data-action="close-modal"

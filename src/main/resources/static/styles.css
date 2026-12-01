@@ -1623,3 +1623,322 @@ input[type="datetime-local"]:focus-visible {
         padding: 16px;
     }
 }
+
+.parity-picker {
+    margin-block: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+}
+
+.parity-picker-tools {
+    display: grid;
+    gap: 10px;
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface-2);
+    border-radius: var(--radius) var(--radius) 0 0;
+}
+
+.parity-picker-heading,
+.parity-picker-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+}
+
+.parity-picker-heading {
+    justify-content: space-between;
+}
+
+.parity-picker-heading h4 {
+    margin: 0;
+    font-size: 14px;
+}
+
+#parity-selection-count {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+}
+
+.parity-picker-filters :is(input, select) {
+    min-width: 0;
+    padding: 6px 9px;
+    min-height: 34px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    background: var(--bg-elevated);
+    color: var(--text);
+    font: inherit;
+}
+
+#parity-key-search {
+    flex: 1 1 130px;
+    max-width: 260px;
+}
+
+.parity-picker-scroll {
+    max-height: min(380px, 52vh);
+    overflow: auto;
+    scrollbar-gutter: stable;
+    border-radius: 0 0 var(--radius) var(--radius);
+}
+
+.parity-picker-list {
+    display: grid;
+    gap: 6px;
+    padding: 8px;
+    margin: 0;
+    list-style: none;
+}
+
+.parity-picker-empty {
+    padding: 12px 16px;
+    margin: 0;
+    color: var(--muted);
+}
+
+.parity-difference-row {
+    min-width: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow-wrap: anywhere;
+}
+
+.parity-difference-row:hover,
+.parity-difference-row:focus-within {
+    border-color: var(--border-strong);
+}
+
+.parity-difference-row.is-selected {
+    background: var(--code-bg);
+    border-color: var(--primary);
+}
+
+.parity-difference-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto 80px;
+    align-items: center;
+    gap: 6px 10px;
+}
+
+.parity-difference-key {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    cursor: pointer;
+}
+
+.parity-difference-key input {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    flex: none;
+    accent-color: var(--primary);
+}
+
+.parity-difference-key:has(input:disabled) {
+    cursor: default;
+}
+
+.parity-difference-key code {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.parity-difference-label {
+    white-space: nowrap;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-elevated);
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.parity-difference-label[data-state="MISSING_TARGET"] {
+    background: color-mix(in srgb, var(--danger) 14%, var(--surface));
+    color: color-mix(in srgb, var(--danger) 70%, var(--text));
+}
+
+.parity-difference-label[data-state="DIFFERENT"] {
+    background: color-mix(in srgb, var(--warn) 15%, var(--surface));
+    color: color-mix(in srgb, var(--warn) 60%, var(--text));
+}
+
+.parity-field-toggle {
+    color: var(--primary);
+    white-space: nowrap;
+}
+
+.parity-field-content {
+    margin-top: 8px;
+    padding: 8px;
+    background: var(--bg-elevated);
+    border-radius: 6px;
+}
+
+.parity-field-content p {
+    margin: 0;
+    color: var(--muted);
+}
+
+.parity-picker :focus-visible {
+    outline: 2px solid var(--primary);
+    outline-offset: 2px;
+}
+
+#parity-modal .modal-footer {
+    position: sticky;
+    bottom: 0;
+    z-index: 1;
+    flex-wrap: wrap;
+    padding-bottom: 12px;
+    background: var(--surface);
+}
+
+@media (max-width: 540px) {
+    .parity-difference-header {
+        grid-template-columns: 1fr auto;
+    }
+
+    .parity-difference-key {
+        grid-column: 1 / -1;
+    }
+
+    .parity-difference-label {
+        justify-self: start;
+    }
+}
+
+.parity-field-table th,
+.parity-field-table td {
+    white-space: normal;
+    vertical-align: top;
+    overflow-wrap: anywhere;
+}
+
+.parity-field-table code {
+    white-space: pre-wrap;
+}
+
+.parity-field-table small {
+    display: block;
+    color: var(--muted);
+    margin-block: 2px;
+}
+
+.diagnostic-summary,
+.task-incident {
+    padding: 12px 14px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    overflow-wrap: anywhere;
+}
+
+.diagnostic-summary p,
+.task-incident p {
+    margin: 6px 0;
+    color: var(--muted);
+}
+
+.diagnostic-signals {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr));
+    gap: 8px;
+}
+
+.diagnostic-signals > div {
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+}
+
+.diagnostic-signals :is(dt, small),
+.diagnostic-timeline :is(time, span) {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.diagnostic-signals dd {
+    margin: 4px 0 0;
+    overflow-wrap: anywhere;
+}
+
+.diagnostic-timeline {
+    display: grid;
+    gap: 7px;
+    list-style: none;
+    padding-inline-start: 12px;
+    border-inline-start: 2px solid var(--border-strong);
+}
+
+.diagnostic-timeline li {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px 14px;
+    align-items: baseline;
+}
+
+.diagnostic-timeline time {
+    min-width: 132px;
+    font-variant-numeric: tabular-nums;
+}
+
+.diagnostic-timeline span {
+    margin-inline-start: 6px;
+}
+
+.task-incident-list {
+    display: grid;
+    gap: 8px;
+}
+
+.task-incident-heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+}
+
+.task-bulk-toolbar .list-filters {
+    justify-content: flex-end;
+}
+
+.task-title [data-task-select] {
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    accent-color: var(--primary);
+}
+
+.badge-QUEUED {
+    background: var(--code-bg);
+    color: var(--code-text);
+}
+
+#launch-inspection-summary {
+    margin-bottom: 10px;
+}
+
+.inspection-findings {
+    display: grid;
+    gap: 5px;
+    padding: 0;
+    margin: 8px 0 0;
+    list-style: none;
+    overflow-wrap: anywhere;
+}
+
+.inspection-findings .badge {
+    margin-inline-end: 5px;
+}
+
+#task-trends-chart { width: 100%; height: auto; }

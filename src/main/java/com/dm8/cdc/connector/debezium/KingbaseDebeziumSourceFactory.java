@@ -17,6 +17,7 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static com.dm8.cdc.connector.config.DamengDataSourceOptions.DEBEZIUM_STRING_MAX_BYTES;
+import static com.dm8.cdc.connector.config.DamengDataSourceOptions.SNAPSHOT_BATCH_DELAY_MS;
 import static com.dm8.cdc.connector.config.DamengDataSourceOptions.DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS;
 import static com.dm8.cdc.kingbase.KingbaseDataSourceOptions.*;
 
@@ -27,7 +28,9 @@ public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
     @Override public Set<ConfigOption<?>> requiredOptions() { return KingbaseMetadataAccessor.requiredOptions(); }
     @Override public Set<ConfigOption<?>> optionalOptions() {
         Set<ConfigOption<?>> options = new HashSet<>(KingbaseMetadataAccessor.optionalOptions());
+        options.add(PUBLICATION_NAME);
         options.add(DEBEZIUM_STRING_MAX_BYTES);
+        options.add(SNAPSHOT_BATCH_DELAY_MS);
         options.add(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS);
         return options;
     }
@@ -79,12 +82,19 @@ public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
         settings.put("snapshot.fetch.size", String.valueOf(config.get(SNAPSHOT_FETCH_SIZE)));
         settings.put("poll.interval.ms", String.valueOf(config.get(POLL_INTERVAL_MS)));
         settings.put("slot.name", slot);
+        String publication = config.get(PUBLICATION_NAME);
+        if (!publication.isBlank()) {
+            if (!publication.matches("[a-z0-9_]{1,63}"))
+                throw new IllegalArgumentException("Kingbase publication.name 格式无效");
+            settings.put("publication.name", publication);
+            settings.put("publication.autocreate.mode", "filtered");
+        }
         settings.put("slot.drop.on.stop", "false");
         settings.put("plugin.name", plugin);
         settings.put("table.include.list", schemas.keySet().stream()
                 .map(table -> Pattern.quote(table.getSchemaName() + "." + table.getTableName()))
                 .collect(Collectors.joining(",")));
-        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes, config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS));
+        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes, config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS),config.get(SNAPSHOT_BATCH_DELAY_MS));
         return new DataSource() {
             @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
             @Override public MetadataAccessor getMetadataAccessor() { return metadata; }

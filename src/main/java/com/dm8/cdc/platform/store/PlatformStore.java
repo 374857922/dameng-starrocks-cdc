@@ -6,6 +6,9 @@ import com.dm8.cdc.platform.service.ConnectorTypes;
 import com.dm8.cdc.platform.service.CryptoUtils;
 import com.dm8.cdc.platform.service.DiagnosticService;
 import com.dm8.cdc.platform.service.PipelineYamlBuilder;
+import com.dm8.cdc.platform.service.TargetRouteConflicts;
+import com.dm8.cdc.platform.service.TaskGroups;
+import com.dm8.cdc.platform.service.TaskRunnerService;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -72,7 +75,7 @@ public class PlatformStore {
             this.state = new PlatformModels.PlatformState();
             ensureDefaultAdmin();
             seedDefaultDataSourcesAndSampleTask();
-            persist();
+            persist(state);
             return;
         }
         PlatformModels.PlatformState loaded;
@@ -121,7 +124,7 @@ public class PlatformStore {
         }
         migrated |= ensureDefaultAdmin();
         if (migrated) {
-            persist();
+            persist(state);
         }
     }
 
@@ -206,13 +209,13 @@ public class PlatformStore {
      * Writes the whole state to a synced temp file and atomically replaces the store file. Any failure — including
      * a file system without atomic rename — leaves the previous file intact and is reported to the caller.
      */
-    private void persist() {
+    private void persist(PlatformModels.PlatformState candidate) {
         // 落盘前对副本中的数据源密码执行 AES-256-GCM 加密，内存中保持明文供运行时连接
         PlatformModels.PlatformState toSave = new PlatformModels.PlatformState();
-        toSave.users = this.state.users;
-        toSave.tasks = this.state.tasks;
-        toSave.dataSources = new ArrayList<>(this.state.dataSources.size());
-        for (PlatformModels.DataSourceConfig ds : this.state.dataSources) {
+        toSave.users = candidate.users;
+        toSave.tasks = candidate.tasks;
+        toSave.dataSources = new ArrayList<>(candidate.dataSources.size());
+        for (PlatformModels.DataSourceConfig ds : candidate.dataSources) {
             PlatformModels.DataSourceConfig copy = new PlatformModels.DataSourceConfig();
             copy.id = ds.id;
             copy.name = ds.name;
@@ -256,6 +259,19 @@ public class PlatformStore {
     public record ConfigBackup(int version, List<PlatformModels.DataSourceConfig> dataSources,
             List<PlatformModels.SyncTaskConfig> tasks) {}
 
+    private PlatformModels.PlatformState candidate() {
+        var next = new PlatformModels.PlatformState();
+        next.users = new ArrayList<>(state.users);
+        next.dataSources = new ArrayList<>(state.dataSources);
+        next.tasks = new ArrayList<>(state.tasks);
+        return next;
+    }
+
+    private void publish(PlatformModels.PlatformState next) {
+        persist(next);
+        state = next;
+    }
+
     public synchronized ConfigBackup exportConfig() {
         var sources = new ArrayList<PlatformModels.DataSourceConfig>();
         for (var source : state.dataSources) {
@@ -265,7 +281,10 @@ public class PlatformStore {
         }
         var tasks = new ArrayList<PlatformModels.SyncTaskConfig>();
         for (var task : state.tasks) {
+            if (task.groupContainer) continue;
             var copy = mapper.convertValue(task, PlatformModels.SyncTaskConfig.class);
+            copy.groupParentId = null;
+            copy.groupServerId = 0;
             copy.generatedYaml = null;
             copy.tiDbHandoff = null;
             tasks.add(copy);
@@ -344,6 +363,9 @@ public class PlatformStore {
             task.createdAt = now;
             task.updatedAt = now;
             task.tiDbHandoff = null;
+            task.groupParentId = null;
+            task.groupContainer = false;
+            task.groupServerId = 0;
             task.generatedYaml = ConnectorTypes.isTiDbHandoffSource(source)
                     || ConnectorTypes.isDeprecatedDamengSource(source)
                     ? null : PipelineYamlBuilder.buildYaml(source, sink, task, true);
@@ -351,20 +373,10 @@ public class PlatformStore {
         }
         if (preview) return Map.of("dataSources", ids.size(), "tasks", importedTasks.size(),
                 "deprecatedDataSources", deprecated);
-        var previous = state;
-        var next = new PlatformModels.PlatformState();
-        next.users = previous.users;
-        next.dataSources.addAll(previous.dataSources);
+        var next = candidate();
         next.dataSources.addAll(ids.values());
-        next.tasks.addAll(previous.tasks);
         next.tasks.addAll(importedTasks);
-        state = next;
-        try {
-            persist();
-        } catch (RuntimeException e) {
-            state = previous;
-            throw e;
-        }
+        publish(next);
         return Map.of("dataSources", ids.size(), "tasks", importedTasks.size(), "deprecatedDataSources", deprecated);
     }
 
@@ -374,33 +386,41 @@ public class PlatformStore {
         return state.users.stream()
                 .filter(u -> u.username.equalsIgnoreCase(username))
                 .findFirst()
+                .map(user -> mapper.convertValue(user, PlatformModels.UserAccount.class))
                 .orElse(null);
     }
 
     public synchronized List<PlatformModels.UserAccount> listUsers() {
-        return new ArrayList<>(state.users);
+        return state.users.stream().map(user -> mapper.convertValue(user, PlatformModels.UserAccount.class)).toList();
     }
 
     public synchronized void saveUser(PlatformModels.UserAccount user) {
-        state.users.removeIf(u -> u.username.equalsIgnoreCase(user.username));
-        state.users.add(user);
-        persist();
+        var next = candidate();
+        next.users.removeIf(u -> u.username.equalsIgnoreCase(user.username));
+        next.users.add(mapper.convertValue(user, PlatformModels.UserAccount.class));
+        publish(next);
     }
 
     public synchronized boolean deleteUser(String username) {
-        boolean removed = state.users.removeIf(u -> u.username.equalsIgnoreCase(username));
-        if (removed)
-            persist();
+        var next = candidate();
+        boolean removed = next.users.removeIf(u -> u.username.equalsIgnoreCase(username));
+        if (removed) publish(next);
         return removed;
     }
 
     // ---- DataSources ----
 
     public synchronized List<PlatformModels.DataSourceConfig> listDataSources() {
-        return new ArrayList<>(state.dataSources);
+        return state.dataSources.stream().map(ds -> mapper.convertValue(ds, PlatformModels.DataSourceConfig.class))
+                .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
     }
 
     public synchronized PlatformModels.DataSourceConfig findDataSource(String id) {
+        var source = storedDataSource(id);
+        return source == null ? null : mapper.convertValue(source, PlatformModels.DataSourceConfig.class);
+    }
+
+    private PlatformModels.DataSourceConfig storedDataSource(String id) {
         return state.dataSources.stream()
                 .filter(ds -> ds.id.equals(id))
                 .findFirst()
@@ -408,51 +428,75 @@ public class PlatformStore {
     }
 
     public synchronized PlatformModels.DataSourceConfig saveDataSource(
-            PlatformModels.DataSourceConfig ds) {
+            PlatformModels.DataSourceConfig input) {
+        var ds = mapper.convertValue(input, PlatformModels.DataSourceConfig.class);
         if (ds.id == null || ds.id.isBlank()) {
             ds.id = "ds-" + UUID.randomUUID().toString().substring(0, 8);
         }
         // Preserve existing password if UI submits masked placeholder
-        PlatformModels.DataSourceConfig existing = findDataSource(ds.id);
+        PlatformModels.DataSourceConfig existing = storedDataSource(ds.id);
         if (existing != null && (ds.password == null || ds.password.isEmpty() || "******".equals(ds.password))) {
             ds.password = existing.password;
         }
         ds.updatedAt = System.currentTimeMillis();
-        state.dataSources.removeIf(x -> x.id.equals(ds.id));
-        state.dataSources.add(ds);
-        invalidateTiDbHandoffs(ds.id);
-        persist();
-        return ds;
+        var next = candidate();
+        next.dataSources.removeIf(x -> x.id.equals(ds.id));
+        next.dataSources.add(ds);
+        invalidateTiDbHandoffs(next, ds.id);
+        publish(next);
+        input.id = ds.id;
+        input.updatedAt = ds.updatedAt;
+        input.password = ds.password;
+        return mapper.convertValue(ds, PlatformModels.DataSourceConfig.class);
     }
 
     public synchronized boolean deleteDataSource(String id) {
-        boolean removed = state.dataSources.removeIf(x -> x.id.equals(id));
+        var next = candidate();
+        boolean removed = next.dataSources.removeIf(x -> x.id.equals(id));
         if (removed) {
-            invalidateTiDbHandoffs(id);
-            persist();
+            invalidateTiDbHandoffs(next, id);
+            publish(next);
         }
         return removed;
     }
 
-    private void invalidateTiDbHandoffs(String dataSourceId) {
-        for (var task : state.tasks) {
+    private void invalidateTiDbHandoffs(PlatformModels.PlatformState next, String dataSourceId) {
+        next.tasks.replaceAll(task -> {
             var handoff = task.tiDbHandoff;
-            if (handoff != null && (dataSourceId.equals(task.sourceId) || dataSourceId.equals(task.sinkId)
-                    || dataSourceId.equals(handoff.kafkaDataSourceId()))) {
-                task.tiDbHandoff = null;
-                task.generatedYaml = null;
-            }
-        }
+            if (handoff == null || (!dataSourceId.equals(task.sourceId) && !dataSourceId.equals(task.sinkId)
+                    && !dataSourceId.equals(handoff.kafkaDataSourceId()))) return task;
+            var updated = mapper.convertValue(task, PlatformModels.SyncTaskConfig.class);
+            updated.tiDbHandoff = null;
+            updated.generatedYaml = null;
+            return updated;
+        });
     }
 
     // ---- Tasks ----
 
     public synchronized List<PlatformModels.SyncTaskConfig> listTasks() {
-        return new ArrayList<>(state.tasks);
+        return state.tasks.stream().filter(task -> !task.groupContainer).map(task -> mapper.convertValue(task, PlatformModels.SyncTaskConfig.class))
+                .collect(java.util.stream.Collectors.toCollection(ArrayList::new));
     }
 
     public synchronized PlatformModels.SyncTaskConfig findTask(String id) {
+        var task = storedTask(id);
+        return task == null || task.groupContainer ? null : mapper.convertValue(task, PlatformModels.SyncTaskConfig.class);
+    }
+
+    private PlatformModels.SyncTaskConfig storedTask(String id) {
         return state.tasks.stream().filter(t -> t.id.equals(id)).findFirst().orElse(null);
+    }
+
+    public synchronized boolean matchesConfiguration(PlatformModels.SyncTaskConfig task,
+            PlatformModels.DataSourceConfig source, PlatformModels.DataSourceConfig sink) {
+        return sameSnapshot(storedTask(task.id), task)
+                && sameSnapshot(storedDataSource(task.sourceId), source)
+                && sameSnapshot(storedDataSource(task.sinkId), sink);
+    }
+
+    private boolean sameSnapshot(Object current, Object expected) {
+        return current != null && expected != null && mapper.valueToTree(current).equals(mapper.valueToTree(expected));
     }
 
     public synchronized PlatformModels.SyncTaskConfig saveTiDbHandoff(
@@ -460,10 +504,9 @@ public class PlatformStore {
             com.dm8.cdc.tidb.TiDbHandoff.State handoff,
             PlatformModels.DataSourceConfig source, PlatformModels.DataSourceConfig sink,
             PlatformModels.DataSourceConfig kafka) {
-        var current = findTask(expected.id);
-        if (current != expected || current.tiDbHandoff != previous
-                || findDataSource(current.sourceId) != source || findDataSource(current.sinkId) != sink
-                || findDataSource(handoff.kafkaDataSourceId()) != kafka) {
+        var current = storedTask(expected.id);
+        if (!matchesConfiguration(expected, source, sink) || !java.util.Objects.equals(current.tiDbHandoff, previous)
+                || !sameSnapshot(storedDataSource(handoff.kafkaDataSourceId()), kafka)) {
             throw new IllegalStateException("任务已变更，请刷新后重试");
         }
         if (state.tasks.stream().anyMatch(task -> task != current && task.tiDbHandoff != null
@@ -471,23 +514,174 @@ public class PlatformStore {
                 && task.tiDbHandoff.topicId().equals(handoff.topicId()))) {
             throw new IllegalArgumentException("该 Topic 已用于其他 TiDB 交接任务");
         }
-        current.tiDbHandoff = handoff;
-        try {
-            persist();
-        } catch (IllegalStateException e) {
-            current.tiDbHandoff = previous;
-            throw new IllegalStateException("无法保存 TiDB 全量交接状态", e);
-        }
-        return current;
+        var updated = mapper.convertValue(current, PlatformModels.SyncTaskConfig.class);
+        updated.tiDbHandoff = handoff;
+        var next = candidate();
+        next.tasks.replaceAll(task -> task == current ? updated : task);
+        publish(next);
+        return mapper.convertValue(updated, PlatformModels.SyncTaskConfig.class);
     }
 
-    public synchronized PlatformModels.SyncTaskConfig saveTask(PlatformModels.SyncTaskConfig task) {
+    public record TaskFamily(String id,String name,List<String> members,String archivedSlot) {}
+
+    public synchronized TaskFamily taskFamily(String parent) {
+        var original = storedTask(parent);
+        if (original == null || !original.groupContainer || original.groupParentId != null) return null;
+        return new TaskFamily(parent,original.name,state.tasks.stream().filter(task -> !task.groupContainer && parent.equals(task.groupParentId))
+                .map(task -> task.id).toList(), TaskGroups.replicationSlot(findDataSource(original.sourceId),original));
+    }
+
+    public record ArchivedGroup(String name,String slot) {}
+
+    public synchronized List<ArchivedGroup> archivedGroups(String parent) {
+        return state.tasks.stream().filter(task->task.groupContainer
+                        && (task.id.equals(parent) || parent.equals(task.groupParentId)))
+                .map(task->new ArchivedGroup(task.name,TaskGroups.replicationSlot(findDataSource(task.sourceId),task)))
+                .filter(group->group.slot()!=null).toList();
+    }
+
+    public synchronized TaskGroups.RebalancePreview previewRebalance(String id,TaskGroups.Rebalance input) {
+        var task=storedTask(id);
+        var groups=TaskGroups.rebalanceGroups(task,input);
+        var family=taskFamily(task.groupParentId);
+        if (family==null || family.members().size()>=TaskGroups.MAX_GROUPS)
+            throw new IllegalArgumentException("表组数量已到上限");
+        var unaffected=family.members().stream().filter(member->!member.equals(id)).map(member->storedTask(member).name).toList();
+        return new TaskGroups.RebalancePreview(task.name,groups.get(1).tables(),groups.get(0).tables(),
+                TaskGroups.replicationSlot(findDataSource(task.sourceId),task),unaffected,task.updatedAt);
+    }
+
+    public synchronized TaskFamily rebalanceTask(String id,TaskGroups.Rebalance input) {
+        if (input==null || !input.confirm()) throw new IllegalArgumentException("请确认两个新组独立重新全量");
+        previewRebalance(id,input);
+        var original=storedTask(id);
+        var source=findDataSource(original.sourceId);
+        var target=findDataSource(original.sinkId);
+        TaskGroups.validateExecution(original,source,target);
+        TargetRouteConflicts.requireSafe(this,original);
+        return replaceWithGroups(original,source,target,original.groupParentId,TaskGroups.rebalanceGroups(original,input));
+    }
+
+    public synchronized PlatformModels.SyncTaskConfig addCoverageGroup(
+            com.dm8.cdc.platform.service.TableCoverage.Prepared prepared) {
+        var original=prepared.template();
+        var source=prepared.source();
+        var target=prepared.target();
+        var input=prepared.input();
+        if(!input.confirm()||!prepared.preview().problems().isEmpty()||!matchesConfiguration(original,source,target))
+            throw new IllegalArgumentException("请处理预览问题并确认接入，配置变化后应重新预览");
+        for(var task:listTasks()) {
+            var other=findDataSource(task.sourceId);
+            if(other!=null&&TaskRunnerService.sameEndpoint(source,other)&&task.tables!=null
+                    &&(task.tables.stream().anyMatch(input.tables()::contains)
+                    || java.util.Objects.equals(source.databaseName,other.databaseName)
+                    && task.tables.stream().anyMatch(table->!com.dm8.cdc.platform.service.TableCoverage.explicit(table))))
+                throw new IllegalStateException("选中表已纳管，或现有匹配规则需人工核对");
+        }
+        var child=mapper.convertValue(original,PlatformModels.SyncTaskConfig.class);
+        child.id="task-"+UUID.randomUUID();
+        child.name=input.name().strip();
+        child.tables=List.copyOf(input.tables());
+        child.tableColumns=Map.of();
+        child.customMappings=prepared.preview().routes();
+        child.tablePrimaryKeys=prepared.preview().keys();
+        child.startupMode="initial";
+        child.specificScn=-1;
+        child.tiDbHandoff=null;
+        child.createdAt=child.updatedAt=System.currentTimeMillis();
+        var family=child.groupParentId==null?null:taskFamily(child.groupParentId);
+        if(family!=null&&family.members().size()>=TaskGroups.MAX_GROUPS)
+            throw new IllegalStateException("该任务已达到表组上限");
+        long nextServerId=(long)state.tasks.stream().mapToInt(task->task.groupServerId).max().orElse(0)+TaskGroups.SERVER_IDS_PER_GROUP;
+        if(nextServerId+TaskGroups.SERVER_IDS_PER_GROUP>Integer.MAX_VALUE)throw new IllegalStateException("服务编号已达上限");
+        child.groupServerId=(int)Math.max(TaskGroups.FIRST_SERVER_ID,nextServerId);
+        TaskGroups.validateExecution(child,source,target);
+        TargetRouteConflicts.requireSafe(this,child);
+        child.generatedYaml=PipelineYamlBuilder.buildYaml(source,target,child,true);
+        var next=candidate();
+        next.tasks.add(child);
+        publish(next);
+        return mapper.convertValue(child,PlatformModels.SyncTaskConfig.class);
+    }
+
+    public synchronized TaskFamily splitTask(String taskId,TaskGroups.Split split) {
+        var original = storedTask(taskId);
+        if (original == null) throw new IllegalArgumentException("任务不存在");
+        var source = findDataSource(original.sourceId);
+        var target = findDataSource(original.sinkId);
+        TaskGroups.validate(original,source,target);
+        TaskGroups.validateSplit(original,split);
+        TargetRouteConflicts.requireSafe(this,original);
+        return replaceWithGroups(original,source,target,original.id,split.groups());
+    }
+
+    private TaskFamily replaceWithGroups(PlatformModels.SyncTaskConfig original,PlatformModels.DataSourceConfig source,
+                                         PlatformModels.DataSourceConfig target,String familyId,List<TaskGroups.Group> groups) {
+        if (source==null) throw new IllegalArgumentException("源数据源不存在");
         long now = System.currentTimeMillis();
+        long first = state.tasks.stream().mapToInt(task -> task.groupServerId).max().orElse(0);
+        first = Math.max(TaskGroups.FIRST_SERVER_ID,first + TaskGroups.SERVER_IDS_PER_GROUP);
+        if (first + (long) groups.size() * TaskGroups.SERVER_IDS_PER_GROUP > Integer.MAX_VALUE)
+            throw new IllegalStateException("MySQL 服务编号已达上限");
+        var archived = mapper.convertValue(original,PlatformModels.SyncTaskConfig.class);
+        archived.groupContainer = true;
+        archived.updatedAt = now;
+        var next = candidate();
+        next.tasks.replaceAll(task -> task == original ? archived : task);
+        for (var group : groups) {
+            var child = mapper.convertValue(original,PlatformModels.SyncTaskConfig.class);
+            child.id = "task-" + UUID.randomUUID();
+            child.groupParentId = familyId;
+            child.groupServerId = (int) first;
+            first += TaskGroups.SERVER_IDS_PER_GROUP;
+            child.name = original.name + " / " + group.name().strip();
+            child.tables = List.copyOf(group.tables());
+            child.customMappings = groupMappings(original.customMappings,child.tables);
+            child.tableColumns = groupMappings(original.tableColumns,child.tables);
+            child.tablePrimaryKeys = groupMappings(original.tablePrimaryKeys,child.tables);
+            child.startupMode = "initial";
+            child.specificScn = -1;
+            child.tiDbHandoff = null;
+            child.createdAt = now;
+            child.updatedAt = now;
+            child.generatedYaml = PipelineYamlBuilder.buildYaml(source,target,child,true);
+            next.tasks.add(child);
+        }
+        publish(next);
+        return taskFamily(familyId);
+    }
+
+    private static <T> Map<String,T> groupMappings(Map<String,T> input,List<String> tables) {
+        var scoped = new LinkedHashMap<String,T>();
+        if (input != null) for (String table : tables) if (input.containsKey(table)) scoped.put(table,input.get(table));
+        return scoped;
+    }
+
+    public synchronized PlatformModels.SyncTaskConfig saveTask(PlatformModels.SyncTaskConfig input) {
+        var task = mapper.convertValue(input, PlatformModels.SyncTaskConfig.class);
+        long now = System.currentTimeMillis();
+        var managed = task.id == null ? null : storedTask(task.id);
+        if (managed != null && managed.groupContainer) throw new IllegalArgumentException("原任务已归档，请操作其独立表组");
+        task.groupContainer = false;
+        task.groupParentId = managed == null ? null : managed.groupParentId;
+        task.groupServerId = managed == null ? 0 : managed.groupServerId;
+        if (task.groupParentId != null) {
+            if (!java.util.Objects.equals(task.sourceId,managed.sourceId)
+                    || !java.util.Objects.equals(task.sinkId,managed.sinkId)
+                    || task.tables == null || !new HashSet<>(task.tables).equals(new HashSet<>(managed.tables))
+                    || task.tables.size() != managed.tables.size()
+                    || task.allowSharedTarget || task.postgresFencing || TaskRunnerService.remoteCluster(task) != null
+                    || task.workerNode != null && !task.workerNode.isBlank()
+                    || !"initial".equalsIgnoreCase(task.startupMode) || task.parallelism > TaskGroups.SERVER_IDS_PER_GROUP)
+                throw new IllegalArgumentException("分组的表范围、数据源、内置执行和 initial 模式固定，请保留原设置");
+            TaskGroups.validateRoutes(task,findDataSource(task.sinkId));
+            TargetRouteConflicts.requireSafe(this,task);
+        }
         if (task.id == null || task.id.isBlank()) {
             task.id = "task-" + UUID.randomUUID().toString().substring(0, 8);
             task.createdAt = now;
         } else {
-            PlatformModels.SyncTaskConfig existing = findTask(task.id);
+            PlatformModels.SyncTaskConfig existing = storedTask(task.id);
             if(existing!=null&&existing.postgresFencing&&!task.postgresFencing)
                 throw new IllegalArgumentException("Cannot downgrade an existing fenced task to unfenced execution");
             task.createdAt = existing != null ? existing.createdAt : now;
@@ -501,16 +695,25 @@ public class PlatformStore {
             task.generatedYaml = ConnectorTypes.isTiDbHandoffSource(src) ? null
                     : PipelineYamlBuilder.buildYaml(src, sink, task, true);
         }
-        state.tasks.removeIf(x -> x.id.equals(task.id));
-        state.tasks.add(task);
-        persist();
-        return task;
+        var next = candidate();
+        next.tasks.removeIf(x -> x.id.equals(task.id));
+        next.tasks.add(task);
+        publish(next);
+        input.id = task.id;
+        input.createdAt = task.createdAt;
+        input.updatedAt = task.updatedAt;
+        input.generatedYaml = task.generatedYaml;
+        input.tiDbHandoff = null;
+        return mapper.convertValue(task, PlatformModels.SyncTaskConfig.class);
     }
 
     public synchronized boolean deleteTask(String id) {
-        boolean removed = state.tasks.removeIf(x -> x.id.equals(id));
-        if (removed)
-            persist();
+        var managed = storedTask(id);
+        if (managed != null && (managed.groupParentId != null || managed.groupContainer))
+            throw new IllegalArgumentException("分组成员及归档原任务保留，请使用独立表组的启停操作");
+        var next = candidate();
+        boolean removed = next.tasks.removeIf(x -> x.id.equals(id));
+        if (removed) publish(next);
         return removed;
     }
 }
