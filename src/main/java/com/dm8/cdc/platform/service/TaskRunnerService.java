@@ -12,7 +12,12 @@ import org.apache.flink.api.common.JobStatus;
 import org.apache.flink.cdc.cli.parser.YamlPipelineDefinitionParser;
 import org.apache.flink.cdc.composer.definition.PipelineDef;
 import org.apache.flink.cdc.composer.flink.FlinkPipelineComposer;
+import org.apache.flink.client.deployment.executors.LocalExecutor;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.RestOptions;
 import org.apache.flink.core.execution.JobClient;
+import org.apache.flink.runtime.minicluster.MiniCluster;
+import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
@@ -23,6 +28,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.net.URI;
+import java.net.URISyntaxException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -40,8 +47,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Flink CDC 3.7.0 同步作业生命周期管理与实时日志采集服务。
@@ -91,6 +100,106 @@ public class TaskRunnerService {
     private final int embeddedReserveMiB=EmbeddedAdmission.setting("CDC_EMBEDDED_TASK_RESERVE_MIB",512,128,16384);
     private WorkerDispatch workers;
     private volatile boolean closing;
+    private volatile Thread autoResumeThread;
+
+    /**
+     * 服务启动完成后在后台异步扫描并自动恢复标记了 {@code autoResumeOnBoot=true} 且上次处于运行态
+     * （{@code desiredRunning=true}）的内置同步任务：
+     * <ul>
+     *   <li>若本地已有完成的 Checkpoint，强制以 {@code requireCheckpoint=true} 断点续传，绝不重扫千万级大表；
+     *   <li>跳过远程 Flink 集群任务（由集群自身 HA 恢复）与独立 Worker 任务；
+     *   <li>若开机时源/目标数据库尚未就绪，自动按退避间隔（15s / 30s / 60s）最多重试 3 轮，期间如遇手动停止或服务关闭立即中止。
+     * </ul>
+     */
+    public void startAutoResume() {
+        if ("false".equalsIgnoreCase(System.getenv("CDC_AUTO_RESUME_ON_BOOT"))) {
+            LOG.info("Auto-resume on boot disabled via CDC_AUTO_RESUME_ON_BOOT=false");
+            return;
+        }
+        Thread t = new Thread(this::runAutoResumeLoop, "cdc-auto-resume");
+        t.setDaemon(true);
+        this.autoResumeThread = t;
+        t.start();
+    }
+
+    private void runAutoResumeLoop() {
+        long[] retryDelaysMs = {3_000L, 15_000L, 30_000L, 60_000L};
+        for (int attempt = 0; attempt < retryDelaysMs.length && !closing; attempt++) {
+            try {
+                Thread.sleep(retryDelaysMs[attempt]);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            if (closing) return;
+            List<String> failed = autoResumeOnce();
+            if (failed.isEmpty()) {
+                return;
+            }
+            if (attempt + 1 < retryDelaysMs.length) {
+                LOG.warn("Auto-resume attempt #{} left {} task(s) pending ({}); retrying in {}s",
+                        attempt + 1, failed.size(), failed, retryDelaysMs[attempt + 1] / 1000);
+            }
+        }
+    }
+
+    /** 执行一轮符合条件的任务自动恢复，返回本轮未能成功拉起的任务 ID 列表（供重试或单元测试调用）。 */
+    List<String> autoResumeOnce() {
+        List<String> failed = new ArrayList<>();
+        for (PlatformModels.SyncTaskConfig task : findAutoResumeCandidates()) {
+            if (closing) break;
+            try {
+                boolean hasCheckpoint = hasRetainedCheckpoint(task.id);
+                synchronized (this) {
+                    if (closing) break;
+                    // Re-check latest desiredRunning in case operator explicitly stopped the task before retry
+                    PlatformModels.SyncTaskConfig latest = store.findTask(task.id);
+                    if (latest == null || !latest.autoResumeOnBoot || !latest.desiredRunning) {
+                        continue;
+                    }
+                    if (isActive(String.valueOf(getRuntimeStatus(task.id).get("status")))) {
+                        continue;
+                    }
+                    LOG.info("[AutoResume] Resuming task {} ({}) on boot (hasCheckpoint={})",
+                            latest.id, latest.name, hasCheckpoint);
+                    requestStart(latest.id, hasCheckpoint);
+                }
+            } catch (Exception e) {
+                LOG.warn("[AutoResume] Failed to resume task {} ({}): {}", task.id, task.name, e.getMessage());
+                failed.add(task.id);
+            }
+        }
+        return failed;
+    }
+
+    /** 筛选满足安全自动恢复条件的本地内置任务（严格排除容器任务、远程 Flink 集群任务及独立 Worker 任务）。 */
+    List<PlatformModels.SyncTaskConfig> findAutoResumeCandidates() {
+        List<PlatformModels.SyncTaskConfig> eligible = new ArrayList<>();
+        for (PlatformModels.SyncTaskConfig task : store.listTasks()) {
+            if (task == null || task.groupContainer || !task.autoResumeOnBoot || !task.desiredRunning) {
+                continue;
+            }
+            if (remoteCluster(task) != null) {
+                continue;
+            }
+            if ((task.workerNode != null && !task.workerNode.isBlank()) || workerPinned(task.id)) {
+                continue;
+            }
+            eligible.add(task);
+        }
+        return eligible;
+    }
+
+    boolean hasRetainedCheckpoint(String taskId) {
+        try {
+            if (sharedCheckpoints != null && sharedPositionBound(taskId)) {
+                return true;
+            }
+            return FlinkRecovery.newestComplete(checkpointDirectory(taskId)).isPresent();
+        } catch (IOException e) {
+            return false;
+        }
+    }
     public synchronized void attachWorkers(WorkerDispatch dispatch){if(workers!=null)throw new IllegalStateException("Worker pool already attached");workers=dispatch;}
     public boolean workerPinned(String taskId){return workers!=null&&workers.pinned(taskId);}
     String sharedStorageIdentity(){return sharedCheckpoints==null?"":sharedCheckpoints.identity();}
@@ -159,14 +268,14 @@ public class TaskRunnerService {
     public static boolean sameEndpoint(PlatformModels.DataSourceConfig a, PlatformModels.DataSourceConfig b) {
         if (a == null || b == null) return false;
         if (a.id != null && a.id.equals(b.id)) return true;
-        if (a.host != null && !a.host.isBlank() && b.host != null && a.port == b.port
-                && a.host.trim().equalsIgnoreCase(b.host.trim())) return true;
+        if (a.host != null && !a.host.isBlank() && b.host != null && !b.host.isBlank() && a.port == b.port
+                && (a.host.trim().equalsIgnoreCase(b.host.trim()) || EndpointAddresses.overlap(a.host, b.host))) return true;
         return a.uri != null && !a.uri.isBlank() && a.uri.equals(b.uri);
     }
 
     public synchronized void requireNoRepair(PlatformModels.DataSourceConfig... endpoints) {
         for (var endpoint : endpoints) {
-            if (writesPending(endpoint,null)) throw new IllegalStateException("相关数据源正在补数或提交探针，请稍后重试");
+            if (writesPending(endpoint,null)) throw new IllegalStateException("相关数据源正在补数、导入或提交探针，请稍后重试");
         }
     }
 
@@ -221,6 +330,7 @@ public class TaskRunnerService {
         public Long restoredCheckpointId;
         public Long restoredCheckpointTime;
         public volatile JobClient jobClient;
+        volatile CompletableFuture<URI> diagnosticsEndpoint;
         public volatile boolean launcherFinished;
         public boolean embedded=true;
         public int requestedParallelism=1;
@@ -770,13 +880,15 @@ public class TaskRunnerService {
             store.saveTask(task);
         }
 
-        org.apache.flink.configuration.Configuration flinkCfg = FlinkRecovery.jobConfiguration();
+        Configuration flinkCfg = FlinkRecovery.jobConfiguration();
         flinkCfg.setString("taskmanager.numberOfTaskSlots", String.valueOf(Math.max(4, task.parallelism * 2)));
         Optional<SharedCheckpointStorage.Checkpoint> resume = Optional.empty();
         if (remote != null) {
             flinkCfg.setString("rest.address", remote.host());
             flinkCfg.setString("rest.port", String.valueOf(remote.port()));
         } else {
+            flinkCfg.set(RestOptions.ADDRESS, "127.0.0.1");
+            flinkCfg.set(RestOptions.BIND_ADDRESS, "127.0.0.1");
             Path checkpointDir = checkpointDirectory(taskId);
             String fingerprint = positionFingerprint(task, src, sink);
             if(sharedCheckpoints!=null){
@@ -795,6 +907,14 @@ public class TaskRunnerService {
         if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,"PENDING");
         RunningTask rt = new RunningTask(taskId);
         rt.embedded=remote==null;
+        if (remote != null) {
+            try {
+                rt.diagnosticsEndpoint = CompletableFuture.completedFuture(
+                        new URI("http", null, remote.host(), remote.port(), null, null, null));
+            } catch (URISyntaxException invalidAddress) {
+                LOG.debug("No HTTP diagnostics endpoint for remote task {}", taskId);
+            }
+        }
         resume.ifPresent(checkpoint -> {
             rt.restoredCheckpointId = checkpoint.id();
             rt.restoredCheckpointTime = checkpoint.completedAt();
@@ -860,7 +980,8 @@ public class TaskRunnerService {
                             rt.appendLog("[INFO] 作业在启动前已被用户取消");
                             return;
                         }
-                        JobClient client = composer.getEnv().executeAsync(task.name);
+                        JobClient client = remote == null ? submitObservedLocal(composer.getEnv(), task.name, rt)
+                                : composer.getEnv().executeAsync(task.name);
                         rt.flinkJobId = client.getJobID().toHexString();
                         rt.jobClient = client;
                         if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,rt.flinkJobId);
@@ -1434,6 +1555,52 @@ public class TaskRunnerService {
         return timeline;
     }
 
+    static JobClient submitObservedLocal(StreamExecutionEnvironment env,
+                                         String name, RunningTask run) throws Exception {
+        var config = Configuration.fromMap(env.getConfiguration().toMap());
+        var graph = env.getStreamGraph();
+        graph.setJobName(name);
+        // Keep Flink's normal per-job executor and capture the actual ephemeral REST endpoint.
+        var clusterRef = new AtomicReference<MiniCluster>();
+        var executor = LocalExecutor.createWithFactory(config, miniConfig -> {
+            var cluster = new MiniCluster(miniConfig);
+            clusterRef.set(cluster);
+            return cluster;
+        });
+        var client = executor.execute(graph, config, Thread.currentThread().getContextClassLoader()).get();
+        try {
+            run.diagnosticsEndpoint = clusterRef.get().getRestAddress().exceptionally(error -> null);
+        } catch (IllegalStateException finished) {
+            // A short-lived job can finish before the REST endpoint is read.
+        }
+        return client;
+    }
+
+    public Map<String, Object> flinkDiagnostics(String taskId) throws IOException, InterruptedException {
+        var task = store.findTask(taskId);
+        if (task == null) throw new IllegalArgumentException("任务不存在");
+        if (workerPinned(taskId)) return workers.flinkDiagnostics(taskId);
+
+        var run = runningTasks.get(taskId);
+        var jobId = run == null ? null : run.flinkJobId;
+        var endpoint = run == null ? null : run.diagnosticsEndpoint;
+        var rest = endpoint == null ? null : endpoint.getNow(null);
+        var live = jobId != null && isActive(run.status)
+                ? FlinkJobDiagnostics.read(rest, jobId) : FlinkJobDiagnostics.View.unavailable();
+        if (runningTasks.get(taskId) != run || run != null && !java.util.Objects.equals(jobId, run.flinkJobId))
+            throw new IllegalStateException("作业执行已变化，请刷新");
+        var result = new LinkedHashMap<String, Object>(nextStartPosition(taskId));
+        if (result.get("positionError") != null) result.put("positionError", "检查点存储或配置校验失败");
+        result.put("live", live);
+        result.put("jobId", jobId);
+        result.put("observedAt", System.currentTimeMillis());
+        result.put("mode", remoteCluster(task) != null ? "REMOTE" : task.workerNode != null && !task.workerNode.isBlank()
+                ? "WORKER" : "EMBEDDED");
+        result.put("restoredCheckpointId", run == null ? null : run.restoredCheckpointId);
+        result.put("restoredCheckpointTime", run == null ? null : run.restoredCheckpointTime);
+        return result;
+    }
+
     record TrendSignal(String job,Long captureEventsPerMinute,Long commitCount,Long checkpointDurationMs,Long bufferedAgeMs) {}
 
     TrendSignal trendSignal(String taskId,long now) {
@@ -1512,6 +1679,10 @@ public class TaskRunnerService {
 
     public synchronized void shutdownAll() {
         closing=true;
+        Thread resume = this.autoResumeThread;
+        if (resume != null) {
+            resume.interrupt();
+        }
         queuedStarts.clear();
         startScheduler.shutdownNow();
         positionCache.close();

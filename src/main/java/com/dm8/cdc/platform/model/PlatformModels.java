@@ -92,6 +92,10 @@ public final class PlatformModels {
         public Map<String, List<String>> tablePrimaryKeys = new LinkedHashMap<>();
         public String remoteFlinkCluster = ""; // blank = built-in MiniCluster
         public String workerNode = ""; // blank = local/direct remote; AUTO or configured worker ID
+        /** 是否开启开机/服务重启自动恢复（仅对内置模式且曾处于运行状态的任务生效，优先从最近 Checkpoint 断点续传） */
+        public boolean autoResumeOnBoot;
+        /** 平台持久化维护的期望运行态：用户点击启动置 true，手动停止/重置位点置 false，异常宕机重启时保持 true */
+        public boolean desiredRunning;
         public com.dm8.cdc.tidb.TiDbHandoff.State tiDbHandoff;
         public String groupParentId; // managed by the store
         public boolean groupContainer; // original task retained for history, never executable

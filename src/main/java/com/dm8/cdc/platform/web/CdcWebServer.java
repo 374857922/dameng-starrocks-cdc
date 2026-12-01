@@ -76,6 +76,8 @@ public class CdcWebServer {
     private final QualityCenter quality;
     private final com.dm8.cdc.platform.service.TaskSchemaHistory schemaHistory;
     private final com.dm8.cdc.platform.service.SyncProbe syncProbe;
+    private final com.dm8.cdc.platform.service.ApiPullService apiPull;
+    private final com.dm8.cdc.platform.service.CsvImportService csvImport;
     private final com.dm8.cdc.platform.service.SyncTrendHistory syncTrends;
     private final com.dm8.cdc.platform.service.CriticalTableSla tableSla;
     private final com.dm8.cdc.platform.service.HistoryRetention historyRetention;
@@ -109,6 +111,8 @@ public class CdcWebServer {
         this.syncProbe = new com.dm8.cdc.platform.service.SyncProbe(dataPath.resolve("sync-probes"),store,taskRunnerService);
         this.syncTrends = new com.dm8.cdc.platform.service.SyncTrendHistory(dataPath.resolve("sync-trends"),store,taskRunnerService,syncProbe);
         this.tableSla = new com.dm8.cdc.platform.service.CriticalTableSla(dataPath.resolve("table-sla"),store,taskRunnerService,quality,syncProbe);
+        this.apiPull = new com.dm8.cdc.platform.service.ApiPullService(dataPath, store, taskRunnerService);
+        this.csvImport = new com.dm8.cdc.platform.service.CsvImportService(dataPath.resolve("csv-import"), store, taskRunnerService, diagnosticService);
         this.historyRetention = new com.dm8.cdc.platform.service.HistoryRetention(dataPath,quality,tableResync,syncTrends);
         this.mapper = new ObjectMapper()
                 .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
@@ -147,6 +151,7 @@ public class CdcWebServer {
         syncTrends.start();
         historyRetention.start();
         workers.startHeartbeat();
+        taskRunnerService.startAutoResume();
         LOG.info("======================================================================");
         LOG.info("  DataSyncPilot 多源异构实时数据同步平台已启动!");
         LOG.info("  HTTP 监听地址: {}:{}", bind, port);
@@ -158,6 +163,8 @@ public class CdcWebServer {
 
     public void stop() {
         if (server != null) server.stop(1);
+        apiPull.close();
+        csvImport.close();
         tableResync.close();
         parityJobs.close();
         quality.close();
@@ -397,6 +404,140 @@ public class CdcWebServer {
             }
 
             // DataSources CRUD & Diagnostics & Metadata
+            if (path.startsWith("/api/api-pull/")) {
+                requireAdmin(session);
+                switch (method + " " + path) {
+                    case "GET /api/api-pull/settings" -> { sendJson(ex, 200, apiPull.poolStatus()); return; }
+                    case "PUT /api/api-pull/settings" -> {
+                        sendJson(ex, 200, apiPull.updateLimits(readApiPullJson(ex, com.dm8.cdc.platform.service.ApiPullService.Limits.class)));
+                        return;
+                    }
+                    case "GET /api/api-pull/tasks" -> { sendJson(ex, 200, apiPull.list()); return; }
+                    case "POST /api/api-pull/tasks" -> {
+                        sendJson(ex, 201, apiPull.add(readApiPullJson(ex, com.dm8.cdc.platform.service.ApiPullService.Input.class)));
+                        return;
+                    }
+                    case "POST /api/api-pull/preview" -> {
+                        if (!preflightSlots.tryAcquire()) { sendJson(ex,429,Map.of("error","接口预览繁忙")); return; }
+                        try {
+                            sendJson(ex, 200, apiPull.preview(readApiPullJson(ex, com.dm8.cdc.platform.service.ApiPullService.Source.class)));
+                        } catch (IOException error) {
+                            sendJson(ex, 400, Map.of("error", "接口连接、响应解析或请求读取失败"));
+                        } finally { preflightSlots.release(); }
+                        return;
+                    }
+                    case "POST /api/api-pull/ddl" -> {
+                        sendJson(ex, 200, Map.of("sql", apiPull.ddl(readApiPullJson(ex, com.dm8.cdc.platform.service.ApiPullService.Target.class))));
+                        return;
+                    }
+                    case "POST /api/api-pull/create-table" -> {
+                        try { apiPull.create(readApiPullJson(ex, com.dm8.cdc.platform.service.ApiPullService.Target.class)); }
+                        catch (java.sql.SQLException error) {
+                            sendJson(ex, 400, Map.of("error", "目标库建表失败，请检查建表权限及字段定义")); return;
+                        }
+                        sendJson(ex, 200, Map.of("ok",true));
+                        return;
+                    }
+                    default -> {
+                        String[] parts = path.substring("/api/api-pull/".length()).split("/",-1);
+                        if ("POST".equals(method) && "inspect".equals(parts[0]) && (parts.length == 1
+                                || parts.length == 2 && parts[1].matches("[0-9a-f-]{36}"))) {
+                            if (!preflightSlots.tryAcquire()) { sendJson(ex,429,Map.of("error","接口预览繁忙")); return; }
+                            try {
+                                sendJson(ex,200,apiPull.inspect(parts.length==2 ? parts[1] : null,readApiPullJson(ex,
+                                        com.dm8.cdc.platform.service.ApiPullService.Inspect.class)));
+                            } catch (IOException error) {
+                                sendJson(ex,400,Map.of("error","接口连接或响应解析失败"));
+                            } finally { preflightSlots.release(); }
+                            return;
+                        }
+                        if (parts.length == 2 && parts[1].matches("[0-9a-f-]{36}")) {
+                            String id = parts[1];
+                            if ("GET".equals(method) && "edit".equals(parts[0])) {
+                                sendJson(ex,200,apiPull.editView(id)); return;
+                            }
+                            if ("GET".equals(method) && "template".equals(parts[0])) {
+                                sendJson(ex,200,apiPull.template(id)); return;
+                            }
+                            if ("PUT".equals(method) && "tasks".equals(parts[0])) {
+                                sendJson(ex,200,apiPull.update(id,readApiPullJson(ex,
+                                        com.dm8.cdc.platform.service.ApiPullService.Edit.class))); return;
+                            }
+                            if ("PUT".equals(method) && "credentials".equals(parts[0])) {
+                                sendJson(ex,200,apiPull.rotate(id,readApiPullJson(ex,
+                                        com.dm8.cdc.platform.service.ApiPullService.Credentials.class))); return;
+                            }
+                            if ("POST".equals(method) && "backfill".equals(parts[0])) {
+                                apiPull.backfill(id,readApiPullJson(ex,com.dm8.cdc.platform.service.ApiPullService.Range.class));
+                                sendJson(ex,202,Map.of("queued",true)); return;
+                            }
+                            if ("DELETE".equals(method) && "backfill".equals(parts[0])) {
+                                apiPull.discardBackfill(id); sendJson(ex,200,Map.of("ok",true)); return;
+                            }
+                            if ("POST".equals(method) && ("pause".equals(parts[0]) || "resume".equals(parts[0]))) {
+                                sendJson(ex,200,apiPull.pause(id,"pause".equals(parts[0]))); return;
+                            }
+                            if ("DELETE".equals(method) && "queue".equals(parts[0])) {
+                                apiPull.cancelQueued(id); sendJson(ex,200,Map.of("ok",true)); return;
+                            }
+                            if ("POST".equals(method) && "run".equals(parts[0])) {
+                                apiPull.start(parts[1]); sendJson(ex,202,Map.of("queued",true)); return;
+                            }
+                            if ("PUT".equals(method) && "schedule".equals(parts[0])) {
+                                var request=readJson(ex, new TypeReference<Map<String,Integer>>() {});
+                                sendJson(ex,200,apiPull.interval(parts[1],request.getOrDefault("minutes",-1))); return;
+                            }
+                            if ("DELETE".equals(method) && "tasks".equals(parts[0])) {
+                                apiPull.delete(parts[1]); sendJson(ex,200,Map.of("ok",true)); return;
+                            }
+                        }
+                    }
+                }
+            }
+            if (path.startsWith("/api/csv-import/")) {
+                requireAdmin(session);
+                if ("GET".equals(method) && "/api/csv-import/history".equals(path)) {
+                    sendJson(ex, 200, csvImport.history());
+                    return;
+                }
+                if ("POST".equals(method) && "/api/csv-import/preview".equals(path)) {
+                    var query = parseQuery(ex.getRequestURI().getRawQuery());
+                    String format = query.getOrDefault("format", "csv");
+                    String expected = "csv".equals(format) ? "text/csv" : "application/octet-stream";
+                    if (!expected.equalsIgnoreCase(ex.getRequestHeaders().getFirst("Content-Type")))
+                        throw new IllegalArgumentException("上传格式不匹配");
+                    var target = new com.dm8.cdc.platform.service.CsvImportService.Target(
+                            query.get("sink"), query.get("database"), query.get("table"));
+                    try (var csv = ex.getRequestBody()) {
+                        sendJson(ex, 200, csvImport.preview(target, session.username, csv, format, query.get("sheet")));
+                    }
+                    return;
+                }
+                if ("POST".equals(method) && "/api/csv-import/start".equals(path)) {
+                    var input = readJson(ex, com.dm8.cdc.platform.service.CsvImportService.Start.class);
+                    var batch = csvImport.start(input, session.username);
+                    auditResource = "/api/csv-import/" + batch.id();
+                    sendJson(ex, 202, batch);
+                    return;
+                }
+                if ("GET".equals(method) && path.matches("/api/csv-import/[0-9a-f-]{36}/retry")) {
+                    String id = path.substring("/api/csv-import/".length(), path.length() - "/retry".length());
+                    try (var file = csvImport.retryFile(id, session.username)) {
+                        addSecurityHeaders(ex);
+                        ex.getResponseHeaders().set("Cache-Control", "no-store");
+                        ex.getResponseHeaders().set("Content-Type", "application/octet-stream");
+                        ex.getResponseHeaders().set("Content-Disposition", "attachment; filename=retry-" + id + ".csv");
+                        ex.sendResponseHeaders(200, 0);
+                        try (var body = ex.getResponseBody()) { file.transferTo(body); }
+                    }
+                    return;
+                }
+                if ("DELETE".equals(method) && path.matches("/api/csv-import/[0-9a-f-]{36}")) {
+                    csvImport.discard(path.substring("/api/csv-import/".length()), session.username);
+                    sendJson(ex, 200, Map.of("ok", true));
+                    return;
+                }
+            }
             if ("GET".equals(method) && "/api/datasources".equals(path)) {
                 List<Map<String, Object>> safeList = new ArrayList<>();
                 for (PlatformModels.DataSourceConfig ds : store.listDataSources()) {
@@ -547,9 +688,14 @@ public class CdcWebServer {
                         Map<String,Object> runtime;
                         synchronized (taskRunnerService) {
                             var state = taskRunnerService.getRuntimeStatus(id);
-                            runtime = "stop".equals(action[1]) ? taskRunnerService.stopTask(id)
-                                    : TaskRunnerService.isActive(String.valueOf(state.get("status"))) ? state
-                                    : taskRunnerService.queueStart(id);
+                            if ("stop".equals(action[1])) {
+                                store.setTaskDesiredRunning(id, false);
+                                runtime = taskRunnerService.stopTask(id);
+                            } else {
+                                runtime = TaskRunnerService.isActive(String.valueOf(state.get("status"))) ? state
+                                        : taskRunnerService.queueStart(id);
+                                store.setTaskDesiredRunning(id, true);
+                            }
                         }
                         outcomes.add(Map.of("id",id,"status",String.valueOf(runtime.get("status"))));
                     } catch (RuntimeException e) {
@@ -811,6 +957,15 @@ public class CdcWebServer {
                         return;
                     }
                 }
+                if (parts.length == 2 && "flink-diagnostics".equals(parts[1]) && "GET".equals(method)) {
+                    requireTask(taskId);
+                    if (!preflightSlots.tryAcquire()) {
+                        sendJson(ex,429,Map.of("error","诊断查询繁忙，请稍后重试")); return;
+                    }
+                    try { sendJson(ex,200,taskRunnerService.flinkDiagnostics(taskId)); }
+                    finally { preflightSlots.release(); }
+                    return;
+                }
                 if(parts.length==2 && "sync-trends".equals(parts[1]) && "GET".equals(method)) {
                     requireTask(taskId);
                     sendJson(ex,200,syncTrends.history(taskId,System.currentTimeMillis()));return;
@@ -923,6 +1078,7 @@ public class CdcWebServer {
                         if (TaskRunnerService.remoteCluster(task) != null
                                 || task.workerNode != null && !task.workerNode.isBlank()) requireAdmin(session);
                         runtime = taskRunnerService.requestStart(taskId);
+                        store.setTaskDesiredRunning(taskId, true);
                     }
                     sendJson(ex, 200, runtime);
                     return;
@@ -935,6 +1091,7 @@ public class CdcWebServer {
                     return;
                 }
                 if (parts.length == 2 && "stop".equals(parts[1]) && "POST".equals(method)) {
+                    store.setTaskDesiredRunning(taskId, false);
                     sendJson(ex, 200, taskRunnerService.stopTask(taskId));
                     return;
                 }
@@ -947,6 +1104,7 @@ public class CdcWebServer {
                 if (parts.length == 2 && "reset-position".equals(parts[1]) && "POST".equals(method)) {
                     requireAdmin(session);
                     var task = requireTask(taskId);
+                    store.setTaskDesiredRunning(task.id, false);
                     taskRunnerService.discardPosition(task.id);
                     sendJson(ex, 200, enrichTask(task));
                     return;
@@ -1258,6 +1416,8 @@ public class CdcWebServer {
         copy.sinkBatchMaxMiB=tpl.sinkBatchMaxMiB;
         copy.sinkEventMaxMiB=tpl.sinkEventMaxMiB;
         copy.autoCreateTable = tpl.autoCreateTable;
+        copy.autoResumeOnBoot = tpl.autoResumeOnBoot;
+        copy.desiredRunning = false;
         copy.ignoreDropColumn = tpl.ignoreDropColumn;
         copy.cityTagColumn = tpl.cityTagColumn;
         copy.cityTagValue = !newCityVal.isEmpty() ? newCityVal : tpl.cityTagValue;
@@ -1368,6 +1528,11 @@ public class CdcWebServer {
             }
             return buf;
         }
+    }
+
+    private <T> T readApiPullJson(HttpExchange ex, Class<T> type) {
+        try { return readJson(ex, type); }
+        catch (IOException e) { throw new IllegalArgumentException("API 拉取配置 JSON 无效"); }
     }
 
     private <T> T readJson(HttpExchange ex, Class<T> clazz) throws IOException {

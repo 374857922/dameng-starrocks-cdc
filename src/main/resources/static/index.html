@@ -68,6 +68,8 @@
                 <button class="nav-item active" data-tab="dashboard">📊 平台概览</button>
                 <button class="nav-item" data-tab="datasources">🗄️ 数据源与 CDC 体检</button>
                 <button class="nav-item" data-tab="tasks">⚡ 同步任务配置</button>
+                <button class="nav-item hidden" data-tab="csv-import">数据接入</button>
+                <button class="nav-item hidden" data-tab="api-pull">API 拉取</button>
                 <button class="nav-item" data-tab="monitor">📜 实时日志与数据核验</button>
                 <button class="nav-item" data-tab="security">🔐 账号与安全</button>
             </nav>
@@ -246,7 +248,122 @@
                 <div id="tasks-list" class="tasks-list"></div>
             </section>
 
-            <!-- Tab 4: 实时日志与数据核验 -->
+            <!-- 数据接入 -->
+            <section id="tab-csv-import" class="tab-panel hidden">
+                <div class="card">
+                    <div class="card-header"><h3>文件导入</h3></div>
+                    <div class="card-body">
+                        <div class="form-row">
+                            <label>目标数据源<select id="csv-import-sink"></select></label>
+                            <label>目标库或 Schema<select id="csv-import-database"></select></label>
+                            <label>目标表<select id="csv-import-table"></select></label>
+                            <label>导入文件<input type="file" id="csv-import-file" accept=".csv,.xls,.xlsx"></label>
+                            <label id="csv-import-sheet-field" class="hidden">工作表<select id="csv-import-sheet"></select></label>
+                        </div>
+                        <p>支持 UTF-8 CSV（32 MiB）和 Excel XLS/XLSX（8 MiB）。首行为表头。Excel 空单元格和 CSV 的 <code>\N</code> 写入 NULL。</p>
+                        <button class="btn btn-outline" id="csv-import-preview" data-action="csv-preview" disabled>预览文件</button>
+                        <p id="csv-import-status" role="status"></p>
+                        <section class="config-panel hidden" id="csv-import-mapping-panel">
+                            <h4>字段映射和前 5 条记录</h4>
+                            <label>写入模式<select id="csv-import-mode">
+                                <option value="INSERT">插入</option>
+                                <option value="UPSERT">按物理主键新增或更新</option>
+                            </select></label>
+                            <div id="csv-import-mapping"></div>
+                            <div class="modal-footer">
+                                <button class="btn btn-outline" data-action="csv-discard">取消预览</button>
+                                <button class="btn btn-primary" id="csv-import-start" data-action="csv-start">确认导入</button>
+                            </div>
+                        </section>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-header">
+                        <h3>导入历史</h3>
+                        <button class="btn btn-outline btn-sm" data-action="csv-history">刷新</button>
+                    </div>
+                    <div class="card-body" id="csv-import-history" aria-live="polite"></div>
+                </div>
+            </section>
+
+            <section id="tab-api-pull" class="tab-panel hidden">
+                <div class="card">
+                    <div class="card-header"><h3>全局运行设置</h3></div>
+                    <div class="card-body">
+                        <div class="form-row">
+                            <label>运行池大小（1–8）<input id="api-pull-pool-size" type="number" min="1" max="8" value="2"></label>
+                            <label>最大同时执行数<input id="api-pull-concurrency" type="number" min="1" max="8" value="2"></label>
+                            <button class="btn btn-primary" id="api-pull-save-limits" data-action="api-pull-limits" disabled>保存全局设置</button>
+                        </div>
+                        <p id="api-pull-pool-status" role="status"></p>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-header">
+                        <h3 id="api-pull-editor-title">配置拉取任务</h3>
+                        <label class="btn btn-outline">导入任务模板<input id="api-pull-import" type="file" accept=".json,application/json" hidden></label>
+                        <button class="btn btn-outline" data-action="api-pull-new">新建配置</button>
+                    </div>
+                    <div class="card-body">
+                        <div class="form-row">
+                            <label>任务名称<input id="api-pull-name" maxlength="100"></label>
+                            <label>接口 URL<input id="api-pull-url" type="url" placeholder="https://api.example.com/orders"></label>
+                            <label>请求方法<select id="api-pull-method"><option>GET</option><option>POST</option></select></label>
+                            <label>记录数组路径<input id="api-pull-records" placeholder="/data/items，根数组留空"></label>
+                        </div>
+                        <div class="form-row">
+                            <label>认证<select id="api-pull-auth"><option value="NONE">无认证</option><option value="BASIC">Basic</option><option value="BEARER">Bearer / JWT</option><option value="HEADER">自定义 Header</option><option value="OAUTH">OAuth 客户端凭据</option></select></label>
+                            <label id="api-pull-user-field" class="hidden">用户名 / 客户端 ID<input id="api-pull-user" autocomplete="off"></label>
+                            <label id="api-pull-secret-field" class="hidden">密码 / Token / 客户端密钥<input id="api-pull-secret" type="password" autocomplete="new-password"></label>
+                            <label id="api-pull-token-url-field" class="hidden">令牌端点<input id="api-pull-token-url" type="url"></label>
+                            <label id="api-pull-scope-field" class="hidden">Scope<input id="api-pull-scope"></label>
+                        </div>
+                        <div class="form-row">
+                            <label>额外 Header（JSON 对象）<textarea id="api-pull-headers" rows="2" placeholder='{"X-API-Key":"…"}'></textarea></label>
+                            <label id="api-pull-body-field" class="hidden">查询请求体（JSON）<textarea id="api-pull-body" rows="2"></textarea></label>
+                        </div>
+                        <div class="form-row">
+                            <label>分页<select id="api-pull-pagination"><option value="SINGLE">单页</option><option value="PAGE">页码（从 1 开始）</option><option value="CURSOR">游标</option></select></label>
+                            <label id="api-pull-param-field" class="hidden">分页查询参数<input id="api-pull-param" placeholder="page 或 cursor"></label>
+                            <label id="api-pull-cursor-field" class="hidden">下一游标路径<input id="api-pull-cursor" placeholder="/data/nextCursor"></label>
+                        </div>
+                        <div class="form-row">
+                            <label class="inline-check"><input id="api-pull-incremental" type="checkbox">按更新时间增量拉取</label>
+                        </div>
+                        <div class="form-row hidden" id="api-pull-incremental-field">
+                            <label>记录时间路径<input id="api-pull-time-path" placeholder="/updated_at"></label>
+                            <label>起点查询参数<input id="api-pull-from-param" placeholder="updated_from"></label>
+                            <label>终点查询参数<input id="api-pull-to-param" placeholder="updated_to"></label>
+                            <label>初次起点<input id="api-pull-initial-from" type="datetime-local" step="1"></label>
+                            <label>回看分钟数<input id="api-pull-lookback" type="number" min="0" max="10080" value="10"></label>
+                        </div>
+                        <button class="btn btn-outline" data-action="api-pull-preview">测试并识别字段</button>
+                        <p id="api-pull-status" role="status"></p>
+                        <section class="config-panel hidden" id="api-pull-mapping">
+                            <h4>字段映射与目标表</h4>
+                            <div class="form-row">
+                                <label>目标数据源<select id="api-pull-sink"></select></label>
+                                <label>目标库或 Schema<select id="api-pull-schema"></select></label>
+                                <label>目标表<input id="api-pull-table" list="api-pull-table-list"><datalist id="api-pull-table-list"></datalist></label>
+                                <label>执行间隔（分钟，0 为手动）<input id="api-pull-interval" type="number" min="0" max="1440" value="0"></label>
+                            </div>
+                            <div id="api-pull-fields"></div>
+                            <pre id="api-pull-ddl-output" class="hidden"></pre>
+                            <div class="modal-footer">
+                                <button class="btn btn-outline" data-action="api-pull-ddl">预览建表 SQL</button>
+                                <button class="btn btn-outline" data-action="api-pull-create">创建目标表</button>
+                                <button class="btn btn-primary" data-action="api-pull-save">保存任务</button>
+                            </div>
+                        </section>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-header"><h3>拉取任务与运行历史</h3><button class="btn btn-outline" data-action="api-pull-refresh">刷新</button></div>
+                    <div class="card-body" id="api-pull-tasks"></div>
+                </div>
+            </section>
+
+            <!-- 实时日志与数据核验 -->
             <section id="tab-monitor" class="tab-panel hidden">
                 <div class="two-col">
                     <div class="card">
@@ -612,6 +729,7 @@
                         DROP COLUMN（防单源删列影响汇聚表）</label>
                     <label class="inline-check hidden" data-task-scope="text"><input type="checkbox" id="task-truncate-starrocks-text"> 达梦或金仓 → StarRocks：截断超过 1 MiB 的非主键文本（目标正文会缩短）</label>
                     <label class="inline-check hidden" data-task-scope="jdbc"><input type="checkbox" id="task-auto-create-table" checked> JDBC 目标自动建表（目标库已预建分区表建议取消）</label>
+                    <label class="inline-check"><input type="checkbox" id="task-auto-resume"> 开机/服务重启自动恢复运行中任务（优先从最近检查点断点续传）</label>
                     <label class="inline-check"><input type="checkbox" id="task-lower-case" checked> 目标表名自动转为小写</label>
                 </div>
                 </details>
@@ -761,6 +879,56 @@
                 <button class="btn btn-outline" data-action="disable-table-sla">取消该表 SLA</button>
                 <button class="btn btn-primary" data-action="save-table-sla">保存 SLA</button>
             </div>
+        </div>
+    </div>
+
+    <div id="flink-diagnostics-modal" class="modal hidden">
+        <div class="modal-box modal-xl">
+            <div class="modal-header">
+                <h3 id="flink-diagnostics-title">Flink 运行诊断</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="flink-diagnostics-modal" aria-label="关闭">×</button>
+            </div>
+            <p id="flink-diagnostics-status" role="status"></p>
+            <section class="config-panel">
+                <h4>算子吞吐与反压</h4>
+                <p>输入和输出为算子事件速率。反压、空闲和忙碌显示各算子子任务中的最大值，可能来自不同子任务。</p>
+                <div id="flink-operators"></div>
+            </section>
+            <section class="config-panel">
+                <h4>检查点与恢复</h4>
+                <p id="flink-recovery"></p>
+                <div id="flink-checkpoints"></div>
+            </section>
+            <div class="modal-footer">
+                <button class="btn btn-outline" data-action="diagnostics-trends">探针与趋势</button>
+                <button class="btn btn-outline" data-action="refresh-flink-diagnostics">刷新</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="api-pull-action-modal" class="modal hidden">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3 id="api-pull-action-title"></h3>
+                <button class="close-btn" data-action="close-modal" data-modal="api-pull-action-modal" aria-label="关闭">×</button>
+            </div>
+            <section id="api-pull-action-credentials" class="hidden">
+                <div class="form-row">
+                    <label>新用户名 / 客户端 ID<input id="api-pull-rotate-user" autocomplete="off"></label>
+                    <label>新密码 / Token<input id="api-pull-rotate-secret" type="password" autocomplete="new-password"></label>
+                </div>
+                <label>替换 Header（JSON 对象）<textarea id="api-pull-rotate-headers" rows="3"></textarea></label>
+                <p>留空保留已有凭据。填写 Header 时会替换整组 Header。</p>
+            </section>
+            <section id="api-pull-action-range" class="hidden">
+                <div class="form-row">
+                    <label>开始时间<input id="api-pull-backfill-from" type="datetime-local" step="1"></label>
+                    <label>结束时间<input id="api-pull-backfill-to" type="datetime-local" step="1"></label>
+                </div>
+                <p>按浏览器本地时区输入，范围包含起点、排除终点。</p>
+            </section>
+            <p id="api-pull-action-status" role="status"></p>
+            <div class="modal-footer"><button class="btn btn-primary" id="api-pull-action-submit" data-action="api-pull-confirm">确认</button></div>
         </div>
     </div>
 

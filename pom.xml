@@ -32,6 +32,8 @@
         <db2.jcc.version>11.5.9.0</db2.jcc.version>
         <hadoop.version>3.3.6</hadoop.version>
         <jackson.version>2.17.2</jackson.version>
+        <excel.commons-io.version>2.22.0</excel.commons-io.version>
+        <excel.commons-compress.version>1.28.0</excel.commons-compress.version>
     </properties>
 
     <dependencies>
@@ -44,6 +46,27 @@
             <groupId>org.apache.flink</groupId>
             <artifactId>flink-core</artifactId>
             <version>${flink.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-csv</artifactId>
+            <!-- Keep CSV independent of the Commons IO versions bundled in connector JARs. -->
+            <version>1.10.0</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.poi</groupId>
+            <artifactId>poi-ooxml</artifactId>
+            <version>6.0.0</version>
+        </dependency>
+        <dependency>
+            <groupId>commons-io</groupId>
+            <artifactId>commons-io</artifactId>
+            <version>${excel.commons-io.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-compress</artifactId>
+            <version>${excel.commons-compress.version}</version>
         </dependency>
         <!-- Apache Flink CDC 3.7.0 Core & Pipeline Engine -->
         <dependency>
@@ -611,6 +634,19 @@
                 </executions>
             </plugin>
 
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-jar-plugin</artifactId>
+                <version>3.5.1</version>
+                <configuration>
+                    <archive>
+                        <manifestEntries>
+                            <!-- POI needs these APIs before older copies embedded in connector jars. -->
+                            <Class-Path>runtime-libs/commons-io-${excel.commons-io.version}.jar runtime-libs/commons-compress-${excel.commons-compress.version}.jar</Class-Path>
+                        </manifestEntries>
+                    </archive>
+                </configuration>
+            </plugin>
             <!-- Build connector-only fat jar for dropping into official flink-cdc-3.7.0/lib/ -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

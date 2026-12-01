@@ -99,6 +99,8 @@ function showApp() {
     document.getElementById('app-view').classList.remove('hidden');
     document.getElementById('current-user-label').textContent = state.user.displayName || state.user.username;
     document.getElementById('current-role-badge').textContent = state.user.role;
+    document.querySelector('[data-tab="api-pull"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
+    document.querySelector('[data-tab="csv-import"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('admin-operations-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('user-mgmt-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
     refreshAll();
@@ -120,6 +122,20 @@ function logoutLocal() {
     state.token = '';
     state.user = null;
     selectedTaskIds.clear();
+    discardCsvPreview(false);
+    clearTimeout(state.csvHistoryTimer);
+    state.csvHistoryRequest = null;
+    state.csvTargetsRequest = null;
+    state.csvHistory = [];
+    csvField('history').replaceChildren();
+    csvField('file').value = '';
+    resetImportSheets();
+    updateCsvPreviewButton();
+    clearApiPullForm(true);
+    if (!document.getElementById('tab-csv-import').classList.contains('hidden')
+            || !document.getElementById('tab-api-pull').classList.contains('hidden')) {
+        document.querySelector('[data-tab="dashboard"]').click();
+    }
     localStorage.removeItem('cdc_token');
     showLogin();
 }
@@ -161,7 +177,9 @@ const tabTitles = {
     datasources: '数据源与 CDC/Binlog 体检',
     tasks: '动态选表与同步任务配置',
     monitor: '实时日志与目标数据核验',
-    security: '账号与安全管理'
+    security: '账号与安全管理',
+    'csv-import': '数据接入',
+    'api-pull': 'API 拉取'
 };
 
 document.querySelectorAll('.nav-item').forEach(btn => {
@@ -177,6 +195,10 @@ document.querySelectorAll('.nav-item').forEach(btn => {
             populateVerifySinks();
         } else if (tab === 'security') {
             loadUsers();
+        } else if (tab === 'csv-import') {
+            openCsvImport();
+        } else if (tab === 'api-pull') {
+            openApiPull();
         }
     });
 });
@@ -1156,6 +1178,7 @@ function taskCardMarkup(t) {
                             ${canSplit ? `<button class="btn btn-outline btn-sm" data-action="open-task-groups" data-id="${esc(t.id)}">按表分组</button>` : ''}
                             ${['postgres','postgresql','kingbase'].includes(sourceType)
                                 ? `<button class="btn btn-outline btn-sm" data-action="open-task-wal" data-id="${esc(t.id)}">复制槽与 WAL</button>` : ''}
+                            <button class="btn btn-outline btn-sm" data-action="flink-diagnostics" data-id="${esc(t.id)}">Flink 运行诊断</button>
                             <button class="btn btn-outline btn-sm" data-action="launch-inspection" data-id="${esc(t.id)}">上线体检</button>
                             ${!running ? `<button class="btn btn-outline btn-sm" data-action="preflight-task" data-id="${esc(t.id)}">启动预检</button>` : ''}
                             <button class="btn btn-outline btn-sm" data-action="clone-task" data-id="${esc(t.id)}">📋 克隆</button>
@@ -1312,6 +1335,7 @@ async function openTaskModal(taskId) {
     document.getElementById('task-schema-evolve').checked = existing ? !!existing.schemaChangeEnabled : true;
     document.getElementById('task-ignore-drop-col').checked = existing ? existing.ignoreDropColumn !== false : true;
     document.getElementById('task-auto-create-table').checked = existing ? existing.autoCreateTable !== false : true;
+    document.getElementById('task-auto-resume').checked = existing ? !!existing.autoResumeOnBoot : false;
     document.getElementById('task-lower-case').checked = existing ? existing.lowerCaseTableName !== false : true;
     updateTaskParameterVisibility();
     refreshMappingTables();
@@ -1533,6 +1557,7 @@ function collectTaskForm() {
         sinkBatchMaxMiB: Number(document.getElementById('task-sink-batch-mib').value),
         sinkEventMaxMiB: Number(document.getElementById('task-sink-event-mib').value),
         autoCreateTable: document.getElementById('task-auto-create-table').checked,
+        autoResumeOnBoot: document.getElementById('task-auto-resume').checked,
         ignoreDropColumn: document.getElementById('task-ignore-drop-col').checked,
         replicationNum: parseInt(document.getElementById('task-replica').value, 10) || 1,
         starRocksBuckets: Number(document.getElementById('task-starrocks-buckets').value),
@@ -1701,6 +1726,87 @@ function renderTrendChart(view) {
     }
     document.getElementById('task-trends-values').innerHTML=measured.slice(-20).reverse().map(point=>
         `<p>${esc(diagnosticTime(point.observedAt))} · ${esc(point[metric])}</p>`).join('');
+}
+
+async function openFlinkDiagnostics(id) {
+    const view = {id};
+    state.flinkDiagnostics = view;
+    const task = state.tasks.find(item => item.id === id);
+    document.getElementById('flink-diagnostics-title').textContent = 'Flink 运行诊断 · ' + (task?.name || id);
+    document.getElementById('flink-diagnostics-modal').classList.remove('hidden');
+    const status = document.getElementById('flink-diagnostics-status');
+    const operators = document.getElementById('flink-operators');
+    const recovery = document.getElementById('flink-recovery');
+    const checkpoints = document.getElementById('flink-checkpoints');
+    status.textContent = '正在读取…';
+    [operators, recovery, checkpoints].forEach(element => element.replaceChildren());
+    let data;
+    try {
+        data = await api('/api/tasks/' + encodeURIComponent(id) + '/flink-diagnostics');
+    } catch (error) {
+        if (state.flinkDiagnostics === view) status.textContent = error.message;
+        return;
+    }
+    if (state.flinkDiagnostics !== view) return;
+
+    const modes = {EMBEDDED: '内置 Flink', REMOTE: '远程 Flink', WORKER: 'Worker'};
+    status.textContent = [modes[data.mode], data.jobId, diagnosticTime(data.observedAt)].filter(Boolean).join(' · ');
+    const lines = [];
+    if (data.restoredCheckpointId != null) {
+        lines.push('本次从 #' + data.restoredCheckpointId + ' 恢复');
+    }
+    if (!data.positionManaged) {
+        lines.push(data.mode === 'WORKER' ? '等待 Worker 分配后检查恢复位点' : '恢复由远程 Flink 集群管理');
+    } else if (data.positionError) {
+        lines.push(data.positionError);
+    } else if (data.positionResetPending) {
+        lines.push('已有检查点与当前任务配置不兼容');
+    } else if (data.resumeCheckpointId != null) {
+        lines.push((data.mode === 'WORKER' ? 'Worker 执行配置的恢复候选 #' : '当前配置的恢复候选 #') +
+            data.resumeCheckpointId + ' · ' + diagnosticTime(data.resumeCheckpointTime));
+    } else {
+        lines.push('当前没有可用的恢复候选');
+    }
+    recovery.textContent = lines.join('。');
+    const live = data.live || {};
+    const number = value => value == null ? '未采集' : Number(value).toLocaleString('zh-CN', {maximumFractionDigits: 1});
+    const table = (headers, rows) => '<div class="table-wrap"><table><thead><tr>' +
+        headers.map(header => '<th scope="col">' + esc(header) + '</th>').join('') +
+        '</tr></thead><tbody>' + rows.map(row => '<tr>' +
+            row.map(value => '<td>' + esc(value) + '</td>').join('') + '</tr>').join('') + '</tbody></table></div>';
+    if (live.operatorsAvailable && live.operators.length) {
+        operators.innerHTML = table(['算子', '并行度', '输入/秒', '输出/秒', '最大反压 ms/s', '最大空闲 ms/s', '最大忙碌 ms/s'],
+            live.operators.map(row => [row.name, row.parallelism, number(row.inPerSecond), number(row.outPerSecond),
+                number(row.maxBackpressuredMs), number(row.maxIdleMs), number(row.maxBusyMs)]));
+        const mostPressured = live.operators.reduce((highest, row) =>
+            (row.maxBackpressuredMs ?? 0) > (highest?.maxBackpressuredMs ?? 0) ? row : highest, null);
+        if (mostPressured?.maxBackpressuredMs >= 500) {
+            const note = document.createElement('p');
+            note.textContent = mostPressured.name + ' 反压较高（' + number(mostPressured.maxBackpressuredMs) +
+                ' ms/s）。可结合下游吞吐和目标提交时间排查。';
+            operators.append(note);
+        }
+        if (live.operatorsTruncated) operators.append('仅显示前 16 个算子。');
+    } else {
+        operators.textContent = live.operatorsAvailable ? '当前作业暂无算子记录。' : '当前没有实时算子数据。';
+    }
+    const checkpointStates = {COMPLETED: '完成', FAILED: '失败', IN_PROGRESS: '进行中'};
+    const failureReasons = {
+        CHECKPOINT_EXPIRED: '检查点超时', CHECKPOINT_SUBSUMED: '被较新的检查点取代',
+        NOT_ALL_REQUIRED_TASKS_RUNNING: '部分子任务未运行', IO_EXCEPTION: '存储 I/O 异常',
+        CHECKPOINT_DECLINED: '子任务拒绝检查点', TASK_FAILURE: '子任务失败',
+        CHECKPOINT_ASYNC_EXCEPTION: '异步保存状态失败', FINALIZE_CHECKPOINT_FAILURE: '提交检查点失败',
+        OTHER: '查看 Flink 日志'
+    };
+    if (live.checkpointsAvailable && live.checkpoints.length) {
+        checkpoints.innerHTML = table(['编号', '状态', '触发时间', '耗时 ms', '已确认/总子任务', '失败原因'],
+            live.checkpoints.map(row => ['#' + row.id, checkpointStates[row.status], diagnosticTime(row.triggeredAt),
+                row.durationMs == null ? '—' : number(row.durationMs), row.total == null || row.acknowledged == null
+                    ? '—' : row.acknowledged + '/' + row.total,
+                failureReasons[row.failureReason] || row.failureReason || '—']));
+    } else {
+        checkpoints.textContent = live.checkpointsAvailable ? '当前作业暂无检查点记录。' : '当前没有实时检查点历史。';
+    }
 }
 
 async function openTaskTrends(id,settings=true) {
@@ -2350,6 +2456,633 @@ async function loadGlobalLogs() {
         box.textContent = (res.logs && res.logs.length) ? res.logs.join('\n') : '暂无引擎日志，启动任意同步任务后将实时输出...';
         box.scrollTop = box.scrollHeight;
     } catch { }
+}
+
+const pullField = name => document.getElementById('api-pull-' + name);
+const pullEndpoint = '/api/api-pull/';
+const pullTypes = ['BIGINT', 'DECIMAL', 'BOOLEAN', 'TEXT', 'DATE', 'DATETIME', 'JSON'];
+
+function clearApiPullForm(clearAll = false) {
+    state.apiPullPreview = null;
+    state.apiPullTargets = null;
+    if (clearAll) {
+        state.apiPullList = null;
+        state.apiPullPoolRequest = null;
+        state.apiPullTasks = [];
+        clearTimeout(state.apiPullTimer);
+        pullField('tasks').replaceChildren();
+        pullField('pool-status').replaceChildren();
+        pullField('save-limits').disabled = true;
+    }
+    state.apiPullEditing = null;
+    state.apiPullForm = null;
+    state.apiPullActions = null;
+    state.apiPullKnownFields = null;
+    state.apiPullPriorKeys = [];
+    pullField('editor-title').textContent = '配置拉取任务';
+    for (const name of ['name','url','records','user','secret','token-url','scope','headers','body','param','cursor','table',
+        'time-path','from-param','to-param','initial-from']) {
+        pullField(name).value = '';
+    }
+    for (const name of ['fields','ddl-output','status']) pullField(name).replaceChildren();
+    pullField('url').placeholder = 'https://api.example.com/orders';
+    pullField('token-url').placeholder = '';
+    pullField('interval').value = '0';
+    pullField('incremental').checked = false;
+    pullField('lookback').value = '10';
+    pullField('auth').value = 'NONE';
+    pullField('method').value = 'GET';
+    pullField('pagination').value = 'SINGLE';
+    pullField('mapping').classList.add('hidden');
+    pullField('ddl-output').classList.add('hidden');
+    pullField('action-modal').classList.add('hidden');
+    for (const name of ['rotate-user','rotate-secret','rotate-headers']) pullField(name).value = '';
+    updateApiPullVisibility();
+}
+
+function updateApiPullVisibility() {
+    const auth = pullField('auth').value;
+    const pages = pullField('pagination').value;
+    for (const [control, show] of Object.entries({
+        user: ['BASIC','OAUTH'].includes(auth), secret: ['BASIC','BEARER','OAUTH'].includes(auth),
+        'token-url': auth === 'OAUTH', scope: auth === 'OAUTH', body: pullField('method').value === 'POST',
+        param: pages !== 'SINGLE', cursor: pages === 'CURSOR', incremental: pullField('incremental').checked
+    })) pullField(control + '-field').classList.toggle('hidden', !show);
+}
+
+function pullSource() {
+    const value = name => pullField(name).value;
+    const headers = pullHeaders(value('headers'));
+    if (value('method') === 'POST' && value('body').trim()) JSON.parse(value('body'));
+    return {url:value('url').trim(), method:value('method'), records:value('records').trim(), auth:value('auth'), headers,
+        username:value('user'), secret:value('secret'), tokenUrl:value('token-url').trim(), scope:value('scope'),
+        body:value('body').trim() ? value('body') : null, pagination:value('pagination'), parameter:value('param').trim(), nextCursor:value('cursor').trim()};
+}
+
+function pullHeaders(text) {
+    if (!text.trim()) return null;
+    const headers = JSON.parse(text);
+    if (!headers || Array.isArray(headers) || typeof headers !== 'object' || Object.values(headers).some(v => typeof v !== 'string'))
+        throw new Error('Header 必须是键和值均为字符串的 JSON 对象');
+    return headers;
+}
+
+function pullInstant(value) {
+    if (!value || !Number.isFinite(new Date(value).getTime())) throw new Error('请选择有效日期和时间');
+    return new Date(value).toISOString();
+}
+
+function pullLocalTime(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0,19);
+}
+
+function pullIncremental() {
+    if (!pullField('incremental').checked) return null;
+    return {timePath:pullField('time-path').value.trim(), fromParameter:pullField('from-param').value.trim(),
+        toParameter:pullField('to-param').value.trim(), initialFrom:pullInstant(pullField('initial-from').value),
+        lookbackMinutes:Number(pullField('lookback').value)};
+}
+
+function pullTarget() {
+    const fields = [];
+    const keys = [];
+    for (const row of pullField('fields').querySelectorAll('tr[data-path]')) {
+        if (!row.querySelector('.pull-use').checked) continue;
+        const column = row.querySelector('.pull-column').value.trim();
+        fields.push({path:row.dataset.path, column, kind:row.querySelector('.pull-type').value,
+            nullable:row.querySelector('.pull-null').checked});
+        if (row.querySelector('.pull-key').checked) keys.push(column);
+    }
+    const prior = state.apiPullPriorKeys || [];
+    const orderedKeys = [...prior.filter(key=>keys.includes(key)), ...keys.filter(key=>!prior.includes(key))];
+    return {sourceId:pullField('sink').value, namespace:pullField('schema').value, table:pullField('table').value.trim(), fields, keys:orderedKeys};
+}
+
+function pullPost(path, body) {
+    return api(pullEndpoint + path, {method:'POST', body:JSON.stringify(body)});
+}
+
+function openApiPull() {
+    updateApiPullVisibility();
+    const sink = pullField('sink');
+    const previous = sink.value;
+    const options = state.dataSources.filter(ds => ['mysql','postgres','postgresql','starrocks','dameng','kingbase','sqlserver'].includes(ds.type));
+    sink.replaceChildren(new Option('请选择目标数据源',''), ...options.map(ds=>new Option(ds.name,ds.id)));
+    if (options.some(ds=>ds.id===previous)) sink.value=previous;
+    if (sink.value !== previous) loadPullNamespaces();
+    loadApiPullPool(true);
+    loadApiPullTasks();
+}
+
+async function loadPullNamespaces() {
+    const request = {};
+    state.apiPullTargets = request;
+    const select = pullField('schema');
+    select.replaceChildren(new Option('请选择目标库或 Schema',''));
+    pullField('table-list').replaceChildren();
+    pullField('table').value = '';
+    if (!pullField('sink').value) return;
+    try {
+        const data = await api('/api/datasources/' + encodeURIComponent(pullField('sink').value) + '/databases');
+        if (state.apiPullTargets === request) select.append(...data.databases.map(name=>new Option(name,name)));
+    } catch (error) { if (state.apiPullTargets === request) showToast(error.message); }
+}
+
+async function loadPullTables() {
+    const request = {};
+    state.apiPullTargets = request;
+    pullField('table-list').replaceChildren();
+    pullField('table').value = '';
+    const namespace = pullField('schema').value;
+    if (!namespace) return;
+    try {
+        const data = await api('/api/datasources/' + encodeURIComponent(pullField('sink').value) +
+            '/preview-tables?database=' + encodeURIComponent(namespace));
+        if (state.apiPullTargets === request) pullField('table-list').append(...data.map(name=>new Option(name,name)));
+    } catch (error) { if (state.apiPullTargets === request) showToast(error.message); }
+}
+
+function renderApiPullFields(fields, sample = [], suggested = [], previous = null) {
+    const options = kind => '<option value="">待确认</option>' + pullTypes.map(t =>
+        '<option' + (t===kind ? ' selected' : '') + '>' + t + '</option>').join('');
+    const existing = new Map((previous?.fields || []).map(field=>[field.path,field]));
+    const keys = previous?.keys || [];
+    pullField('fields').innerHTML = '<div class="table-wrap"><table><thead><tr><th>使用</th><th>响应字段</th><th>目标列</th>' +
+        '<th>类型</th><th>可空</th><th>主键</th><th>样本</th></tr></thead><tbody>' + fields.map(f => {
+        const column = existing.get(f.path) || f;
+        return '<tr data-path="' + esc(f.path) + '"><td><input aria-label="使用字段" type="checkbox" class="pull-use"' +
+            (!previous || existing.has(f.path) ? ' checked' : '') + '></td><td>' +
+            esc(f.path) + '</td><td><input aria-label="目标列" class="pull-column" value="' + esc(column.column) +
+            '"></td><td><select aria-label="字段类型" class="pull-type">' + options(column.kind) +
+            '</select></td><td><input aria-label="允许空值" type="checkbox" class="pull-null"' + (column.nullable ? ' checked' : '') +
+            '></td><td><input aria-label="设为主键" type="checkbox" class="pull-key"' + (keys.includes(column.column) ? ' checked' : '') +
+            '>' + (suggested.includes(f.column) ? ' 候选' : '') + '</td><td>' +
+            sample.map(row => esc(row[f.path] ?? 'NULL')).join('<br>') + '</td></tr>';
+    }).join('') + '</tbody></table></div>';
+    pullField('ddl-output').classList.add('hidden');
+    pullField('mapping').classList.toggle('hidden', !fields.length);
+}
+
+async function previewApiPull() {
+    const source = pullSource();
+    const incremental = pullIncremental();
+    const previous = pullField('fields').querySelector('tr[data-path]') ? pullTarget() : null;
+    const request = {};
+    state.apiPullPreview = request;
+    pullField('status').textContent = '正在请求样本…';
+    try {
+        const id = state.apiPullEditing;
+        const data = await pullPost('inspect' + (id ? '/' + encodeURIComponent(id) : ''), {source,incremental});
+        if (state.apiPullPreview !== request) return;
+        pullField('status').textContent = '本页识别 ' + data.count + ' 条记录，已显示前 5 条。请确认字段类型与主键。';
+        if (!data.fields.length) return;
+        const paths = new Set(data.fields.map(field=>field.path));
+        state.apiPullKnownFields = [...new Set([...(state.apiPullKnownFields || []), ...paths])].slice(0,64);
+        const fields = [...data.fields, ...(previous?.fields || []).filter(field=>!paths.has(field.path))];
+        renderApiPullFields(fields,data.sample,data.suggestedKeys,previous);
+    } catch (error) {
+        if (state.apiPullPreview === request) pullField('status').textContent = error.message;
+    }
+}
+
+async function applyApiPullConfig(input, id = null) {
+    clearApiPullForm();
+    state.apiPullEditing = id;
+    const form = {};
+    state.apiPullForm = form;
+    state.apiPullKnownFields = input.knownFields;
+    pullField('editor-title').textContent = id ? '编辑拉取任务' : '导入模板 · 新建任务';
+    const source = input.source;
+    const mapping = {'name':input.name,url:source.url,method:source.method,records:source.records,
+        auth:source.auth,'token-url':source.tokenUrl,scope:source.scope,pagination:source.pagination,
+        param:source.parameter,cursor:source.nextCursor,interval:input.intervalMinutes};
+    for (const [name,value] of Object.entries(mapping)) pullField(name).value = value ?? '';
+    if (id) {
+        pullField('url').placeholder = '留空保留已配置 URL';
+        pullField('token-url').placeholder = '留空保留已配置令牌 URL';
+    }
+    if (input.incremental) {
+        const mode = input.incremental;
+        pullField('incremental').checked = true;
+        pullField('time-path').value = mode.timePath;
+        pullField('from-param').value = mode.fromParameter;
+        pullField('to-param').value = mode.toParameter;
+        pullField('initial-from').value = pullLocalTime(mode.initialFrom);
+        pullField('lookback').value = mode.lookbackMinutes;
+    }
+    updateApiPullVisibility();
+    const target = input.target;
+    state.apiPullPriorKeys = target.keys || [];
+    pullField('sink').value = target.sourceId || '';
+    await loadPullNamespaces();
+    if (state.apiPullForm !== form) return;
+    pullField('schema').value = target.namespace || '';
+    pullField('table').value = target.table || '';
+    renderApiPullFields(target.fields,[],[],target);
+    pullField('status').textContent = id ? '凭据与请求体留空时保留原配置。' : '请补齐接口地址、凭据、查询参数和目标库后保存。';
+    pullField('editor-title').scrollIntoView({block:'start'});
+}
+
+async function importApiPullTemplate() {
+    const file = pullField('import').files[0];
+    pullField('import').value = '';
+    if (!file) return;
+    if (file.size > 256 * 1024) throw new Error('模板不能超过 256 KiB');
+    const template = JSON.parse(await file.text());
+    if (template.version !== 1 || !template.task?.source || !Array.isArray(template.task?.target?.fields))
+        throw new Error('文件不是有效的 API 拉取模板');
+    const input = template.task;
+    await applyApiPullConfig({...input, intervalMinutes:0,
+        target:{...input.target,sourceId:null,namespace:null}});
+}
+
+async function apiPullDdl(create) {
+    const target = pullTarget();
+    const result = await pullPost('ddl', target);
+    pullField('ddl-output').textContent = result.sql;
+    pullField('ddl-output').classList.remove('hidden');
+    if (!create || !window.confirm('在所选目标库创建 ' + target.table + '？')) return;
+    await pullPost('create-table',target);
+    showToast('目标表已创建或已存在');
+}
+
+async function saveApiPull() {
+    const input = {name:pullField('name').value, source:pullSource(), target:pullTarget(),
+        intervalMinutes:Number(pullField('interval').value), incremental:pullIncremental(),
+        knownFields:state.apiPullKnownFields};
+    const id = state.apiPullEditing;
+    if (id) {
+        const update = resetProgress => api(pullEndpoint + 'tasks/' + encodeURIComponent(id),
+            {method:'PUT',body:JSON.stringify({task:input,resetProgress})});
+        try { await update(false); }
+        catch (error) {
+            if (!error.message.includes('确认重置当前拉取进度') || !window.confirm(error.message + '。继续？')) throw error;
+            await update(true);
+        }
+    } else await pullPost('tasks',input);
+    clearApiPullForm();
+    pullField('status').textContent = '任务已保存';
+    loadApiPullTasks();
+}
+
+function renderApiPullPool(data, populate) {
+    pullField('pool-status').textContent = '运行中 ' + data.running + ' / ' + data.limits.maxConcurrent +
+        ' · 排队 ' + data.queued + ' / ' + data.queueCapacity;
+    if (populate) {
+        pullField('pool-size').value = data.limits.poolSize;
+        pullField('concurrency').value = data.limits.maxConcurrent;
+        pullField('save-limits').disabled = false;
+    }
+}
+
+async function loadApiPullPool(populate = false) {
+    const request = {};
+    state.apiPullPoolRequest = request;
+    try {
+        const data = await api(pullEndpoint + 'settings');
+        if (state.apiPullPoolRequest === request) renderApiPullPool(data, populate);
+    } catch (error) {
+        if (state.apiPullPoolRequest === request) pullField('pool-status').textContent = error.message;
+    }
+}
+
+async function saveApiPullPool() {
+    const button = pullField('save-limits');
+    if (button.disabled) return;
+    const request = {};
+    state.apiPullPoolRequest = request;
+    button.disabled = true;
+    try {
+        const data = await api(pullEndpoint + 'settings', {method:'PUT', body:JSON.stringify({
+            poolSize:Number(pullField('pool-size').value), maxConcurrent:Number(pullField('concurrency').value)
+        })});
+        if (state.apiPullPoolRequest === request) {
+            renderApiPullPool(data, true);
+            showToast('全局运行设置已保存');
+            loadApiPullTasks();
+        }
+    } finally {
+        if (state.apiPullPoolRequest === request) button.disabled = false;
+    }
+}
+
+async function loadApiPullTasks() {
+    clearTimeout(state.apiPullTimer);
+    const request = {};
+    state.apiPullList = request;
+    try {
+        const tasks = await api(pullEndpoint + 'tasks');
+        if (state.apiPullList !== request) return;
+        if (!pullField('save-limits').disabled) loadApiPullPool();
+        state.apiPullTasks = tasks;
+        const labels = {COMPLETED:'完成',FAILED:'失败',LIMIT:'待续领',UNCONFIRMED:'提交待核实',
+            AUTH_FAILED:'认证失败',RATE_LIMITED:'等待限流恢复'};
+        const button = (task, action, label, disabled = false) => '<button class="btn btn-outline btn-sm" ' +
+            (disabled ? 'disabled ' : '') + 'data-action="api-pull-' + action + '" data-id="' + esc(task.id) + '">' + label + '</button>';
+        pullField('tasks').innerHTML = tasks.map(t => {
+            const busy = t.running || t.queuePosition > 0;
+            const futureRetry = t.retryAt > Date.now();
+            const blocked = futureRetry || (t.paused && t.pauseReason !== '已手动暂停');
+            const controls = [
+                button(t,'run','立即执行',busy || blocked),button(t,'schedule','保存间隔',busy),
+                button(t,t.paused ? 'resume' : 'pause',t.paused ? '恢复任务' : '暂停定时',busy),
+                button(t,'edit','编辑',busy),button(t,'rotate','更换凭据',busy),button(t,'template','导出模板'),
+                button(t,'delete','删除',busy)
+            ];
+            if (t.queuePosition) controls.unshift(button(t,'cancel','取消排队'));
+            if (t.incremental) controls.splice(1,0,button(t,'backfill',t.backfill ? '续跑补拉' : '按范围补拉',busy || blocked));
+            if (t.backfill) controls.splice(2,0,button(t,'discard-backfill','清除补拉进度',busy || blocked));
+            return '<section class="config-panel"><h4>' + esc(t.name) + '</h4><p>' +
+                esc(t.endpoint + ' · ' + t.target.namespace + '.' + t.target.table) + ' · ' +
+                (t.running ? '执行中' : t.queuePosition ? '排队第 ' + t.queuePosition + ' 位 · ' + esc(t.waitingReason) :
+                    t.paused ? esc(t.pauseReason) : t.nextAt ? '下次执行 ' + esc(diagnosticTime(t.nextAt)) : '手动执行') +
+                (futureRetry ? ' · 限流恢复 ' + esc(diagnosticTime(t.retryAt)) : '') +
+                (t.watermark ? ' · 增量水位 ' + esc(diagnosticTime(Date.parse(t.watermark))) : '') +
+                (t.hasCursor ? ' · 已保存游标' : '') + (t.nextPage > 1 ? ' · 下次从第 ' + t.nextPage + ' 页开始' : '') +
+                '</p><div class="form-row"><label>间隔（分钟）<input data-pull-interval type="number" min="0" max="1440" value="' +
+                esc(t.intervalMinutes) + '"></label>' + controls.join('') + '</div>' +
+                '<details><summary>最近运行</summary>' + t.history.map(run => '<p>' + esc(diagnosticTime(run.time)) + ' · ' +
+                esc(run.mode === 'BACKFILL' ? '历史补拉 · ' : run.mode === 'INCREMENTAL' ? '增量 · ' : '') +
+                esc(labels[run.status] || run.status) + ' · ' + esc(run.pages + ' 页，确认处理 ' + run.written + ' 行') +
+                (run.range ? ' · ' + esc(run.range.from + ' 至 ' + run.range.to) : '') +
+                (run.message ? ' · ' + esc(run.message) : '') +
+                (run.schemaChanges?.length ? '<br>' + run.schemaChanges.map(esc).join('<br>') : '') + '</p>').join('') +
+                '</details></section>';
+        }).join('') || '<p>暂无拉取任务。</p>';
+        if (!document.getElementById('tab-api-pull').classList.contains('hidden') &&
+                tasks.some(task => task.running || task.queuePosition || task.nextAt || task.backfill || task.retryAt > Date.now()))
+            state.apiPullTimer = setTimeout(loadApiPullTasks, tasks.some(task => task.running || task.queuePosition) ? 2500 : 15000);
+    } catch (error) { if (state.apiPullList === request) pullField('tasks').textContent = error.message; }
+}
+
+function showApiPullAction(action, task) {
+    state.apiPullActions = {action,task};
+    const rotate = action === 'rotate';
+    pullField('action-title').textContent = (rotate ? '更换凭据 · ' : '按范围补拉 · ') + task.name;
+    pullField('action-credentials').classList.toggle('hidden',!rotate);
+    pullField('action-range').classList.toggle('hidden',rotate);
+    for (const name of ['rotate-user','rotate-secret','rotate-headers','backfill-from','backfill-to']) pullField(name).value = '';
+    pullField('action-status').textContent = '';
+    pullField('action-submit').disabled = false;
+    pullField('action-modal').classList.remove('hidden');
+}
+
+async function submitApiPullAction() {
+    const context = state.apiPullActions;
+    if (!context || pullField('action-submit').disabled) return;
+    const key = encodeURIComponent(context.task.id);
+    const button = pullField('action-submit');
+    button.disabled = true;
+    try {
+        if (context.action === 'rotate') await api(pullEndpoint + 'credentials/' + key,{method:'PUT',body:JSON.stringify({
+            username:pullField('rotate-user').value,secret:pullField('rotate-secret').value,
+            headers:pullHeaders(pullField('rotate-headers').value)})});
+        else await pullPost('backfill/' + key,{from:pullInstant(pullField('backfill-from').value),
+            to:pullInstant(pullField('backfill-to').value)});
+        if (state.apiPullActions === context) closeModal('api-pull-action-modal');
+        loadApiPullTasks();
+    } catch (error) {
+        if (state.apiPullActions === context) pullField('action-status').textContent = error.message;
+    } finally {
+        if (state.apiPullActions === context) button.disabled = false;
+    }
+}
+
+async function apiPullAction(action,id,button) {
+    const key = encodeURIComponent(id);
+    const task = state.apiPullTasks?.find(item=>item.id===id);
+    if (action === 'edit') {
+        await applyApiPullConfig(await api(pullEndpoint + 'edit/' + key),id);
+        return;
+    }
+    if (action === 'template') {
+        const data = await api(pullEndpoint + 'template/' + key);
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+        link.download = 'api-pull-' + id + '.json';
+        link.click();
+        setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+        return;
+    }
+    if (action === 'rotate' || action === 'backfill' && !task?.backfill) {
+        if (task) showApiPullAction(action,task);
+        return;
+    }
+    if (action === 'backfill') await pullPost('backfill/' + key,task.backfill);
+    if (['run','pause','resume'].includes(action)) await pullPost(action + '/' + key,{});
+    if (action === 'cancel') await api(pullEndpoint + 'queue/' + key,{method:'DELETE'});
+    if (action === 'discard-backfill') {
+        if (!window.confirm('清除该范围的补拉进度？已提交的数据会保留。')) return;
+        await api(pullEndpoint + 'backfill/' + key,{method:'DELETE'});
+    }
+    if (action === 'schedule') await api(pullEndpoint + 'schedule/' + key,{method:'PUT',
+        body:JSON.stringify({minutes:Number(button.parentElement.querySelector('[data-pull-interval]').value)})});
+    if (action === 'delete') {
+        if (!window.confirm('删除任务及其运行历史？目标表会保留。')) return;
+        await api(pullEndpoint + 'tasks/' + key,{method:'DELETE'});
+    }
+    loadApiPullTasks();
+}
+
+const csvField = name => document.getElementById('csv-import-' + name);
+const csvTargetTypes = new Set(['mysql', 'mariadb', 'postgres', 'postgresql', 'kingbase', 'dameng', 'sqlserver', 'tidb', 'starrocks']);
+
+function openCsvImport() {
+    const sink = csvField('sink');
+    const sources = state.dataSources.filter(source => csvTargetTypes.has(source.type));
+    const previous = sink.value;
+    sink.replaceChildren(new Option('请选择目标数据源', ''), ...sources.map(source => new Option(source.name, source.id)));
+    if (sources.some(source => source.id === previous)) sink.value = previous;
+    if (sink.value !== previous || !csvField('database').options.length) loadCsvTargets('database');
+    loadCsvHistory();
+}
+
+function updateCsvPreviewButton() {
+    const sheetVisible = !csvField('sheet-field').classList.contains('hidden');
+    csvField('preview').disabled = !csvField('table').value || !csvField('file').files.length || !!state.csvUploading
+        || sheetVisible && !csvField('sheet').value;
+    csvField('preview').textContent = /\.xlsx?$/i.test(csvField('file').files[0]?.name || '') && !sheetVisible
+        ? '读取工作表' : '预览文件';
+}
+
+function resetImportSheets() {
+    csvField('sheet').replaceChildren();
+    csvField('sheet-field').classList.add('hidden');
+}
+
+function discardCsvPreview(removeDraft = true) {
+    const previous = state.csvPreview;
+    state.csvPreview = null;
+    state.csvPreviewRequest = null;
+    csvField('mode').value = 'INSERT';
+    csvField('mapping-panel').classList.add('hidden');
+    csvField('mapping').replaceChildren();
+    csvField('status').textContent = '';
+    if (previous && removeDraft) api('/api/csv-import/' + encodeURIComponent(previous.token), {method:'DELETE'}).catch(() => {});
+}
+
+async function loadCsvTargets(level) {
+    discardCsvPreview();
+    const sink = csvField('sink').value;
+    const database = csvField('database');
+    const table = csvField('table');
+    const chosenDb = level === 'database' ? '' : database.value;
+    const select = level === 'database' ? database : table;
+    const request = {};
+    state.csvTargetsRequest = request;
+    table.replaceChildren(new Option('请选择目标表', ''));
+    select.replaceChildren(new Option('请选择' + (level === 'database' ? '目标库或 Schema' : '目标表'), ''));
+    updateCsvPreviewButton();
+    if (!sink || level === 'table' && !chosenDb) return;
+    try {
+        const base = '/api/datasources/' + encodeURIComponent(sink);
+        const values = level === 'database'
+            ? (await api(base + '/databases')).databases
+            : await api(base + '/preview-tables?database=' + encodeURIComponent(chosenDb));
+        if (state.csvTargetsRequest !== request) return;
+        select.append(...values.map(value => new Option(value, value)));
+    } catch (error) {
+        if (state.csvTargetsRequest === request) csvField('status').textContent = error.message;
+    }
+}
+
+async function previewCsv() {
+    const file = csvField('file').files[0];
+    if (!file || !csvField('table').value || state.csvUploading) return;
+    const format = file.name.split('.').pop().toLowerCase();
+    if (!['csv', 'xls', 'xlsx'].includes(format)) throw new Error('请选择 CSV、XLS 或 XLSX 文件');
+    const excel = format !== 'csv';
+    const limit = excel ? 8 : 32;
+    if (file.size > limit * 1024 * 1024) throw new Error('文件不能超过 ' + limit + ' MiB');
+    discardCsvPreview();
+    const request = {};
+    state.csvPreviewRequest = request;
+    state.csvUploading = true;
+    updateCsvPreviewButton();
+    csvField('status').textContent = '正在上传并读取预览…';
+    try {
+        const query = new URLSearchParams({sink: csvField('sink').value, database: csvField('database').value,
+            table: csvField('table').value, format});
+        if (excel && csvField('sheet').value) query.set('sheet', csvField('sheet').value);
+        const preview = await api('/api/csv-import/preview?' + query,
+            {method:'POST', headers:{'Content-Type':excel ? 'application/octet-stream' : 'text/csv'}, body:file});
+        if (state.csvPreviewRequest !== request) {
+            if (preview.token) await api('/api/csv-import/' + encodeURIComponent(preview.token), {method:'DELETE'}).catch(() => {});
+            return;
+        }
+        if (!preview.token) {
+            const sheets = preview.sheets || [];
+            csvField('sheet').replaceChildren(new Option('请选择工作表', ''), ...sheets.map(name => new Option(name, name)));
+            if (sheets.length === 1) csvField('sheet').value = sheets[0];
+            csvField('sheet-field').classList.remove('hidden');
+            csvField('status').textContent = '选择工作表后点击「预览文件」。';
+            return;
+        }
+        const columns = preview.columns.filter(column => !column.autoIncrement);
+        const rows = preview.headers.map((header, index) => {
+            const match = columns.find(column => column.name === header) ||
+                columns.find(column => column.name.toLowerCase() === header.toLowerCase());
+            return '<tr><td>' + esc(header) + '</td><td><select aria-label="' + esc(header + ' 的目标字段') +
+                '"><option value="">跳过</option>' + columns.map(column => '<option value="' + esc(column.name) + '"' +
+                    (match?.name === column.name ? ' selected' : '') + '>' + esc(column.name + ' · ' + column.type) +
+                    '</option>').join('') + '</select></td><td>' +
+                preview.sample.map(row => esc(row[index] === '' ? '（空字符串）' : row[index])).join('<br>') + '</td></tr>';
+        });
+        csvField('mapping').innerHTML = '<div class="table-wrap"><table><thead><tr><th>文件列</th><th>目标字段</th>' +
+            '<th>样例</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
+        state.csvPreview = preview;
+        csvField('mapping-panel').classList.remove('hidden');
+        csvField('status').textContent = '提交后先完整校验文件，再分批写入。请先停止使用该数据源的同步任务。';
+    } catch (error) {
+        if (state.csvPreviewRequest === request) csvField('status').textContent = error.message;
+    } finally {
+        state.csvUploading = false;
+        updateCsvPreviewButton();
+    }
+}
+
+async function startCsv() {
+    const preview = state.csvPreview;
+    if (!preview || csvField('start').disabled) return;
+    const mapping = Array.from(csvField('mapping').querySelectorAll('select'), select => select.value);
+    if (!mapping.some(Boolean)) throw new Error('至少映射一个目标字段');
+    const target = state.dataSources.find(source => source.id === csvField('sink').value);
+    const mode = csvField('mode').value;
+    const semantics = mode === 'UPSERT' ? '按目标表物理主键新增或更新已映射列，请确认全部主键字段已映射。'
+        : target?.type === 'starrocks' ? 'StarRocks 主键表按原有表模型写入，同键记录可能被替换。'
+        : '将向目标表执行 INSERT，主键冲突会中止当前批次。';
+    if (!window.confirm(semantics + ' 已提交批次会保留。确定导入？')) return;
+    csvField('start').disabled = true;
+    try {
+        const batch = await api('/api/csv-import/start', {method:'POST', body:JSON.stringify({token:preview.token, mapping, mode})});
+        if (state.csvPreview === preview) {
+            state.csvPreview = null;
+            discardCsvPreview();
+            csvField('file').value = '';
+            resetImportSheets();
+            updateCsvPreviewButton();
+            csvField('status').textContent = '导入任务已提交 · ' + batch.id;
+        }
+        loadCsvHistory();
+    } catch (error) {
+        if (state.csvPreview === preview) csvField('status').textContent = error.message;
+    } finally {
+        csvField('start').disabled = false;
+    }
+}
+
+async function loadCsvHistory() {
+    clearTimeout(state.csvHistoryTimer);
+    const request = {};
+    state.csvHistoryRequest = request;
+    try {
+        const batches = await api('/api/csv-import/history');
+        if (state.csvHistoryRequest !== request) return;
+        const labels = {QUEUED:'排队', VALIDATING:'校验中', IMPORTING:'导入中', COMPLETED:'完成', FAILED:'失败',
+            UNCONFIRMED:'待核实', INTERRUPTED:'已中断'};
+        const rows = batches.map(batch => {
+            const range = batch.fromRecord ? '记录 ' + batch.fromRecord + '–' + batch.toRecord + '。' : '';
+            let link = ['FAILED','UNCONFIRMED','INTERRUPTED'].includes(batch.status)
+                ? ' <button class="btn btn-outline btn-sm" data-action="csv-report" data-id="' + esc(batch.id) + '">下载报告</button>' : '';
+            if (batch.retryAvailable && batch.actor === state.user?.username) {
+                link += ' <button class="btn btn-outline btn-sm" data-action="csv-retry" data-id="' +
+                    esc(batch.id) + '">下载未导入记录</button>';
+            }
+            return '<tr><td>' + esc(diagnosticTime(batch.createdAt)) + '<br><small>' + esc(batch.id) + '</small></td><td>' +
+                esc(batch.target.database + '.' + batch.target.table) + '</td><td>' + esc(batch.actor) + '</td><td>' +
+                esc(labels[batch.status] || batch.status) + ' · ' + (batch.writeMode === 'UPSERT' ? '按主键更新' : '插入') + '</td><td>' + esc(batch.committedRows + ' / ' + (batch.totalRows || '—')) +
+                '</td><td>' + esc(range + (batch.message || '')) + link + '</td></tr>';
+        });
+        state.csvHistory = batches;
+        csvField('history').innerHTML = rows.length
+            ? '<div class="table-wrap"><table><thead><tr><th>批次</th><th>目标表</th><th>操作人</th><th>状态</th>' +
+                '<th>已确认 / 总行数</th><th>说明</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'
+            : '<p>暂无导入批次。</p>';
+        if (!document.getElementById('tab-csv-import').classList.contains('hidden')
+                && batches.some(batch => ['QUEUED','VALIDATING','IMPORTING'].includes(batch.status))) {
+            state.csvHistoryTimer = setTimeout(loadCsvHistory, 2000);
+        }
+    } catch (error) {
+        if (state.csvHistoryRequest === request) csvField('history').textContent = error.message;
+    }
+}
+
+async function downloadCsvRetry(id) {
+    const response = await fetch('/api/csv-import/' + encodeURIComponent(id) + '/retry', {
+        headers: {Authorization: 'Bearer ' + state.token}
+    });
+    if (response.status === 401) logoutLocal();
+    if (!response.ok) {
+        const detail = await response.json().catch(() => ({}));
+        throw new Error(detail.error || '下载失败');
+    }
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = 'retry-' + id + '.csv';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
 
 function populateVerifySinks() {
@@ -3346,6 +4079,11 @@ function closeModal(id) {
     if (id === 'table-coverage-modal') state.tableCoverage = null;
     if (id === 'task-sla-modal') state.taskSla = null;
     if (id === 'task-rebalance-modal') state.taskRebalance = null;
+    if (id === 'api-pull-action-modal') {
+        state.apiPullActions = null;
+        for (const name of ['rotate-user','rotate-secret','rotate-headers']) pullField(name).value = '';
+    }
+    if (id === 'flink-diagnostics-modal') state.flinkDiagnostics = null;
     if (id === 'task-trends-modal') state.taskTrends = null;
     if (id === 'task-wal-modal') state.taskWal = null;
     if (id === 'batch-table-config-modal') state.batchTableConfig = null;
@@ -3465,6 +4203,52 @@ document.addEventListener('click', e => {
         case 'apply-task-rebalance': applyTaskRebalance().catch(error=>showToast(error.message)); break;
         case 'diagnostic-trends': if(state.taskDiagnostics) openTaskTrends(state.taskDiagnostics.id).catch(error=>showToast(error.message)); break;
         case 'save-task-probe': saveTaskProbe().catch(error=>showToast(error.message)); break;
+        case 'api-pull-preview': previewApiPull().catch(error=>showToast(error.message)); break;
+        case 'api-pull-ddl': apiPullDdl(false).catch(error=>showToast(error.message)); break;
+        case 'api-pull-create': apiPullDdl(true).catch(error=>showToast(error.message)); break;
+        case 'api-pull-save': saveApiPull().catch(error=>showToast(error.message)); break;
+        case 'api-pull-refresh': loadApiPullTasks(); break;
+        case 'api-pull-limits': saveApiPullPool().catch(error=>showToast(error.message)); break;
+        case 'api-pull-new': clearApiPullForm(); loadApiPullPool(true); loadApiPullTasks(); break;
+        case 'api-pull-confirm': submitApiPullAction().catch(error=>showToast(error.message)); break;
+        case 'api-pull-edit':
+        case 'api-pull-template':
+        case 'api-pull-rotate':
+        case 'api-pull-backfill':
+        case 'api-pull-discard-backfill':
+        case 'api-pull-pause':
+        case 'api-pull-resume':
+        case 'api-pull-cancel':
+        case 'api-pull-run':
+        case 'api-pull-schedule':
+        case 'api-pull-delete':
+            apiPullAction(action.slice('api-pull-'.length),id,btn).catch(error=>showToast(error.message)); break;
+        case 'csv-preview': previewCsv().catch(error => showToast(error.message)); break;
+        case 'csv-start': startCsv().catch(error => showToast(error.message)); break;
+        case 'csv-discard': discardCsvPreview(); break;
+        case 'csv-history': loadCsvHistory(); break;
+        case 'csv-retry': downloadCsvRetry(id).catch(error => showToast(error.message)); break;
+        case 'csv-report': {
+            const batch = state.csvHistory?.find(item => item.id === id);
+            if (batch) {
+                const link = document.createElement('a');
+                link.href = URL.createObjectURL(new Blob([JSON.stringify(batch, null, 2)], {type:'application/json'}));
+                link.download = 'csv-import-' + batch.id + '.json';
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            }
+            break;
+        }
+        case 'flink-diagnostics': openFlinkDiagnostics(id); break;
+        case 'refresh-flink-diagnostics': if (state.flinkDiagnostics) openFlinkDiagnostics(state.flinkDiagnostics.id); break;
+        case 'diagnostics-trends': {
+            const taskId = state.flinkDiagnostics?.id;
+            if (taskId) {
+                closeModal('flink-diagnostics-modal');
+                openTaskTrends(taskId).catch(error => showToast(error.message));
+            }
+            break;
+        }
         case 'refresh-task-trends': if(state.taskTrends) openTaskTrends(state.taskTrends.id,false).catch(error=>showToast(error.message)); break;
         case 'open-task-wal': openTaskWal(id); break;
         case 'refresh-task-wal': if (state.taskWal) openTaskWal(state.taskWal.id,true); break;
@@ -3556,6 +4340,18 @@ document.addEventListener('change', e => {
 });
 
 document.getElementById('verify-sink-id').addEventListener('change', loadVerifyDatabases);
+pullField('import').addEventListener('change', () => importApiPullTemplate().catch(error=>showToast(error.message)));
+for (const key of ['auth','method','pagination','incremental']) pullField(key).addEventListener('change', updateApiPullVisibility);
+pullField('sink').addEventListener('change',loadPullNamespaces);
+pullField('schema').addEventListener('change',loadPullTables);
+csvField('sink').addEventListener('change', () => loadCsvTargets('database'));
+csvField('database').addEventListener('change', () => loadCsvTargets('table'));
+for (const field of ['table', 'file', 'sheet']) csvField(field).addEventListener('change', () => {
+    if (field === 'file') resetImportSheets();
+    discardCsvPreview();
+    updateCsvPreviewButton();
+});
+
 document.getElementById('verify-db').addEventListener('change', loadVerifyTables);
 document.getElementById('verify-table').addEventListener('change', clearVerifyResult);
 document.getElementById('ds-type').addEventListener('change', () => onDataSourceTypeChange(false));

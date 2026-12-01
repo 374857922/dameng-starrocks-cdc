@@ -245,6 +245,22 @@ public final class WorkerDispatch implements AutoCloseable {
         try{return annotate(call(required(e.node()),"status",new TaskRequest(task,e.attempt())),e.node());}
         catch(Exception ex){return unknown(e.node());}
     }
+    public Map<String, Object> flinkDiagnostics(String task) throws IOException {
+        var entry = ledger.get(task);
+        if (entry == null || ledger.get("migration:" + task) != null)
+            throw new IllegalStateException("Worker 归属尚未确认");
+        try {
+            var result = call(required(entry.node()), "flink-diagnostics", new TaskRequest(task, entry.attempt()));
+            if (!entry.equals(ledger.get(task)) || ledger.get("migration:" + task) != null)
+                throw new IllegalStateException("Worker 归属已变化，请刷新");
+            result.put("mode", "WORKER");
+            return result;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Worker 诊断请求已中断", e);
+        }
+    }
+
     public List<TaskRunnerService.TableProgress> tableProgress(String task) throws IOException {
         var response = incidentAction(task, "table-progress", null, null);
         return json.convertValue(response.get("rows"), new com.fasterxml.jackson.core.type.TypeReference<>() {});
@@ -271,7 +287,7 @@ public final class WorkerDispatch implements AutoCloseable {
             return call(required(entry.node()), action, new IncidentRequest(task, entry.attempt(), id, actor));
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new IOException("Worker 死信请求已中断", e);
+            throw new IOException("Worker 诊断请求已中断", e);
         }
     }
 
@@ -310,12 +326,13 @@ public final class WorkerDispatch implements AutoCloseable {
     }
     private static boolean longOperation(String action){return Set.of("start","start-from-checkpoint","stop","cancel-start","seal","adopt","transfer-preview","transfer-ready").contains(action);}
     private Map<String,Object> call(Node n,String action,Object body) throws IOException,InterruptedException{
-        var req=HttpRequest.newBuilder(n.uri.resolve("worker/"+action)).timeout(Duration.ofSeconds(longOperation(action)?40:5))
+        long timeout = longOperation(action) ? 40 : "flink-diagnostics".equals(action) ? 8 : 5;
+        var req=HttpRequest.newBuilder(n.uri.resolve("worker/"+action)).timeout(Duration.ofSeconds(timeout))
                 .header("Authorization","Bearer "+n.token).header("Content-Type","application/json")
                 .POST(HttpRequest.BodyPublishers.ofByteArray(json.writeValueAsBytes(body))).build();
         var pending=http.sendAsync(req,info->new BoundedBody());
         try{
-            var resp=pending.get(longOperation(action)?40:5,TimeUnit.SECONDS);
+            var resp=pending.get(timeout,TimeUnit.SECONDS);
             if(resp.statusCode()!=200)throw new IOException("Worker rejected request");
             Map<String,Object> result=json.readValue(resp.body(),new TypeReference<Map<String,Object>>(){});
             if(!n.config.id.equals(result.get("nodeId")))throw new IOException("Worker identity mismatch");
@@ -323,7 +340,7 @@ public final class WorkerDispatch implements AutoCloseable {
         }catch(TimeoutException|ExecutionException e){throw new IOException("Worker request not confirmed",e);}
         finally{if(!pending.isDone())pending.cancel(true);}
     }
-    private static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
+    static final class BoundedBody implements HttpResponse.BodySubscriber<byte[]> {
         private final CompletableFuture<byte[]> body=new CompletableFuture<>();
         private final ByteArrayOutputStream bytes=new ByteArrayOutputStream();
         private Flow.Subscription subscription;

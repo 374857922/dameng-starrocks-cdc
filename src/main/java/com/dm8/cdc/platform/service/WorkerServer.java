@@ -4,6 +4,8 @@ import com.dm8.cdc.platform.store.PlatformStore;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpExchange;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
@@ -14,6 +16,7 @@ import java.util.concurrent.*;
 
 /** Independent JVM; binds only to loopback. Remote traffic must use a trusted HTTPS reverse proxy. */
 public final class WorkerServer implements AutoCloseable {
+    private static final Logger LOG = LoggerFactory.getLogger(WorkerServer.class);
     private final NodeLedger ledger;
     private final PlatformStore store;
     private final TaskRunnerService runner;
@@ -88,6 +91,8 @@ public final class WorkerServer implements AutoCloseable {
                 else if("/worker/transfer-ready".equals(path))response=transferReady(json.readValue(body,WorkerDispatch.AdoptRequest.class));
                 else if("/worker/seal".equals(path))response=seal(json.readValue(body,WorkerDispatch.SealRequest.class));
                 else if("/worker/adopt".equals(path))response=adopt(json.readValue(body,WorkerDispatch.AdoptRequest.class));
+                else if ("/worker/flink-diagnostics".equals(path))
+                    response=flinkDiagnostics(json.readValue(body,WorkerDispatch.TaskRequest.class));
                 else if (java.util.Set.of("/worker/incidents", "/worker/incident-verify", "/worker/table-progress").contains(path))
                     response=incidentAction(path, json.readValue(body, WorkerDispatch.IncidentRequest.class));
                 else {
@@ -95,8 +100,13 @@ public final class WorkerServer implements AutoCloseable {
                     response=taskAction(path,request);
                 }
             }
-        }catch(IllegalArgumentException|IllegalStateException e){code=409;response=Map.of("error","Worker request rejected");}
-        catch(Exception e){code=500;response=Map.of("error","Worker operation failed");}
+        }catch(IllegalArgumentException|IllegalStateException e){
+            LOG.warn("Worker [{}] rejected request on {}: {}", id, ex.getRequestURI().getPath(), e.getMessage());
+            code=409;response=Map.of("error","Worker request rejected");
+        }catch(Exception e){
+            LOG.error("Worker [{}] operation failed on {}", id, ex.getRequestURI().getPath(), e);
+            code=500;response=Map.of("error","Worker operation failed");
+        }
         if(code==200&&response instanceof Map<?,?> map){
             var envelope=new LinkedHashMap<String,Object>();
             map.forEach((k,v)->envelope.put(String.valueOf(k),v));envelope.put("nodeId",id);response=envelope;
@@ -140,6 +150,7 @@ public final class WorkerServer implements AutoCloseable {
             else runner.startTask(task.id);
             return status(task.id);
         }catch(Exception e){
+            LOG.warn("Worker [{}] failed to start task {}: {}", id, req.taskId(), e.getMessage(), e);
             // An exception before asynchronous launch is safe; if a job is active, return actual status.
             var actual=status(req.taskId());
             if(TaskRunnerService.isActive(String.valueOf(actual.get("status"))))return actual;
@@ -201,6 +212,17 @@ public final class WorkerServer implements AutoCloseable {
         ledger.put("adopt-ready:"+req.taskId(),reservation);
         return Map.of("adopted",true);
     }
+    private Map<String, Object> flinkDiagnostics(WorkerDispatch.TaskRequest request)
+            throws IOException, InterruptedException {
+        validate(request.taskId(), request.attempt());
+        var entry = ledger.get(request.taskId());
+        if (entry == null || !entry.attempt().equals(request.attempt()))
+            throw new IllegalStateException("Execution not known");
+        var result = runner.flinkDiagnostics(request.taskId());
+        if (!entry.equals(ledger.get(request.taskId()))) throw new IllegalStateException("Execution changed");
+        return result;
+    }
+
     private synchronized Map<String, Object> incidentAction(String path, WorkerDispatch.IncidentRequest request)
             throws IOException {
         if (request == null) throw new IllegalArgumentException("Missing request");

@@ -366,6 +366,7 @@ public class PlatformStore {
             task.groupParentId = null;
             task.groupContainer = false;
             task.groupServerId = 0;
+            task.desiredRunning = false;
             task.generatedYaml = ConnectorTypes.isTiDbHandoffSource(source)
                     || ConnectorTypes.isDeprecatedDamengSource(source)
                     ? null : PipelineYamlBuilder.buildYaml(source, sink, task, true);
@@ -685,6 +686,7 @@ public class PlatformStore {
             if(existing!=null&&existing.postgresFencing&&!task.postgresFencing)
                 throw new IllegalArgumentException("Cannot downgrade an existing fenced task to unfenced execution");
             task.createdAt = existing != null ? existing.createdAt : now;
+            task.desiredRunning = existing != null && existing.desiredRunning;
         }
         task.updatedAt = now;
         task.tiDbHandoff = null;
@@ -705,6 +707,22 @@ public class PlatformStore {
         input.generatedYaml = task.generatedYaml;
         input.tiDbHandoff = null;
         return mapper.convertValue(task, PlatformModels.SyncTaskConfig.class);
+    }
+
+    /**
+     * 原子更新任务的持久化期望运行状态（不改写 updatedAt 与 YAML）。
+     * 用户显式启动置 true，显式停止或重置位点置 false；进程异常崩溃或服务器重启时保留 true 以便自动恢复。
+     */
+    public synchronized void setTaskDesiredRunning(String id, boolean desiredRunning) {
+        var current = storedTask(id);
+        if (current == null || current.groupContainer || current.desiredRunning == desiredRunning) {
+            return;
+        }
+        var updated = mapper.convertValue(current, PlatformModels.SyncTaskConfig.class);
+        updated.desiredRunning = desiredRunning;
+        var next = candidate();
+        next.tasks.replaceAll(task -> task == current ? updated : task);
+        publish(next);
     }
 
     public synchronized boolean deleteTask(String id) {
