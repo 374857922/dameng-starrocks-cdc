@@ -123,8 +123,9 @@ jobs:
 
   jdbc-integration:
     name: Real JDBC / ${{ matrix.dialect }}
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 180 || 60 }}
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:

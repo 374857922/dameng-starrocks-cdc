@@ -1,6 +1,6 @@
 # DataSyncPilot database acceptance suite
 
-The `jdbc-integration` Maven profile runs real JDBC target tests (not mocks). GitHub Actions starts isolated MySQL 8.4 and PostgreSQL 16 service containers, runs each independently and requires at least six tests with zero skips. Default `mvn clean verify` remains database-free.
+The `jdbc-integration` Maven profile runs real JDBC target tests (not mocks). When manually triggered via **Actions → DataSyncPilot CI → Run workflow**, GitHub Actions starts isolated MySQL 8.4 and PostgreSQL 16 service containers, runs each independently and requires at least six tests with zero skips. Default `mvn clean verify` remains database-free.
 
 ## Local licensed database acceptance
 
