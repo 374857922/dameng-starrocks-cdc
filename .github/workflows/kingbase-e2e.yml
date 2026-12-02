@@ -1,16 +1,6 @@
 name: KingbaseES real CDC acceptance
 on:
   workflow_dispatch:
-  push:
-    branches: [fix/source-and-worker-reliability, perf/kingbase-checkpoint-window]
-    paths:
-      - '.github/workflows/kingbase-e2e.yml'
-      - 'deploy/kingbase-ci.sh'
-      - 'capture-worker/**'
-      - 'src/main/**'
-      - 'src/test/**'
-      - 'pom.xml'
-      - 'vendor/debezium-connector-kingbase-1.9.7.Final.jar'
 permissions:
   contents: read
 jobs:

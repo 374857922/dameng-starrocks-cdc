@@ -1,14 +1,6 @@
 name: KingbaseES bounded incremental throughput
 on:
   workflow_dispatch:
-  push:
-    branches: [perf/kingbase-checkpoint-window]
-    paths:
-      - '.github/workflows/kingbase-stress.yml'
-      - 'deploy/kingbase-stress-monitor.py'
-      - 'src/test/java/com/dm8/cdc/sink/jdbc/DomesticCdcRecoveryIT.java'
-      - 'capture-worker/**'
-      - 'src/main/**'
 permissions:
   contents: read
 jobs:

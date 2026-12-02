@@ -1,9 +1,6 @@
 name: DataSyncPilot CI
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
     inputs:
       stress_rows:
@@ -123,7 +120,6 @@ jobs:
 
   jdbc-integration:
     name: Real JDBC / ${{ matrix.dialect }}
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:

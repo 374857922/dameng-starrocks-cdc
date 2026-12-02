@@ -1,10 +1,6 @@
 name: DataSyncPilot 10M stress
 
 on:
-  push:
-    branches: [feature/datasyncpilot-stability-ci]
-    paths:
-      - '.github/workflows/jdbc-stress-10m.yml'
   workflow_dispatch:
 
 permissions:
