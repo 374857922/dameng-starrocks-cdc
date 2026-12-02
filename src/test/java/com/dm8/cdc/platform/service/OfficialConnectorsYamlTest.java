@@ -25,7 +25,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /** Every option the platform writes must be one the official connector factory accepts. */
 class OfficialConnectorsYamlTest {
     private static final List<String> FORWARDED_PREFIXES =
-            List.of("catalog.properties.", "properties.", "table.properties.", "hoodie.");
+            List.of("catalog.properties.", "properties.", "table.properties.", "hoodie.",
+                    "sink.properties.", "table.create.properties.");
 
     @Test
     void serverTimeZoneIsValidatedAndIncludedInPositionIdentity(){
@@ -137,6 +138,23 @@ class OfficialConnectorsYamlTest {
             src.jdbcParameters = Map.of("sslMode", "unknown");
             assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(src, dst, task));
         }
+    }
+
+    @Test
+    void sqlServerToStarRocksSelectsSinkWithSqlServerDefaultHandling() throws Exception {
+        var sqlServer = source("sqlserver");
+        sqlServer.databaseName = "app";
+        var starRocks = sink("starrocks", ds -> ds.loadUrl = "localhost:8040");
+        var yaml = PipelineYamlBuilder.buildYaml(sqlServer, starRocks, task("app.dbo.orders"));
+        var sink = parse(yaml).getSink();
+        assertEquals("starrocks-sqlserver", sink.getType());
+        assertDeclared(FactoryDiscoveryUtils.getFactoryByIdentifier(sink.getType(), DataSinkFactory.class),
+                sink.getConfig(), yaml);
+
+        var mysql = source("mysql");
+        mysql.databaseName = "app";
+        assertEquals("starrocks", parse(PipelineYamlBuilder.buildYaml(mysql, starRocks, task("app.orders")))
+                .getSink().getType());
     }
 
     @Test

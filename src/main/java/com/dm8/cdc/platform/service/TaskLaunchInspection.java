@@ -213,6 +213,8 @@ public final class TaskLaunchInspection {
                     if (input != null) {
                         checkSourceKey(task, table, input, findings);
                         if ("kingbase".equals(st)) kingbase(left, task, table, input, findings);
+                        if ("sqlserver".equals(st) && "starrocks".equals(tt))
+                            checkSqlServerStarRocksTypes(input, findings);
                         if (output != null) compare(task, table, input, output, tt, starRocksMicros, findings);
                     }
                     reports.add(new TableReport(table, route, findings, input == null ? List.of() : List.copyOf(input.columns().keySet())));
@@ -325,6 +327,39 @@ public final class TaskLaunchInspection {
         }
     }
 
+    static void checkSqlServerStarRocksTypes(Shape source, List<Finding> findings) {
+        if (source.primaryKey != null) {
+            for (String key : source.primaryKey) {
+                Column field = column(source, key);
+                if (field == null) continue;
+                switch (field.type) {
+                    case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY, Types.BLOB,
+                            Types.REAL, Types.FLOAT, Types.DOUBLE ->
+                            findings.add(finding(Severity.BLOCKING, "STARROCKS_KEY_TYPE", key,
+                                    "StarRocks 主键不支持此字段类型，需使用可兼容的主键"));
+                    default -> {
+                        if ((text(field) && field.precision > 128) || source.primaryKey.size() > 1 && text(field))
+                            findings.add(finding(Severity.VERIFY, "STARROCKS_KEY_BYTES", key,
+                                    "请核对实际主键编码字节数与 StarRocks 主键长度上限，默认上限 128 字节"));
+                    }
+                }
+            }
+        }
+        for (Column field : source.columns.values()) {
+            if (isTimestamp(field) && field.scale > 6) {
+                boolean key = source.primaryKey != null
+                        && source.primaryKey.stream().anyMatch(field.name::equalsIgnoreCase);
+                findings.add(finding(key ? Severity.BLOCKING : Severity.WARNING,
+                        key ? "STARROCKS_KEY_TIMESTAMP_SCALE" : "STARROCKS_TIMESTAMP_SCALE", field.name,
+                        key ? "时间主键精度超过 StarRocks DATETIME 的 6 位小数秒，必须使用无损主键映射"
+                                : "StarRocks DATETIME 最多保留 6 位小数秒，源字段精度更高"));
+            }
+            if (text(field) && (field.precision <= 0 || field.precision > 262144))
+                findings.add(finding(Severity.VERIFY, "STARROCKS_TEXT_BYTES", field.name,
+                        "请核对 UTF-8 文本容量。SQL Server CDC 超限文本可能写入失败"));
+        }
+    }
+
     private static void checkSourceKey(SyncTaskConfig task, String table, Shape source, List<Finding> findings) {
         if (source.primaryKey == null) return;
         if (source.primaryKey.isEmpty())
@@ -412,7 +447,8 @@ public final class TaskLaunchInspection {
 
     private static boolean isTimestamp(Column column) {
         return column.type == Types.TIMESTAMP || column.type == Types.TIMESTAMP_WITH_TIMEZONE
-                || "DATETIME".equalsIgnoreCase(column.typeName);
+                || "DATETIME".equalsIgnoreCase(column.typeName) || "DATETIME2".equalsIgnoreCase(column.typeName)
+                || "DATETIMEOFFSET".equalsIgnoreCase(column.typeName);
     }
 
     private static boolean starRocksMicros(Connection connection) {

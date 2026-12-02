@@ -7,3 +7,4 @@ com.dm8.cdc.connector.debezium.KingbaseDebeziumSourceFactory
 com.dm8.cdc.flinksource.Db2CdcSourceFactory
 com.dm8.cdc.flinksource.VitessCdcSourceFactory
 com.dm8.cdc.flinksource.TiDbCdcSourceFactory
+com.dm8.cdc.sink.starrocks.SqlServerStarRocksSinkFactory

@@ -38,4 +38,22 @@ class TaskLaunchInspectionTest {
         assertEquals(TaskLaunchInspection.Severity.BLOCKING, findings.get(0).severity());
         assertEquals("TARGET_KEY_MISMATCH", findings.get(0).code());
     }
+    @Test
+    void sqlServerTimePrecisionBlocksOnlyPrimaryKeyColumns() {
+        var fields = Map.of(
+                "Id", new TaskLaunchInspection.Column("Id", -155, "datetimeoffset", 34, 7),
+                "UpdatedAt", new TaskLaunchInspection.Column("UpdatedAt", Types.TIMESTAMP, "datetime2", 27, 7));
+        var findings = new ArrayList<TaskLaunchInspection.Finding>();
+        TaskLaunchInspection.checkSqlServerStarRocksTypes(
+                new TaskLaunchInspection.Shape(fields, List.of("ID")), findings);
+
+        assertEquals(2, findings.size());
+        assertTrue(findings.stream().anyMatch(finding -> "Id".equals(finding.field())
+                && "STARROCKS_KEY_TIMESTAMP_SCALE".equals(finding.code())
+                && finding.severity() == TaskLaunchInspection.Severity.BLOCKING));
+        assertTrue(findings.stream().anyMatch(finding -> "UpdatedAt".equals(finding.field())
+                && "STARROCKS_TIMESTAMP_SCALE".equals(finding.code())
+                && finding.severity() == TaskLaunchInspection.Severity.WARNING));
+    }
+
 }

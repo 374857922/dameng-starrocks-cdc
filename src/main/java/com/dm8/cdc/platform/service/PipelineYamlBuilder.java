@@ -1,5 +1,6 @@
 package com.dm8.cdc.platform.service;
 
+import com.dm8.cdc.sink.starrocks.SqlServerStarRocksSinkFactory;
 import com.dm8.cdc.platform.model.PlatformModels;
 
 import java.util.ArrayList;
@@ -259,7 +260,9 @@ public final class PipelineYamlBuilder {
                 throw new IllegalArgumentException("死信文件功能适用于 JDBC 目标库");
             }
             String loadUrl = isBlank(sink.loadUrl) ? (sink.host + ":8040") : sink.loadUrl.trim();
-            sb.append("  type: starrocks\n");
+            String starRocksConnector = "sqlserver".equals(srcType)
+                    ? SqlServerStarRocksSinkFactory.IDENTIFIER : "starrocks";
+            sb.append("  type: ").append(starRocksConnector).append("\n");
             sb.append("  name: ").append(yamlScalar(sink.name != null ? sink.name : "StarRocks Sink")).append("\n");
             sb.append("  jdbc-url: ").append(yamlScalar(JdbcConnectionOptions.merge(sink, "jdbc:mysql://" + sink.host + ":" + sink.port))).append("\n");
             sb.append("  load-url: ").append(yamlScalar(loadUrl)).append("\n");
