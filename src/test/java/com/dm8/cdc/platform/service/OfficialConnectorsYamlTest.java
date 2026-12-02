@@ -118,6 +118,46 @@ class OfficialConnectorsYamlTest {
     }
 
     @Test
+    void mysqlCompatibleSourcesApplyTlsModeToJdbcAndBinlog() throws Exception {
+        var dst = sink("mysql", ds -> ds.port = 3306);
+        var task = task("app.orders");
+        for (String type : List.of("mysql", "mariadb", "oceanbase")) {
+            var src = source(type);
+            src.databaseName = "app";
+            src.loadUrl = "localhost:2983";
+            var defaults = parse(PipelineYamlBuilder.buildYaml(src, dst, task)).getSource().getConfig().toMap();
+            assertFalse(defaults.containsKey("debezium.database.ssl.mode"));
+
+            src.jdbcParameters = Map.of("sslMode", "VERIFY_IDENTITY", "connectTimeout", "5000");
+            var options = parse(PipelineYamlBuilder.buildYaml(src, dst, task)).getSource().getConfig().toMap();
+            assertEquals("VERIFY_IDENTITY", options.get("jdbc.properties.sslMode"));
+            assertEquals("verify_identity", options.get("debezium.database.ssl.mode"));
+            assertEquals("5000", options.get("jdbc.properties.connectTimeout"));
+
+            src.jdbcParameters = Map.of("sslMode", "unknown");
+            assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(src, dst, task));
+        }
+    }
+
+    @Test
+    void sqlServerSourceForwardsExplicitJdbcOptions() throws Exception {
+        var src = source("sqlserver");
+        src.databaseName = "app";
+        src.port = 1433;
+        var dst = sink("mysql", ds -> ds.port = 3306);
+        var task = task("app.dbo.orders");
+
+        var defaults = parse(PipelineYamlBuilder.buildYaml(src, dst, task)).getSource().getConfig().toMap();
+        assertFalse(defaults.containsKey("jdbc.properties.trustServerCertificate"));
+
+        src.jdbcParameters = Map.of("encrypt", "true", "trustservercertificate", "true", "socketTimeout", "30000");
+        var options = parse(PipelineYamlBuilder.buildYaml(src, dst, task)).getSource().getConfig().toMap();
+        assertEquals("true", options.get("jdbc.properties.encrypt"));
+        assertEquals("true", options.get("jdbc.properties.trustServerCertificate"));
+        assertEquals("30000", options.get("jdbc.properties.socketTimeout"));
+    }
+
+    @Test
     void officialFlinkSourcesReceiveOnlyDeclaredOptions() throws Exception {
         var sink = sink("mysql", ds -> ds.port = 3306);
         var db2 = source("db2");

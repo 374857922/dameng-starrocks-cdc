@@ -171,6 +171,16 @@ public final class PipelineYamlBuilder {
                         ? task.groupServerId : 5400 + ThreadLocalRandom.current().nextInt(1, 4000);
                 int range = task.groupServerId >= TaskGroups.FIRST_SERVER_ID ? TaskGroups.SERVER_IDS_PER_GROUP : 5;
                 sb.append("  server-id: ").append(yamlScalar(sidStart + "-" + (sidStart + range - 1))).append("\n");
+                var mysqlOptions = JdbcConnectionOptions.normalized(src);
+                appendSourceJdbcProperties(sb, mysqlOptions);
+                String sslMode = mysqlOptions.get("sslMode");
+                if (sslMode != null) {
+                    String mode = sslMode.toUpperCase(Locale.ROOT);
+                    if (!Set.of("DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY").contains(mode)) {
+                        throw new IllegalArgumentException("MySQL CDC 的 sslMode 支持 DISABLED、PREFERRED、REQUIRED、VERIFY_CA、VERIFY_IDENTITY");
+                    }
+                    sb.append("  debezium.database.ssl.mode: ").append(yamlScalar(mode.toLowerCase(Locale.ROOT))).append("\n");
+                }
                 break;
             case "postgres":
                 String pgSlot = replicationSlotName("postgres", task.id);
@@ -207,7 +217,7 @@ public final class PipelineYamlBuilder {
                 sb.append("  jdbc.url: ").append(yamlScalar(DiagnosticService.buildJdbcUrl(src))).append("\n");
                 break;
             case "sqlserver":
-                // Official Flink CDC 3.7.0 sqlserver source uses db.schema.table in `tables`
+                appendSourceJdbcProperties(sb, JdbcConnectionOptions.normalized(src));
                 break;
             default:
                 break;
@@ -378,6 +388,11 @@ public final class PipelineYamlBuilder {
         sb.append("  database-name: ").append(yamlScalar(table.substring(0, dot))).append("\n");
         sb.append("  tables: ").append(yamlScalar(table)).append("\n");
         sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
+    }
+
+    private static void appendSourceJdbcProperties(StringBuilder sb, Map<String, String> options) {
+        options.forEach((key, value) -> sb.append("  jdbc.properties.").append(key).append(": ")
+                .append(yamlScalar(value)).append("\n"));
     }
 
     private static void appendDb2Source(StringBuilder sb, PlatformModels.DataSourceConfig src, String password,

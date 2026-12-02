@@ -328,7 +328,15 @@ function refreshJdbcParameters(type) {
     if (textarea.dataset.type !== type) textarea.value = '';
     textarea.dataset.type = type;
     textarea.placeholder = supported ? (example[type] || common) : '';
-    document.getElementById('ds-jdbc-hint').textContent =
+    const mysqlCdcHint = '参数用于 JDBC 连接和 CDC 快照，sslMode 同时用于 Binlog 连接。留空使用默认配置。';
+    const hints = {
+        sqlserver: '参数同时用于 JDBC 连接和 SQL Server CDC 采集。内网测试使用自签名证书时，可填 encrypt=true 和 trustServerCertificate=true（各占一行），保持加密并跳过证书验证。',
+        mysql: mysqlCdcHint,
+        mariadb: mysqlCdcHint,
+        oceanbase: mysqlCdcHint,
+        oracle: '参数用于 JDBC 检查、查询和 Oracle CDC 采集。留空使用默认配置。'
+    };
+    document.getElementById('ds-jdbc-hint').textContent = hints[type] ||
         '留空使用默认配置。用于 JDBC 检查、查询和支持 JDBC URL 的写入。独立 CDC 采集器有自己的连接配置。';
 }
 
