@@ -13,10 +13,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.EnumSet;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
@@ -26,10 +28,8 @@ import java.util.Set;
  * <p>
  * 运维说明：
  * <ul>
- * <li>收到 {@link CreateTableEvent} 时自动创建目标库/Schema 及目标表（受
- * {@code auto-create-table} 控制）。
- * <li>收到 {@link AddColumnEvent} / {@link DropColumnEvent} /
- * {@link AlterColumnTypeEvent} 时按目标方言执行对应 {@code ALTER TABLE}。
+ * <li>收到 {@link CreateTableEvent} 时可在已有的目标库/Schema 中建表（受 {@code auto-create-table} 控制）。
+ * <li>加列和修改列类型按目标方言演进；{@link DropColumnEvent} 只允许忽略，不执行物理删列。
  * <li>对加列操作做了幂等兜底：若目标列已存在（重复重放或人工提前加列），会记录日志并自动跳过而不中断作业。
  * </ul>
  */
@@ -73,6 +73,18 @@ public class JdbcMetadataApplier implements MetadataApplier {
 
     @Override
     public void applySchemaChange(SchemaChangeEvent event) throws SchemaEvolveException {
+        if (event instanceof DropColumnEvent drop) {
+            if (config.getFence() != null) {
+                throw new SchemaEvolveException(event, "Fenced mode requires precreated schema; DDL evolution disabled",
+                        new IllegalStateException("Fenced mode prohibits schema evolution"));
+            }
+            if (!config.isIgnoreDropColumn()) {
+                String message = "Automatic DROP COLUMN is disabled on JDBC sink (" + drop.tableId()
+                        + " columns " + drop.getDroppedColumnNames()
+                        + "): checkpoint recovery needs the original columns; enable ignore-drop-column=true or perform a controlled manual migration";
+                throw new SchemaEvolveException(event, message, new IllegalStateException(message));
+            }
+        }
         try {
             if (event instanceof CreateTableEvent create) config.requireWritableSchema(create.getSchema());
             Class.forName(dialect.driverClassName());
@@ -125,23 +137,10 @@ public class JdbcMetadataApplier implements MetadataApplier {
                         }
                     }
                 }
-            } else if (event instanceof DropColumnEvent) {
-                DropColumnEvent dce = (DropColumnEvent) event;
-                if (config.isIgnoreDropColumn()) {
-                    LOG.warn(
-                            "[JDBC Sink:{}] Safety mode (ignore-drop-column=true): skipped DROP COLUMN {} on {}",
-                            dialect.name(),
-                            dce.getDroppedColumnNames(),
-                            dce.tableId());
-                    return;
-                }
-                try (Statement st = conn.createStatement()) {
-                    for (String col : dce.getDroppedColumnNames()) {
-                        String sql = dialect.buildDropColumnSql(dce.tableId(), col);
-                        LOG.info("[JDBC Sink:{}] Applying DDL: {}", dialect.name(), sql);
-                        st.execute(sql);
-                    }
-                }
+            } else if (event instanceof DropColumnEvent drop) {
+                verifyRetainedColumns(conn, drop);
+                LOG.warn("[JDBC Sink:{}] Skipped DROP COLUMN {} on {} (ignore-drop-column=true)",
+                        dialect.name(), drop.getDroppedColumnNames(), drop.tableId());
             } else if (event instanceof AlterColumnTypeEvent) {
                 AlterColumnTypeEvent alte = (AlterColumnTypeEvent) event;
                 try (Statement st = conn.createStatement()) {
@@ -158,4 +157,68 @@ public class JdbcMetadataApplier implements MetadataApplier {
                     event, "Failed to apply DDL on " + dialect.name() + " target: " + e.getMessage(), e);
         }
     }
+
+    private void verifyRetainedColumns(Connection conn, DropColumnEvent drop) throws SQLException {
+        var table = drop.tableId();
+        var retained = new HashSet<String>();
+        JdbcPrimaryKeyGuard.TargetTable target;
+        boolean caseInsensitive = dialect instanceof JdbcDialect.MySqlDialect
+                || dialect instanceof JdbcDialect.SqlServerDialect;
+        try (Statement statement = conn.createStatement()) {
+            statement.setQueryTimeout(30);
+            try (var rows = statement.executeQuery("SELECT * FROM " + dialect.qualifyTable(table) + " WHERE 1=0")) {
+                var columns = rows.getMetaData();
+                target = JdbcPrimaryKeyGuard.resolveTable(conn, dialect, table, columns);
+                for (int index = 1; index <= columns.getColumnCount(); index++) {
+                    String column = columns.getColumnName(index);
+                    if (matchesDroppedColumn(drop, column, caseInsensitive)) {
+                        retained.add(column);
+                    }
+                }
+            }
+        }
+
+        var metadata = conn.getMetaData();
+        String escape = metadata.getSearchStringEscape();
+        try (var rows = metadata.getColumns(target.catalog(), metadataPattern(target.schema(), escape),
+                metadataPattern(target.name(), escape), "%")) {
+            if (rows == null) throw new SQLException("Target column metadata is unavailable for " + table);
+            while (rows.next()) {
+                String column = rows.getString("COLUMN_NAME");
+                if (!matchesDroppedColumn(drop, column, caseInsensitive)) continue;
+                JdbcPrimaryKeyGuard.requireTable(rows, target.catalog(), target.schema(), target.name(), table);
+                String defaultValue = rows.getString("COLUMN_DEF");
+                boolean hasDefault = defaultValue != null && !defaultValue.isBlank()
+                        && !defaultValue.replace("(", "").replace(")", "").strip().equalsIgnoreCase("NULL");
+                if (rows.getInt("NULLABLE") != DatabaseMetaData.columnNullable && !hasDefault
+                        && !"YES".equalsIgnoreCase(rows.getString("IS_AUTOINCREMENT"))
+                        && !"YES".equalsIgnoreCase(rows.getString("IS_GENERATEDCOLUMN"))) {
+                    throw new SQLException("Cannot retain target column " + table + "." + column
+                            + " after source DROP COLUMN: new rows omit it. Make the target column nullable"
+                            + " or give it a usable default before resuming from the checkpoint");
+                }
+                retained.remove(column);
+            }
+        }
+        if (!retained.isEmpty()) {
+            throw new SQLException("Cannot verify that new rows can omit retained columns " + retained + " on " + table);
+        }
+    }
+
+    private static boolean matchesDroppedColumn(DropColumnEvent drop, String column, boolean caseInsensitive) {
+        return drop.getDroppedColumnNames().stream()
+                .anyMatch(dropped -> caseInsensitive ? dropped.equalsIgnoreCase(column) : dropped.equals(column));
+    }
+
+    private static String metadataPattern(String name, String escape) throws SQLException {
+        if (name == null) return null;
+        if (escape == null || escape.isEmpty()) {
+            if (name.contains("_") || name.contains("%")) {
+                throw new SQLException("JDBC driver cannot escape the target metadata pattern for " + name);
+            }
+            return name;
+        }
+        return name.replace(escape, escape + escape).replace("_", escape + "_").replace("%", escape + "%");
+    }
+
 }

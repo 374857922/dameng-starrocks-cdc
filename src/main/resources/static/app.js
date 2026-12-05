@@ -103,6 +103,7 @@ function showApp() {
     document.querySelector('[data-tab="csv-import"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('admin-operations-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('user-mgmt-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
+    document.getElementById('verify-data-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
     refreshAll();
     if (!state.logTimer) {
         state.logTimer = setInterval(() => {
@@ -122,6 +123,8 @@ function logoutLocal() {
     state.token = '';
     state.user = null;
     selectedTaskIds.clear();
+    state.verifyDatabaseRequest = state.verifyTableRequest = null;
+    clearVerifyResult();
     discardCsvPreview(false);
     clearTimeout(state.csvHistoryTimer);
     state.csvHistoryRequest = null;
@@ -1470,7 +1473,7 @@ async function loadSinkDatabasesForTask(preferredDb = null, preserveReplica = fa
     const sinkType = state.dataSources.find(d => d.id === sinkId)?.type;
     const kafka = sinkType === 'kafka';
     document.getElementById('task-target-db-label').textContent = kafka ? 'Kafka Topic' : '目标数据库 / Schema';
-    document.querySelector('[data-action="create-target-db"]').hidden = NON_JDBC_SINKS.includes(sinkType);
+    document.querySelector('[data-action="create-target-db"]').hidden = state.user?.role !== 'ADMIN' || NON_JDBC_SINKS.includes(sinkType);
     document.getElementById('task-prefix').disabled = kafka;
     document.getElementById('mapping-target').disabled = kafka;
     const dlq = document.getElementById('task-dlq');
@@ -3094,6 +3097,7 @@ async function downloadCsvRetry(id) {
 }
 
 function populateVerifySinks() {
+    if (state.user?.role !== 'ADMIN') return;
     const sinks = state.dataSources.filter(d => !['doris', ...NON_JDBC_SINKS, ...SOURCE_ONLY_TYPES].includes(d.type));
     const sel = document.getElementById('verify-sink-id');
     const previous = sel.value;

@@ -40,6 +40,14 @@ public final class PipelineYamlBuilder {
     private PipelineYamlBuilder() {
     }
 
+    static boolean usesJdbcSink(String sinkType) {
+        return Set.of("dameng", "mysql", "postgres", "sqlserver", "kingbase", "tidb", "mariadb").contains(sinkType);
+    }
+
+    static String starRocksSinkJdbcUrl(PlatformModels.DataSourceConfig sink) {
+        return JdbcConnectionOptions.merge(sink, "jdbc:mysql://" + sink.host + ":" + sink.port);
+    }
+
     /** 生成脱敏版标准 YAML（用于 Web 预览、导出和持久化存储，不泄露明文密码）。 */
     public static String buildYaml(
             PlatformModels.DataSourceConfig src,
@@ -264,7 +272,7 @@ public final class PipelineYamlBuilder {
                     ? SqlServerStarRocksSinkFactory.IDENTIFIER : "starrocks";
             sb.append("  type: ").append(starRocksConnector).append("\n");
             sb.append("  name: ").append(yamlScalar(sink.name != null ? sink.name : "StarRocks Sink")).append("\n");
-            sb.append("  jdbc-url: ").append(yamlScalar(JdbcConnectionOptions.merge(sink, "jdbc:mysql://" + sink.host + ":" + sink.port))).append("\n");
+            sb.append("  jdbc-url: ").append(yamlScalar(starRocksSinkJdbcUrl(sink))).append("\n");
             sb.append("  load-url: ").append(yamlScalar(loadUrl)).append("\n");
             sb.append("  username: ").append(yamlScalar(sink.username)).append("\n");
             sb.append("  password: ").append(yamlScalar(sinkPass)).append("\n");

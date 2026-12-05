@@ -93,6 +93,7 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
         final String upsertSql;
         final String deleteSql;
         final int[] deleteKeyIndexes;
+        Connection verifiedConnection;
 
         TableWriterState(TableId tableId, Schema schema, JdbcDialect dialect) {
             this.schema = schema;
@@ -249,6 +250,14 @@ public class JdbcEventSinkWriter implements SinkWriter<Event> {
                     openConnection();
                 }
                 config.fenceTransaction(connection);
+                // Restored schemas can reach the writer without going through the metadata applier.
+                for (var event : buffer) {
+                    var state = tableStates.get(event.tableId());
+                    if (state.verifiedConnection != connection && !state.schema.primaryKeys().isEmpty()) {
+                        JdbcPrimaryKeyGuard.verify(connection, dialect, event.tableId(), state.schema.primaryKeys());
+                        state.verifiedConnection = connection;
+                    }
+                }
                 executing = true;
                 executeBatch(buffer);
                 executing = false;

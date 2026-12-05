@@ -14,10 +14,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.File;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -27,6 +34,47 @@ class TaskLifecycleTest {
 
     @TempDir
     Path directory;
+
+    @Test
+    void startupTargetNamespaceChecksUseOnlyUnfilteredNamespaceQueries() throws Exception {
+        var starRocks = namespaceConnection("SHOW DATABASES", List.of("analytics"));
+        DiagnosticService.requireTargetNamespaces(starRocks, "starrocks", Set.of("analytics"));
+        assertTrue(assertThrows(IllegalStateException.class, () ->
+                DiagnosticService.requireTargetNamespaces(starRocks, "starrocks", Set.of("analytics", "other")))
+                .getMessage().endsWith("other"));
+
+        var postgres = namespaceConnection("SELECT schema_name FROM information_schema.schemata", List.of("pgdata"));
+        DiagnosticService.requireTargetNamespaces(postgres, "postgres", Set.of("pgdata"));
+
+        var denied = new SQLException("permission denied", "42501");
+        var inaccessible = namespaceConnection("SHOW DATABASES", null, denied);
+        assertSame(denied, assertThrows(SQLException.class, () ->
+                DiagnosticService.requireTargetNamespaces(inaccessible, "starrocks", Set.of("analytics"))));
+    }
+
+    private static Connection namespaceConnection(String query, List<String> namespaces) {
+        return namespaceConnection(query, namespaces, null);
+    }
+
+    private static Connection namespaceConnection(String query, List<String> namespaces, SQLException failure) {
+        var statement = jdbcProxy(Statement.class, (proxy, method, args) -> {
+            if (!"executeQuery".equals(method.getName())) return null;
+            assertEquals(query, args[0]);
+            if (failure != null) throw failure;
+            var names = namespaces.iterator();
+            return jdbcProxy(ResultSet.class, (rows, accessor, column) -> switch (accessor.getName()) {
+                case "next" -> names.hasNext();
+                case "getString" -> names.next();
+                default -> null;
+            });
+        });
+        return jdbcProxy(Connection.class, (proxy, method, args) ->
+                "createStatement".equals(method.getName()) ? statement : null);
+    }
+
+    private static <T> T jdbcProxy(Class<T> type, InvocationHandler handler) {
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
+    }
 
     @Test
     void failedStoreWritesKeepThePublishedAndDurableConfiguration() throws Exception {
@@ -87,6 +135,54 @@ class TaskLifecycleTest {
             runner.shutdownAll();
         }
         assertDoesNotThrow(() -> runner.requireNoRepair(alias));
+    }
+
+    @Test
+    void operatorQueueAndStopPersistIntentAndProtectReferencedEndpoints() throws Exception {
+        var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
+        var task = store.findTask("task-dm8-sr-demo");
+        task.autoResumeOnBoot = true;
+        store.saveTask(task);
+        var runner = new TaskRunnerService(store, new DiagnosticService(), directory.resolve("checkpoints"));
+        try (var repair = runner.reserveRepair(null, store.findDataSource(task.sinkId))) {
+            assertEquals("QUEUED", runner.operatorStart(task.id, true, false).get("status"));
+            assertTrue(new PlatformStore(directory.toFile()).findTask(task.id).desiredRunning);
+            assertThrows(IllegalStateException.class, () -> runner.requireDataSourceIdle(task.sourceId));
+            assertEquals("STOPPED", runner.operatorStop(task.id).get("status"));
+            assertFalse(new PlatformStore(directory.toFile()).findTask(task.id).desiredRunning);
+            runner.requireDataSourceIdle(task.sourceId);
+        } finally {
+            runner.shutdownAll();
+        }
+    }
+
+    @Test
+    void concurrentStopWinsAfterAnInFlightOperatorStart() throws Exception {
+        var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
+        String id = "task-dm8-sr-demo";
+        var launching = new java.util.concurrent.CountDownLatch(1);
+        var release = new java.util.concurrent.CountDownLatch(1);
+        var runner = new TaskRunnerService(store, new DiagnosticService(), directory.resolve("checkpoints")) {
+            @Override public synchronized Map<String, Object> requestStart(String taskId) throws Exception {
+                launching.countDown();
+                assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                return super.queueStart(taskId);
+            }
+        };
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        try (var repair = runner.reserveRepair(null, store.findDataSource("ds-starrocks-default"))) {
+            var start = pool.submit(() -> runner.operatorStart(id, false, false));
+            assertTrue(launching.await(5, java.util.concurrent.TimeUnit.SECONDS));
+            var stop = pool.submit(() -> runner.operatorStop(id));
+            release.countDown();
+            assertEquals("QUEUED", start.get(5, java.util.concurrent.TimeUnit.SECONDS).get("status"));
+            assertEquals("STOPPED", stop.get(5, java.util.concurrent.TimeUnit.SECONDS).get("status"));
+            assertFalse(new PlatformStore(directory.toFile()).findTask(id).desiredRunning);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            runner.shutdownAll();
+        }
     }
 
     @Test

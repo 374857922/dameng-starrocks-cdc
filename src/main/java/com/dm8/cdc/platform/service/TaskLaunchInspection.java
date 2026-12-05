@@ -70,7 +70,10 @@ public final class TaskLaunchInspection {
                     allowed ? "目标表与其他任务共享，请单独核对主键范围"
                             : "目标表存在未明确允许的共享写入，请检查表路由"));
         }
-
+        if (PipelineYamlBuilder.usesJdbcSink(type(target)) && task.schemaChangeEnabled && !task.ignoreDropColumn) {
+            global.add(finding(Severity.BLOCKING, "DROP_COLUMN_UNSAFE", null,
+                    "JDBC 目标开启自动演进时必须开启 ignore-drop-column，否则删列后检查点重放会失败"));
+        }
         var reports = inspectTables(task, source, target, tables, offset, global);
         int end = offset + reports.size();
         if (!store.matchesConfiguration(task, source, target))
@@ -147,6 +150,10 @@ public final class TaskLaunchInspection {
             boolean allowed = draft.allowSharedTarget && "SHARED_TARGET".equals(conflict.kind());
             findings.add(finding(allowed ? Severity.WARNING : Severity.BLOCKING, conflict.kind(), conflict.targetTable(),
                     allowed ? "目标表由多个任务共享" : "目标表路由冲突"));
+        }
+        if (PipelineYamlBuilder.usesJdbcSink(type(target)) && draft.schemaChangeEnabled && !draft.ignoreDropColumn) {
+            findings.add(finding(Severity.BLOCKING, "DROP_COLUMN_UNSAFE", null,
+                    "JDBC 目标开启自动演进时必须开启 ignore-drop-column，否则删列后检查点重放会失败"));
         }
         var startup = runner.previewPosition(saved,draft);
         var reports = inspectTables(draft,source,target,inspect,0,findings);

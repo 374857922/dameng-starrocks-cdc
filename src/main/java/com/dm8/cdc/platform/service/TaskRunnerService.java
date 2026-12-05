@@ -305,8 +305,50 @@ public class TaskRunnerService {
             if (isActive(String.valueOf(getRuntimeStatus(candidate.id).get("status"))))
                 throw new IllegalStateException("请先停止相关同步作业");
         }
+        for (var rt : runningTasks.values()) {
+            if ((!rt.launcherFinished || isActive(rt.status))
+                    && (lease.touches(rt.activeSource) || lease.touches(rt.activeSink))) {
+                throw new IllegalStateException("请先停止相关同步作业");
+            }
+        }
         repairs.add(lease);
         return lease;
+    }
+
+    /** Rejects datasource edits/deletes while any task referencing it is active or unconfirmed-stopped. */
+    public synchronized void requireDataSourceIdle(String dsId) {
+        if (dsId == null || dsId.isBlank()) return;
+        for (var candidate : store.listTasks()) {
+            boolean referenced = dsId.equals(candidate.sourceId) || dsId.equals(candidate.sinkId)
+                    || (candidate.tiDbHandoff != null && dsId.equals(candidate.tiDbHandoff.kafkaDataSourceId()));
+            if (referenced && isActive(String.valueOf(getRuntimeStatus(candidate.id).get("status")))) {
+                throw new IllegalStateException("请先停止引用该数据源的同步作业");
+            }
+        }
+        for (var rt : runningTasks.values()) {
+            if ((!rt.launcherFinished || isActive(rt.status))
+                    && (hasDataSourceId(rt.activeSource, dsId) || hasDataSourceId(rt.activeSink, dsId))) {
+                throw new IllegalStateException("请先停止引用该数据源的同步作业");
+            }
+        }
+    }
+
+    private static boolean hasDataSourceId(PlatformModels.DataSourceConfig ds, String dsId) {
+        return ds != null && dsId.equals(ds.id);
+    }
+
+    private static PlatformModels.DataSourceConfig copyDataSource(PlatformModels.DataSourceConfig ds) {
+        if (ds == null) return null;
+        var copy = new PlatformModels.DataSourceConfig();
+        copy.id = ds.id;
+        copy.type = ds.type;
+        copy.captureEngine = ds.captureEngine;
+        copy.host = ds.host;
+        copy.port = ds.port;
+        copy.loadUrl = ds.loadUrl;
+        copy.uri = ds.uri;
+        copy.databaseName = ds.databaseName;
+        return copy;
     }
 
     private final Map<String, RunningTask> runningTasks = new ConcurrentHashMap<>();
@@ -335,6 +377,8 @@ public class TaskRunnerService {
         public boolean embedded=true;
         public int requestedParallelism=1;
         public volatile PostgresLeaseSession lease;
+        volatile PlatformModels.DataSourceConfig activeSource;
+        volatile PlatformModels.DataSourceConfig activeSink;
         /** 防止任务处于 STARTING 阶段被用户停止时发生启停竞态导致孤儿作业 */
         public final java.util.concurrent.atomic.AtomicBoolean cancelRequested =
                 new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -592,13 +636,35 @@ public class TaskRunnerService {
         return requestStart(id, false);
     }
 
+    public synchronized Map<String, Object> operatorStart(String id, boolean queued, boolean reuseActive) throws Exception {
+        var task = store.findTask(id);
+        if (task == null) throw new IllegalArgumentException("任务不存在");
+        if (reuseActive) {
+            var state = getRuntimeStatus(id);
+            if (isActive(String.valueOf(state.get("status")))) {
+                store.setTaskDesiredRunning(id, true);
+                return state;
+            }
+        }
+        store.setTaskDesiredRunning(id, true);
+        try {
+            return queued ? queueStart(id) : requestStart(id);
+        } catch (Exception e) {
+            try { store.setTaskDesiredRunning(id, task.desiredRunning); }
+            catch (RuntimeException rollback) { e.addSuppressed(rollback); }
+            throw e;
+        }
+    }
+
     private Map<String, Object> requestStart(String id, boolean requireCheckpoint) throws Exception {
         if (closing) throw new IllegalStateException("Runtime is shutting down");
         var task = store.findTask(id);
         if (task == null) throw new IllegalArgumentException("任务不存在");
         if (queuedStarts.containsKey(id)) return queueStart(id, requireCheckpoint);
         queueFailures.remove(id);
-        if (!needsInitialCapacity(task.startupMode)) return requireCheckpoint ? startTaskFromCheckpoint(id) : startTask(id);
+        if (!needsInitialCapacity(task.startupMode)) {
+            return requireCheckpoint ? startTaskFromCheckpoint(id) : startTask(id);
+        }
         var reservation = initialEndpoints(task);
         requireNoRepair(reservation.source, reservation.sink);
         if (isActive(String.valueOf(getRuntimeStatus(id).get("status"))))
@@ -612,6 +678,21 @@ public class TaskRunnerService {
 
     public synchronized Map<String, Object> queueStart(String id) {
         return queueStart(id, false);
+    }
+
+
+    public synchronized Map<String, Object> operatorStop(String id) {
+        store.setTaskDesiredRunning(id, false);
+        return stopTask(id);
+    }
+
+    public synchronized void operatorResetPosition(String id) throws IOException {
+        if (store.findTask(id) == null) {
+            throw new IllegalArgumentException("任务不存在: " + id);
+        }
+        if (queuedStarts.containsKey(id)) throw new IllegalStateException("请先取消启动排队再重置同步位点");
+        store.setTaskDesiredRunning(id, false);
+        discardPosition(id);
     }
 
     private Map<String, Object> queueStart(String id, boolean requireCheckpoint) {
@@ -637,7 +718,6 @@ public class TaskRunnerService {
         if (startPoll == null) startPoll = startScheduler.scheduleWithFixedDelay(this::drainStarts, 1, 2, TimeUnit.SECONDS);
         return getRuntimeStatus(id);
     }
-
     private InitialReservation initialEndpoints(PlatformModels.SyncTaskConfig task) {
         var source = store.findDataSource(task.sourceId);
         var sink = store.findDataSource(task.sinkId);
@@ -728,7 +808,7 @@ public class TaskRunnerService {
                             : writesPending(reservation.source,reservation.sink)
                             ? "REPAIR" : null;
                     if (reason != null) {
-                        queuedStarts.computeIfPresent(id,(key,item) -> new QueuedStart(item.requestedAt,item.requireCheckpoint,reason));
+                        queuedStarts.computeIfPresent(id, (key, item) -> new QueuedStart(item.requestedAt, item.requireCheckpoint, reason));
                         continue;
                     }
                     var request = queuedStarts.remove(id);
@@ -868,16 +948,21 @@ public class TaskRunnerService {
         SourceConnectorManager.validateInstalled(src);
         String rawYaml = PipelineYamlBuilder.buildYaml(src, sink, task, false, handoffKafka);
 
-        // TiDB handoff requires preloaded target tables. Kafka has no JDBC namespace.
-        if (!task.postgresFencing && !tiDbSource && !ConnectorTypes.NON_JDBC_SINKS.contains(sink.type)
-                && task.targetDatabase != null && !task.targetDatabase.isBlank()) {
-            diagnosticService.createTargetNamespace(sink, task.targetDatabase);
-        }
 
         // Persist only the masked configuration. The execution YAML stays in memory.
         if (!tiDbSource) {
             task.generatedYaml = PipelineYamlBuilder.buildYaml(src, sink, task, true);
             store.saveTask(task);
+        }
+        if (!tiDbSource && ConnectorTypes.hasJdbcTarget(sink.type)) {
+            var namespaces = new java.util.TreeSet<String>();
+            for (String table : task.tables) {
+                String trimmed = table.trim();
+                if (trimmed.isEmpty()) continue;
+                String route = PipelineYamlBuilder.resolveTargetTable(task, sink.type, trimmed);
+                namespaces.add(route.substring(0, route.lastIndexOf('.')));
+            }
+            diagnosticService.requireTargetNamespaces(sink, namespaces);
         }
 
         Configuration flinkCfg = FlinkRecovery.jobConfiguration();
@@ -906,6 +991,8 @@ public class TaskRunnerService {
             throw new IllegalStateException("检查点已不可用，未启动任务");
         if(remote!=null&&workers!=null)workers.guardRemote(taskId,task.remoteFlinkCluster,"PENDING");
         RunningTask rt = new RunningTask(taskId);
+        rt.activeSource = copyDataSource(src);
+        rt.activeSink = copyDataSource(sink);
         rt.embedded=remote==null;
         if (remote != null) {
             try {

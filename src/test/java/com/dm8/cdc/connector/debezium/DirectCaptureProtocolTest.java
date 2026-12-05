@@ -1,5 +1,7 @@
 package com.dm8.cdc.connector.debezium;
 
+import org.apache.flink.api.connector.source.SourceReaderContext;
+import org.apache.flink.metrics.groups.SourceReaderMetricGroup;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -7,10 +9,13 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.StringReader;
 import java.io.StringWriter;
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -75,6 +80,81 @@ class DirectCaptureProtocolTest {
         var fresh = new DirectDamengSource.Split("identity", null, null);
         assertEquals(fresh, serializer.deserialize(serializer.getVersion(), serializer.serialize(fresh)));
         assertThrows(IOException.class, () -> serializer.deserialize(1, serializer.serialize(split)));
+    }
+
+    @Test
+    void legacyPositionedCheckpointRestoresSplitProjectionAndAssignedEnumerator() throws IOException {
+        var source = new DirectDamengSource(Map.of("snapshot.mode", "schema_only"), Map.of(), null);
+        var bytes = """
+                {"splitId":"identity","position":{"partitionJson":"{\\"server\\":\\"test\\"}",
+                  "offsetJson":"{\\"scn\\":123}","schemaHistory":"schema history"},"projection":"projection state"}
+                """.getBytes(StandardCharsets.UTF_8);
+        var split = new DirectDamengSource.Split("identity",
+                new DirectCaptureProtocol.Position("{\"server\":\"test\"}", "{\"scn\":123}", "schema history"),
+                "projection state");
+        assertEquals(split, source.getSplitSerializer().deserialize(2, bytes));
+        var assignments = source.getEnumeratorCheckpointSerializer();
+        assertEquals(new DirectDamengSource.Assignment(split), assignments.deserialize(2, bytes));
+        assertNull(assignments.deserialize(2, new byte[0]).pending());
+    }
+
+    @Test
+    void legacyOffsetlessCheckpointRestoresOnlyForInitialMode() throws IOException {
+        var bytes = """
+                {"splitId":"identity","position":null,"projection":null}
+                """.getBytes(StandardCharsets.UTF_8);
+        var initial = new DirectDamengSource(Map.of("snapshot.mode", "initial"), Map.of(), null);
+        var latest = new DirectDamengSource(Map.of("snapshot.mode", "schema_only"), Map.of(), null);
+        var split = new DirectDamengSource.Split("identity", null, null);
+        assertEquals(split, initial.getSplitSerializer().deserialize(2, bytes));
+        assertEquals(new DirectDamengSource.Assignment(split),
+                initial.getEnumeratorCheckpointSerializer().deserialize(2, bytes));
+        assertTrue(assertThrows(IOException.class, () -> latest.getSplitSerializer().deserialize(2, bytes))
+                .getMessage().contains("no source position"));
+        assertThrows(IOException.class, () -> latest.getEnumeratorCheckpointSerializer().deserialize(2, bytes));
+    }
+
+    @Test
+    void latestOffsetFreshAssignmentIsUsableButOffsetlessEnumeratorCheckpointCannotRestore() throws Exception {
+        var latest = new DirectDamengSource(Map.of("snapshot.mode", "schema_only"), Map.of(), null);
+        var fresh = new DirectDamengSource.Split(latest.identity(), null, null);
+        var splits = latest.getSplitSerializer();
+        assertEquals(fresh, splits.deserialize(splits.getVersion(), splits.serialize(fresh)));
+
+        var enumerator = latest.createEnumerator(null);
+        var assignments = latest.getEnumeratorCheckpointSerializer();
+        byte[] bytes = assignments.serialize(enumerator.snapshotState(1));
+        assertTrue(assertThrows(IOException.class, () -> assignments.deserialize(assignments.getVersion(), bytes))
+                .getMessage().contains("no source position"));
+        var initial = new DirectDamengSource(Map.of("snapshot.mode", "initial"), Map.of(), null);
+        var initialAssignments = initial.getEnumeratorCheckpointSerializer();
+        assertThrows(IOException.class, () -> initialAssignments.deserialize(assignments.getVersion(), bytes));
+    }
+
+    @Test
+    void latestOffsetReaderCheckpointWithoutConnectorPositionCannotRestore() throws Exception {
+        var source = new DirectDamengSource(Map.of("snapshot.mode", "schema_only"), Map.of(), null);
+        var metrics = (SourceReaderMetricGroup) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{SourceReaderMetricGroup.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "getAllVariables" -> Map.of();
+                    case "gauge" -> args[1];
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        var context = (SourceReaderContext) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[]{SourceReaderContext.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("metricGroup")) return metrics;
+                    throw new UnsupportedOperationException(method.getName());
+                });
+        try (var reader = source.createReader(context)) {
+            reader.addSplits(java.util.List.of(new DirectDamengSource.Split(source.identity(), null, null)));
+            var split = reader.snapshotState(1).get(0);
+            var serializer = source.getSplitSerializer();
+            byte[] bytes = serializer.serialize(split);
+            assertThrows(IOException.class, () -> serializer.deserialize(serializer.getVersion(), bytes));
+            try (var restored = source.createReader(context)) {
+                assertThrows(IllegalStateException.class, () -> restored.addSplits(java.util.List.of(split)));
+            }
+        }
     }
 
     @Test

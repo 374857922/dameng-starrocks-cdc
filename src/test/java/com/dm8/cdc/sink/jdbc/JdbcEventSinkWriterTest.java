@@ -4,7 +4,9 @@ import org.apache.flink.cdc.common.data.RecordData;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.DataChangeEvent;
+import org.apache.flink.cdc.common.event.DropColumnEvent;
 import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.exceptions.SchemaEvolveException;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.cdc.common.types.DataTypes;
@@ -15,11 +17,16 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
 import java.sql.Driver;
 import java.sql.DriverManager;
 import java.sql.DriverPropertyInfo;
 import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
+import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
@@ -246,6 +253,79 @@ class JdbcEventSinkWriterTest {
                 "COMMIT"), executed);
     }
 
+    @Test
+    void restoredTableWithSecondaryUniqueIndexCannotWrite() throws Exception {
+        driver.secondaryUnique = true;
+        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING()).primaryKey("id").build();
+        try (var writer = writer()) {
+            // Flink gives the writer a restored schema without invoking the metadata applier.
+            writer.write(new CreateTableEvent(TABLE, schema), null);
+            writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "duplicate")), null);
+            var error = assertThrows(java.io.IOException.class, () -> writer.flush(false));
+            assertTrue(error.getMessage().contains("secondary or unverified unique index"));
+        }
+        assertTrue(executed.stream().allMatch("ROLLBACK"::equals), executed.toString());
+    }
+
+    @Test
+    void restoredWriterFailsClosedWhenUniqueIndexMetadataIsUnavailable() throws Exception {
+        driver.indexMetadataUnavailable = true;
+        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT().notNull()).primaryKey("id").build();
+        try (var writer = new JdbcEventSinkWriter(new JdbcSinkConfig("postgres", URL, "u", "p", 100, 60_000L, false))) {
+            writer.write(new CreateTableEvent(TABLE, schema), null);
+            writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1)), null);
+            var error = assertThrows(java.io.IOException.class, () -> writer.flush(false));
+            assertTrue(error.getMessage().contains("unique-index metadata is unavailable"));
+        }
+        assertTrue(executed.stream().allMatch("ROLLBACK"::equals), executed.toString());
+    }
+
+    @Test
+    void restoredWriterRejectsMySqlPrefixPrimaryKey() throws Exception {
+        driver.primaryKeyPrefix = "3";
+        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.STRING().notNull()).primaryKey("id").build();
+        try (var writer = writer()) {
+            writer.write(new CreateTableEvent(TABLE, schema), null);
+            writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, "abc123")), null);
+            var error = assertThrows(java.io.IOException.class, () -> writer.flush(false));
+            assertTrue(error.getMessage().contains("primary key uses a column prefix"));
+        }
+        assertTrue(executed.stream().allMatch("ROLLBACK"::equals), executed.toString());
+    }
+
+    @Test
+    void droppingSourceColumnNeverExecutesTargetDdl() throws Exception {
+        var event = new DropColumnEvent(TABLE, List.of("name"));
+        var ignore = new JdbcMetadataApplier(new JdbcSinkConfig("mysql", URL, "u", "p", 100, 60_000L, false, true));
+        var reject = new JdbcMetadataApplier(new JdbcSinkConfig("mysql", URL, "u", "p", 100, 60_000L, false, false));
+        driver.retainedColumnVisible = true;
+        driver.retainedColumnNullable = true;
+        ignore.applySchemaChange(event);
+        assertTrue(assertThrows(SchemaEvolveException.class, () -> reject.applySchemaChange(event))
+                .getMessage().contains("Automatic DROP COLUMN is disabled"));
+        assertEquals(1, driver.connections);
+        assertTrue(executed.isEmpty(), executed.toString());
+    }
+
+    @Test
+    void dropColumnRejectsRequiredRetainedColumnUntilItCanBeOmitted() throws Exception {
+        var event = new DropColumnEvent(TABLE, List.of("name"));
+        var applier = new JdbcMetadataApplier(new JdbcSinkConfig("postgres", URL, "u", "p", 100, 60_000L, false, true));
+        driver.retainedColumnVisible = true;
+        var error = assertThrows(SchemaEvolveException.class, () -> applier.applySchemaChange(event));
+        assertTrue(error.getMessage().contains("new rows omit it"), error.getMessage());
+
+        driver.retainedColumnDefault = "'legacy'";
+        applier.applySchemaChange(event);
+        driver.retainedColumnDefault = "(NULL)";
+        assertThrows(SchemaEvolveException.class, () -> applier.applySchemaChange(event));
+
+        driver.retainedColumnVisible = false;
+        applier.applySchemaChange(event);
+        assertTrue(executed.isEmpty(), executed.toString());
+    }
+
     private static JdbcEventSinkWriter writer() throws Exception {
         return new JdbcEventSinkWriter(new JdbcSinkConfig("mysql", URL, "u", "p", 100, 60_000L, false));
     }
@@ -261,6 +341,11 @@ class JdbcEventSinkWriterTest {
     private static final class RecordingDriver implements Driver {
         private final List<String> executed;
         private boolean rejectBad,failCommit,postgresDisconnect,unexpectedAssertion,failSetup;
+        private boolean secondaryUnique;
+        private boolean indexMetadataUnavailable;
+        private String primaryKeyPrefix;
+        private boolean retainedColumnVisible, retainedColumnNullable;
+        private String retainedColumnDefault;
         private int connections,closedConnections;
 
         RecordingDriver(List<String> executed) {
@@ -276,6 +361,8 @@ class JdbcEventSinkWriterTest {
             boolean[] closed={false};
             return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Connection.class},
                     (proxy, method, args) -> switch (method.getName()) {
+                        case "getMetaData" -> metadata();
+                        case "createStatement" -> guardStatement();
                         case "prepareStatement" -> statement((String) args[0],closed);
                         case "setAutoCommit" -> {if(failSetup)throw new java.sql.SQLException("setup failed","08006");yield null;}
                         case "getAutoCommit" -> false;
@@ -292,6 +379,90 @@ class JdbcEventSinkWriterTest {
                         case "isClosed" -> closed[0];
                         default -> null;
                     });
+        }
+
+        private DatabaseMetaData metadata() {
+            return proxy(DatabaseMetaData.class, (proxy, method, args) -> switch (method.getName()) {
+                case "getColumns" -> columnRows((String) args[0], (String) args[1]);
+                case "getPrimaryKeys" -> keyRows((String) args[0], (String) args[1], false);
+                case "getIndexInfo" -> indexMetadataUnavailable ? null : keyRows((String) args[0], (String) args[1], true);
+                default -> null;
+            });
+        }
+
+        private ResultSet columnRows(String catalog, String schema) {
+            int[] row = {0};
+            return proxy(ResultSet.class, (proxy, method, args) -> switch (method.getName()) {
+                case "next" -> ++row[0] <= (retainedColumnVisible ? 2 : 1);
+                case "getInt" -> retainedColumnNullable ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls;
+                case "getString" -> switch ((String) args[0]) {
+                    case "TABLE_CAT" -> catalog;
+                    case "TABLE_SCHEM" -> schema;
+                    case "TABLE_NAME" -> "t";
+                    case "COLUMN_NAME" -> row[0] == 1 ? "id" : "name";
+                    case "COLUMN_DEF" -> retainedColumnDefault;
+                    case "IS_AUTOINCREMENT", "IS_GENERATEDCOLUMN" -> "NO";
+                    default -> throw new SQLException("Unexpected column metadata field: " + args[0]);
+                };
+                default -> null;
+            });
+        }
+
+        private ResultSet keyRows(String catalog, String schema, boolean indexes) {
+            int[] row = {0};
+            String primary = catalog == null ? "t_pkey" : "PRIMARY";
+            return proxy(ResultSet.class, (proxy, method, args) -> switch (method.getName()) {
+                case "next" -> ++row[0] <= (indexes && secondaryUnique ? 2 : 1);
+                case "getShort" -> DatabaseMetaData.tableIndexOther;
+                case "getBoolean", "wasNull" -> false;
+                case "getString" -> switch ((String) args[0]) {
+                    case "TABLE_CAT" -> catalog;
+                    case "TABLE_SCHEM" -> schema;
+                    case "TABLE_NAME" -> "t";
+                    case "PK_NAME" -> primary;
+                    case "INDEX_NAME" -> row[0] == 1 ? primary : "uq_same_key";
+                    case "COLUMN_NAME" -> "id";
+                    case "FILTER_CONDITION" -> null;
+                    default -> throw new SQLException("Unexpected key metadata column: " + args[0]);
+                };
+                default -> null;
+            });
+        }
+
+        private Statement guardStatement() {
+            return proxy(Statement.class, (proxy, method, args) -> switch (method.getName()) {
+                case "executeQuery" -> guardQuery((String) args[0]);
+                default -> null;
+            });
+        }
+
+        private ResultSet guardQuery(String sql) {
+            if (sql.startsWith("SHOW INDEX")) {
+                int[] row = {0};
+                return proxy(ResultSet.class, (r, method, args) -> switch (method.getName()) {
+                    case "next" -> ++row[0] <= (secondaryUnique ? 2 : 1);
+                    case "getString" -> switch ((String) args[0]) {
+                        case "Key_name" -> row[0] == 1 ? "PRIMARY" : "uq_same_key";
+                        case "Column_name" -> "id";
+                        case "Sub_part" -> primaryKeyPrefix;
+                        default -> throw new SQLException("Unexpected SHOW INDEX column: " + args[0]);
+                    };
+                    default -> null;
+                });
+            }
+            return proxy(ResultSet.class, (r, method, args) -> method.getName().equals("getMetaData")
+                    ? proxy(ResultSetMetaData.class, (md, accessor, column) -> switch (accessor.getName()) {
+                        case "getColumnCount" -> retainedColumnVisible ? 2 : 1;
+                        case "getColumnName" -> (int) column[0] == 1 ? "id" : "name";
+                        case "getTableName" -> "t";
+                        case "getCatalogName" -> sql.contains("`ods`") ? "ods" : null;
+                        case "getSchemaName" -> sql.contains("\"ods\"") ? "ods" : null;
+                        default -> null;
+                    }) : null);
+        }
+
+        private static <T> T proxy(Class<T> type, java.lang.reflect.InvocationHandler handler) {
+            return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
         }
 
         private PreparedStatement statement(String sql,boolean[] closed) {

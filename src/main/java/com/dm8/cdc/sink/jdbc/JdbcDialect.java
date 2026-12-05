@@ -64,8 +64,6 @@ public interface JdbcDialect extends Serializable {
 
     String buildAddColumnSql(TableId tableId, Column column);
 
-    String buildDropColumnSql(TableId tableId, String columnName);
-
     String buildAlterColumnTypeSql(TableId tableId, String columnName, DataType newType);
 
     /**
@@ -255,7 +253,6 @@ public interface JdbcDialect extends Serializable {
         @Override
         public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema)
                 throws SQLException {
-            ensureNamespaceExists(conn, tableId.getSchemaName());
             String sql = "CREATE TABLE IF NOT EXISTS "
                     + qualifyTable(tableId)
                     + " ("
@@ -269,11 +266,6 @@ public interface JdbcDialect extends Serializable {
         @Override
         public String buildAddColumnSql(TableId tableId, Column column) {
             return "ALTER TABLE " + qualifyTable(tableId) + " ADD COLUMN " + columnDef(column);
-        }
-
-        @Override
-        public String buildDropColumnSql(TableId tableId, String columnName) {
-            return "ALTER TABLE " + qualifyTable(tableId) + " DROP COLUMN " + quoteIdentifier(columnName);
         }
 
         @Override
@@ -383,7 +375,6 @@ public interface JdbcDialect extends Serializable {
         @Override
         public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema)
                 throws SQLException {
-            ensureNamespaceExists(conn, tableId.getSchemaName());
             String sql = "CREATE TABLE IF NOT EXISTS "
                     + qualifyTable(tableId)
                     + " ("
@@ -397,14 +388,6 @@ public interface JdbcDialect extends Serializable {
         @Override
         public String buildAddColumnSql(TableId tableId, Column column) {
             return "ALTER TABLE " + qualifyTable(tableId) + " ADD COLUMN IF NOT EXISTS " + columnDef(column);
-        }
-
-        @Override
-        public String buildDropColumnSql(TableId tableId, String columnName) {
-            return "ALTER TABLE "
-                    + qualifyTable(tableId)
-                    + " DROP COLUMN IF EXISTS "
-                    + quoteIdentifier(columnName);
         }
 
         @Override
@@ -538,7 +521,6 @@ public interface JdbcDialect extends Serializable {
         @Override
         public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema)
                 throws SQLException {
-            ensureNamespaceExists(conn, tableId.getSchemaName());
             String qualified = qualifyTable(tableId);
             String sql = "IF OBJECT_ID(N'"
                     + qualified.replace("'", "''")
@@ -555,11 +537,6 @@ public interface JdbcDialect extends Serializable {
         @Override
         public String buildAddColumnSql(TableId tableId, Column column) {
             return "ALTER TABLE " + qualifyTable(tableId) + " ADD " + columnDef(column);
-        }
-
-        @Override
-        public String buildDropColumnSql(TableId tableId, String columnName) {
-            return "ALTER TABLE " + qualifyTable(tableId) + " DROP COLUMN " + quoteIdentifier(columnName);
         }
 
         @Override
@@ -687,7 +664,6 @@ public interface JdbcDialect extends Serializable {
         @Override
         public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema)
                 throws SQLException {
-            ensureNamespaceExists(conn, tableId.getSchemaName());
             String sql = "CREATE TABLE IF NOT EXISTS "
                     + qualifyTable(tableId)
                     + " ("
@@ -701,11 +677,6 @@ public interface JdbcDialect extends Serializable {
         @Override
         public String buildAddColumnSql(TableId tableId, Column column) {
             return "ALTER TABLE " + qualifyTable(tableId) + " ADD COLUMN " + columnDef(column);
-        }
-
-        @Override
-        public String buildDropColumnSql(TableId tableId, String columnName) {
-            return "ALTER TABLE " + qualifyTable(tableId) + " DROP COLUMN " + quoteIdentifier(columnName);
         }
 
         @Override

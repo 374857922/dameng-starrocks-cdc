@@ -214,6 +214,7 @@ public class CdcWebServer {
 
         String auditUser = "";
         String auditResource = path;
+        boolean auditRead = false;
         try {
             // Public endpoints
             if ("GET".equals(method) && "/api/health".equals(path)) {
@@ -554,6 +555,7 @@ public class CdcWebServer {
                 PlatformModels.DataSourceConfig saved;
                 synchronized (taskRunnerService) {
                     taskRunnerService.requireNoRepair(ds, ds.id == null ? null : store.findDataSource(ds.id));
+                    taskRunnerService.requireDataSourceIdle(ds.id);
                     saved = store.saveDataSource(ds);
                 }
                 auditResource = "/api/datasources/" + saved.id;
@@ -592,6 +594,7 @@ public class CdcWebServer {
                     PlatformModels.DataSourceConfig saved;
                     synchronized (taskRunnerService) {
                         taskRunnerService.requireNoRepair(ds, store.findDataSource(dsId));
+                        taskRunnerService.requireDataSourceIdle(dsId);
                         saved = store.saveDataSource(ds);
                     }
                     for (var task : store.listTasks()) {
@@ -607,6 +610,7 @@ public class CdcWebServer {
                     boolean deleted;
                     synchronized (taskRunnerService) {
                         taskRunnerService.requireNoRepair(store.findDataSource(dsId));
+                        taskRunnerService.requireDataSourceIdle(dsId);
                         deleted = store.deleteDataSource(dsId);
                     }
                     sendJson(ex, 200, Map.of("deleted", deleted));
@@ -639,21 +643,29 @@ public class CdcWebServer {
                     return;
                 }
                 if (parts.length == 2 && "preview-tables".equals(parts[1]) && "GET".equals(method)) {
+                    requireAdmin(session);
                     var ds = requireDataSource(dsId);
                     var query = parseQuery(ex.getRequestURI().getRawQuery());
                     sendJson(ex, 200, diagnosticService.listPreviewTargetTables(ds, query.get("database")));
                     return;
                 }
                 if (parts.length == 2 && "preview".equals(parts[1]) && "GET".equals(method)) {
+                    auditRead = true;
+                    requireAdmin(session);
                     PlatformModels.DataSourceConfig ds = requireDataSource(dsId);
                     Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+                    String database = q.getOrDefault("database", "");
+                    String table = q.getOrDefault("table", "");
+                    if (database.matches("[A-Za-z0-9_]{1,128}") && table.matches("[A-Za-z0-9_]{1,128}")) {
+                        auditResource = path + "/" + database + "." + table;
+                    }
                     sendJson(
                             ex,
                             200,
                             diagnosticService.previewTargetTable(
                                     ds,
-                                    q.getOrDefault("database", ""),
-                                    q.getOrDefault("table", "")));
+                                    database,
+                                    table));
                     return;
                 }
             }
@@ -685,20 +697,10 @@ public class CdcWebServer {
                 var outcomes = new ArrayList<Map<String,Object>>();
                 for (String id : family.members()) {
                     try {
-                        Map<String,Object> runtime;
-                        synchronized (taskRunnerService) {
-                            var state = taskRunnerService.getRuntimeStatus(id);
-                            if ("stop".equals(action[1])) {
-                                store.setTaskDesiredRunning(id, false);
-                                runtime = taskRunnerService.stopTask(id);
-                            } else {
-                                runtime = TaskRunnerService.isActive(String.valueOf(state.get("status"))) ? state
-                                        : taskRunnerService.queueStart(id);
-                                store.setTaskDesiredRunning(id, true);
-                            }
-                        }
+                        var runtime = "stop".equals(action[1]) ? taskRunnerService.operatorStop(id)
+                                : taskRunnerService.operatorStart(id, true, true);
                         outcomes.add(Map.of("id",id,"status",String.valueOf(runtime.get("status"))));
-                    } catch (RuntimeException e) {
+                    } catch (Exception e) {
                         outcomes.add(Map.of("id",id,"status","REJECTED","error",String.valueOf(e.getMessage())));
                     }
                 }
@@ -790,7 +792,8 @@ public class CdcWebServer {
                             var task = requireTask(id);
                             if (start && (TaskRunnerService.remoteCluster(task) != null
                                     || task.workerNode != null && !task.workerNode.isBlank())) requireAdmin(session);
-                            runtime = start ? taskRunnerService.queueStart(id) : taskRunnerService.stopTask(id);
+                            runtime = start ? taskRunnerService.operatorStart(id, true, false)
+                                    : taskRunnerService.operatorStop(id);
                         }
                         rows.add(Map.of("id", id, "status", runtime.get("status")));
                     } catch (Exception e) {
@@ -1077,8 +1080,7 @@ public class CdcWebServer {
                         var task = requireTask(taskId);
                         if (TaskRunnerService.remoteCluster(task) != null
                                 || task.workerNode != null && !task.workerNode.isBlank()) requireAdmin(session);
-                        runtime = taskRunnerService.requestStart(taskId);
-                        store.setTaskDesiredRunning(taskId, true);
+                        runtime = taskRunnerService.operatorStart(taskId, false, false);
                     }
                     sendJson(ex, 200, runtime);
                     return;
@@ -1091,8 +1093,7 @@ public class CdcWebServer {
                     return;
                 }
                 if (parts.length == 2 && "stop".equals(parts[1]) && "POST".equals(method)) {
-                    store.setTaskDesiredRunning(taskId, false);
-                    sendJson(ex, 200, taskRunnerService.stopTask(taskId));
+                    sendJson(ex, 200, taskRunnerService.operatorStop(taskId));
                     return;
                 }
                 if(parts.length==2&&"confirm-remote-stopped".equals(parts[1])&&"POST".equals(method)){
@@ -1103,10 +1104,8 @@ public class CdcWebServer {
                 }
                 if (parts.length == 2 && "reset-position".equals(parts[1]) && "POST".equals(method)) {
                     requireAdmin(session);
-                    var task = requireTask(taskId);
-                    store.setTaskDesiredRunning(task.id, false);
-                    taskRunnerService.discardPosition(task.id);
-                    sendJson(ex, 200, enrichTask(task));
+                    taskRunnerService.operatorResetPosition(taskId);
+                    sendJson(ex, 200, enrichTask(requireTask(taskId)));
                     return;
                 }
                 if (parts.length == 2 && "quality-schedule".equals(parts[1])) {
@@ -1354,7 +1353,7 @@ public class CdcWebServer {
             LOG.error("API error on {} {}", method, path, e);
             sendJson(ex, 500, Map.of("error", e.getMessage() == null ? e.toString() : e.getMessage()));
         } finally {
-            if (!"GET".equals(method) || "/api/config/backup".equals(path) || "/api/audit/export".equals(auditResource)) {
+            if (auditRead || !"GET".equals(method) || "/api/config/backup".equals(path) || "/api/audit/export".equals(auditResource)) {
                 try {
                     auditLog.append(new AuditLog.Entry(
                             System.currentTimeMillis(), auditUser, ex.getRemoteAddress().getAddress().getHostAddress(),

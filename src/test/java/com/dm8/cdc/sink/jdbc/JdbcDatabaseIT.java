@@ -354,6 +354,28 @@ class JdbcDatabaseIT {
     }
 
     @Test
+    void secondaryUniqueIndexIsRejectedAtCreateAndAfterRestore() throws Exception {
+        var schema = schema(DataTypes.STRING());
+        try (var f = new Fixture(schema, true)) {
+            String index = dialect.quoteIdentifier(f.table.getTableName() + "_u");
+            try (var conn = connect(); var statement = conn.createStatement()) {
+                statement.execute("CREATE UNIQUE INDEX " + index + " ON " + f.qualified
+                        + " (" + dialect.quoteIdentifier("tenant") + ")");
+            }
+            var metadataFailure = assertThrows(org.apache.flink.cdc.common.exceptions.SchemaEvolveException.class,
+                    f::checkMetadata);
+            assertTrue(metadataFailure.getMessage().contains("secondary or unverified unique index"));
+            try (var writer = new JdbcEventSinkWriter(config(false))) {
+                writer.write(f.event(), null);
+                writer.write(DataChangeEvent.insertEvent(f.table, row(schema, 1, 1, "body", null, null)), null);
+                var failure = assertThrows(IOException.class, () -> writer.flush(false));
+                assertTrue(failure.getMessage().contains("secondary or unverified unique index"));
+            }
+            assertEquals(0, f.count());
+        }
+    }
+
+    @Test
     void targetRowErrorStopsFollowingWritesAndProducesIncident(@TempDir Path dir) throws Exception {
         var schema = schema(DataTypes.VARCHAR(8));
         try (var f = new Fixture(schema, true)) {

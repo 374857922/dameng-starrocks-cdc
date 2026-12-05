@@ -1428,6 +1428,39 @@ public class DiagnosticService {
     // Unified Target Namespace (Database/Schema) List, Create & Preview
     // -------------------------------------------------------------------------
 
+    void requireTargetNamespaces(PlatformModels.DataSourceConfig ds, java.util.Set<String> namespaces)
+            throws SQLException {
+        if (namespaces.isEmpty()) return;
+        String type = ds.type.strip().toLowerCase(Locale.ROOT);
+        String url = "starrocks".equals(type) ? PipelineYamlBuilder.starRocksSinkJdbcUrl(ds) : buildJdbcUrl(ds);
+        try (Connection conn = DriverManager.getConnection(url, ds.username, ds.password)) {
+            requireTargetNamespaces(conn, type, namespaces);
+        }
+    }
+
+    static void requireTargetNamespaces(Connection conn, String type, java.util.Set<String> namespaces)
+            throws SQLException {
+        String sql = switch (type) {
+            case "starrocks", "mysql", "mariadb", "tidb", "oceanbase", "doris" -> "SHOW DATABASES";
+            case "dameng" -> "SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$ = 'SCH'";
+            case "sqlserver" -> "SELECT name FROM sys.schemas";
+            default -> "SELECT schema_name FROM information_schema.schemata";
+        };
+        var missing = new java.util.TreeSet<>(namespaces);
+        try (Statement statement = conn.createStatement()) {
+            statement.setQueryTimeout(30);
+            try (ResultSet rows = statement.executeQuery(sql)) {
+                while (rows.next()) {
+                    missing.remove(rows.getString(1));
+                }
+            }
+        }
+        if (!missing.isEmpty()) {
+            throw new IllegalStateException("目标库或 Schema 不存在或不可见，请管理员先创建并授权: "
+                    + String.join(", ", missing));
+        }
+    }
+
     public Map<String, Object> listTargetNamespaces(PlatformModels.DataSourceConfig ds) throws SQLException {
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         List<String> list = new ArrayList<>();

@@ -183,6 +183,8 @@ source:
 
 `scan.startup.mode: initial` 的全量快照由连接器执行 `SELECT ... AS OF SCN` 闪回查询，需要实例开启 `ENABLE_FLASHBACK=1`。该参数是动态系统参数，DBA 可在线执行 `SP_SET_PARA_VALUE(1, 'ENABLE_FLASHBACK', 1)`（同时写入内存和 `dm.ini`），无需重启；闪回只覆盖开启之后的版本，回溯窗口由 `UNDO_RETENTION` 决定。未开启时快照失败并反复重启；`latest-offset` 只采集表结构，不受影响。
 
+达梦 Debezium 的 `latest-offset` 检查点只有在包含连接器返回的采集位点时才能恢复。如果停止前尚未记录位点，恢复会报错，不会自动从最新位点开始。请使用包含位点的检查点恢复，或在确认可接受跳过未采集变更后，手动重置同步位点。
+
 全量快照通过 JDBC 读取 CLOB。达梦 Debezium 连接器在 `lob.enabled=false` 时只返回达梦驱动对象内部已加载的部分，行外 CLOB 会被写成空串且不报错。采集进程在内存中修补连接器的 `DMValueConverters`，让快照中的 CLOB 总是完整读取；增量仍保持 `lob.enabled=false`，行外 CLOB 走上文的占位符与回查逻辑。
 
 设置 `CDC_DM_DEBEZIUM_LOB_POLICY` 选择策略：`STRICT`（默认）拒绝不完整后镜像；`SCN_LOOKUP`（实验）要求事件 `source.commit_scn` 为正整数，按 `AS OF SCN` 读取事务提交时的 CLOB，查询失败、位点缺失或行不存在时停止，绝不回退至最新值。须实测 达梦增量事件的提交 SCN 语义、闪回保留窗口、同一事务多次修改以及跨 DDL；不能用于逐版本审计。`LATEST_LOOKUP` 仅读取最新状态；未指定新策略时，旧开关 `CDC_DM_DEBEZIUM_LOB_LOOKUP=true` 仍选择此模式。采集进程使用源连接和主键回查 CLOB/TEXT 正文，每条事件最多回查 4,194,304 个 Java 字符单元。前镜像中缺失的 LOB 正文不会回查，主键保留。回查时源行已不存在，说明流中后面还有它的 DELETE：插入事件直接丢弃，更新事件改为按前镜像删除目标行，采集日志以 WARN 记录表名和主键。超过回查上限或遇到二进制 LOB 后镜像占位符时，任务报错并保留失败批次的位点。

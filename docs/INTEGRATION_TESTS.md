@@ -4,7 +4,7 @@ The `jdbc-integration` Maven profile runs real JDBC target tests (not mocks). Wh
 
 ## Local licensed database acceptance
 
-Use a dedicated disposable database/account/schema, never production. The suite creates uniquely named `dsp_it_*` tables, performs test DML, then drops only its own tables. The account needs create/drop table, DML and metadata privileges inside that namespace; do not use SYSDBA on a shared database. A killed test may leave its uniquely named fixture for operator cleanup.
+Use a dedicated disposable database/account/schema, never production. The suite creates uniquely named `dsp_it_*` tables and indexes, performs test DML, then drops only its own tables. The account needs create/drop table, create index, DML and metadata privileges inside that namespace; do not use SYSDBA on a shared database. A killed test may leave its uniquely named fixture for operator cleanup.
 
 Linux/macOS example (adjust to your authorized test instance):
 

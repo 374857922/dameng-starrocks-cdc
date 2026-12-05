@@ -98,8 +98,27 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
     }
 
     /** {@code projection} is the projection state captured at the same BatchEnd as {@code position}. */
-    record Split(String splitId, DirectCaptureProtocol.Position position, String projection) implements SourceSplit {}
+    record Split(String splitId, DirectCaptureProtocol.Position position, String projection, boolean unpositioned) implements SourceSplit {
+        Split(String splitId, DirectCaptureProtocol.Position position, String projection) {
+            this(splitId, position, projection, false);
+        }
+    }
     record Assignment(Split pending) {}
+
+    private static final String MISSING_POSITION = "DM8 latest-offset checkpoint has no source position; "
+            + "restore a checkpoint with a source position or explicitly reset the sync position before restarting";
+
+    private Split checkpointSplit(Split split) {
+        // The only authoritative position is a connector batch offset, not schema history or phase metrics.
+        if (split != null && split.position() == null && !split.unpositioned() && latestOffset()) {
+            return new Split(split.splitId(), null, null, true);
+        }
+        return split;
+    }
+
+    private boolean latestOffset() {
+        return "schema_only".equals(settings.get("snapshot.mode"));
+    }
 
     @Override public Boundedness getBoundedness() { return Boundedness.CONTINUOUS_UNBOUNDED; }
     @Override public TypeInformation<Event> getProducedType() { return new EventTypeInfo(); }
@@ -137,20 +156,25 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
                 }
                 pending = splits.get(0);
             }
-            @Override public Assignment snapshotState(long id) { return new Assignment(pending); }
+            @Override public Assignment snapshotState(long id) { return new Assignment(checkpointSplit(pending)); }
             @Override public void close() {}
         };
     }
 
     @Override public SimpleVersionedSerializer<Split> getSplitSerializer() {
         return new SimpleVersionedSerializer<>() {
-            // Version 2 adds the projection state; version 1 splits also predate the current identity.
-            @Override public int getVersion() { return 2; }
+            // Version 3 records whether a latest-offset checkpoint completed without any source position.
+            // Version 2 added projection state; version 1 splits predate the current identity.
+            @Override public int getVersion() { return 3; }
             @Override public byte[] serialize(Split split) throws IOException { return JSON.writeValueAsBytes(split); }
             @Override public Split deserialize(int version, byte[] bytes) throws IOException {
-                if (version != 2) throw new IOException("Unsupported DM8 Debezium split version " + version
+                if (version != 2 && version != 3) throw new IOException("Unsupported DM8 Debezium split version " + version
                         + "; restart the task without its old checkpoint");
-                return JSON.readValue(bytes, Split.class);
+                Split split = JSON.readValue(bytes, Split.class);
+                if (split.position() == null && (split.unpositioned() || version == 2 && latestOffset())) {
+                    throw new IOException(MISSING_POSITION);
+                }
+                return split;
             }
         };
     }
@@ -163,7 +187,7 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
                 return assignment.pending() == null ? new byte[0] : splits.serialize(assignment.pending());
             }
             @Override public Assignment deserialize(int version, byte[] bytes) throws IOException {
-                if (version != getVersion()) throw new IOException("Unsupported DM8 Debezium assignment version");
+                if (version != 2 && version != getVersion()) throw new IOException("Unsupported DM8 Debezium assignment version");
                 return new Assignment(bytes.length == 0 ? null : splits.deserialize(version, bytes));
             }
         };
@@ -194,7 +218,11 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             if (split != null || splits.size() != 1 || !identity.equals(splits.get(0).splitId())) {
                 throw new IllegalStateException("DM8 Debezium checkpoint does not match source configuration");
             }
-            split = splits.get(0);
+            Split assignedSplit = splits.get(0);
+            if (assignedSplit.position() == null && assignedSplit.unpositioned()) {
+                throw new IllegalStateException(MISSING_POSITION);
+            }
+            split = assignedSplit;
             projection = newProjection(split.projection());
             initialSchemas.addAll(projection.schemas());
             assigned.complete(null);
@@ -247,8 +275,8 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             settings.forEach(properties::setProperty);
             properties.setProperty("database.history.file.filename", history.toString());
             properties.setProperty("capture.connector.jar", worker.connectorJar());
-            if (split.position() != null) {
-                var position = split.position();
+            var position = split.position();
+            if (position != null) {
                 byte[] historyBytes = position.schemaHistory().getBytes(StandardCharsets.UTF_8);
                 Files.write(history, historyBytes);
                 Path seed = scratch.resolve("restore.json");
@@ -276,7 +304,7 @@ final class DirectDamengSource implements Source<Event, DirectDamengSource.Split
             if (split == null) return List.of();
             var position = session == null ? null : session.snapshot(id);
             if (position != null) split = new Split(identity, position, projectionAtBatchEnd);
-            return List.of(split);
+            return List.of(checkpointSplit(split));
         }
 
         @Override public void notifyCheckpointComplete(long id) throws IOException {

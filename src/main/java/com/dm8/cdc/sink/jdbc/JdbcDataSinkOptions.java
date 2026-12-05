@@ -78,7 +78,7 @@ public final class JdbcDataSinkOptions {
     public static final ConfigOption<Boolean> IGNORE_DROP_COLUMN =
             ConfigOptions.key("ignore-drop-column")
                     .booleanType()
-                    .defaultValue(false)
+                    .defaultValue(true)
                     .withDescription(
-                            "Safety mode for multi-city provincial aggregation: ignore DROP COLUMN DDL so one city cannot drop columns used by other cities.");
+                            "Ignore source DROP COLUMN events and retain target columns for checkpoint replay. If false, DROP COLUMN events fail; automatic physical column deletion is never supported.");
 }
