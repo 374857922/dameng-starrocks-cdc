@@ -21,18 +21,23 @@ import java.util.concurrent.*;
 public final class JdbcBatchSyncService implements AutoCloseable {
     public record Input(String name, String sourceId, String targetId, String sourceTable,
                         String targetTable, String mode, String timeColumn, int intervalMinutes,
-                        int batchSize, int lookbackMinutes, String targetNamespace, Map<String,String> columnMapping) {
+                        int batchSize, int lookbackMinutes, String targetNamespace, Map<String,String> columnMapping, String cron) {
         public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
                      String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes){
-            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,null,null);
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,null,null,null);
         }
         public Input {
+            cron=cron==null||cron.isBlank()?null:cron.trim();
             columnMapping=columnMapping==null?Map.of():Map.copyOf(columnMapping);
         }
     }
     public record Job(String id, Input config, String fingerprint, boolean enabled, boolean requested,
                       long nextAt, String status, String watermark, long lastRows,
-                      long lastStarted, long lastFinished, String error) {}
+                      long lastStarted, long lastFinished, String error, List<Run> history) {
+        public Job {history=history==null?List.of():List.copyOf(history);}
+    }
+    public record Run(long started,long finished,String status,long committedRows,String watermark,String error) {}
+    @FunctionalInterface interface PageObserver {void committed(long rows,String idWatermark);}
     public record Ledger(List<Job> jobs) {}
     record Column(String type, String definition, String nullable, String extra, String collation) {}
     record Result(String watermark, long rows) {}
@@ -62,7 +67,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 if (j.id() == null || jobs.containsKey(j.id())) throw new IOException("Invalid JDBC batch job ID");
                 if ("RUNNING".equals(j.status())) {
                     j = new Job(j.id(),j.config(),j.fingerprint(),false,false,j.nextAt(),"INTERRUPTED",j.watermark(),
-                            j.lastRows(),j.lastStarted(),System.currentTimeMillis(),"上次执行中断，请核对目标后恢复；水位未推进");
+                            j.lastRows(),j.lastStarted(),System.currentTimeMillis(),"上次执行中断，请核对目标后恢复",appendHistory(j,"INTERRUPTED",System.currentTimeMillis(),j.lastRows(),j.watermark(),"执行中断"));
                 }
                 jobs.put(j.id(),j);
             }
@@ -86,7 +91,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             if (TaskRunnerService.sameEndpoint(other,t) && j.config().targetTable().equalsIgnoreCase(c.targetTable()))
                 throw new IllegalArgumentException("已有任务使用相同目标表");
         }
-        Job j = new Job(UUID.randomUUID().toString(),c,fingerprint(s,t),false,false,0,"IDLE",null,0,0,0,null);
+        Job j = new Job(UUID.randomUUID().toString(),c,fingerprint(s,t),false,false,0,"IDLE",null,0,0,0,null,List.of());
         save(j); return j;
     }
     public synchronized Job action(String id, String action) {
@@ -96,11 +101,11 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         long now = System.currentTimeMillis();
         switch (action) {
             case "resume" -> {
-                if (j.config().intervalMinutes() == 0) throw new IllegalArgumentException("手动任务没有定时周期");
-                j = new Job(id,j.config(),j.fingerprint(),true,false,now,"IDLE",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null);
+                if (j.config().intervalMinutes() == 0 && j.config().cron()==null) throw new IllegalArgumentException("手动任务没有定时周期");
+                j = new Job(id,j.config(),j.fingerprint(),true,false,j.config().cron()==null?now:nextAt(j.config(),now),"IDLE",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null,j.history());
             }
-            case "pause" -> j = new Job(id,j.config(),j.fingerprint(),false,false,j.nextAt(),"IDLE",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null);
-            case "run" -> j = new Job(id,j.config(),j.fingerprint(),j.enabled(),true,now,"QUEUED",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null);
+            case "pause" -> j = new Job(id,j.config(),j.fingerprint(),false,false,j.nextAt(),"IDLE",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null,j.history());
+            case "run" -> j = new Job(id,j.config(),j.fingerprint(),j.enabled(),true,now,"QUEUED",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null,j.history());
             case "delete" -> {
                 Map<String,Job> next = new LinkedHashMap<>(jobs); next.remove(id); replace(next); return j;
             }
@@ -121,7 +126,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                     .min(Comparator.comparingLong(Job::nextAt)).orElse(null);
             if (j == null) return;
             j = new Job(j.id(),j.config(),j.fingerprint(),j.enabled(),false,j.nextAt(),"RUNNING",
-                    j.watermark(),0,now,0,null);
+                    j.watermark(),0,now,0,null,j.history());
             save(j);
         }
         Result result = null;
@@ -137,7 +142,8 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 lease = runner.reserveRepair(s,t);
             }
             try (lease) {
-                result = execute(c,s,t,j.watermark());
+                String jobId=j.id();
+                result = execute(c,s,t,j.watermark(),(rows,mark)->progress(jobId,rows,mark));
             }
         } catch (Exception e) {
             // JDBC exception messages can include credentials, SQL values or server details.
@@ -148,16 +154,33 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         synchronized (this) {
             long now = System.currentTimeMillis();
             // Fail closed: any ambiguous commit or partial run requires operator review.
+            Job progress=jobs.get(j.id());
+            String status=error==null?"SUCCESS":"FAILED";
+            String mark=result==null?progress.watermark():result.watermark();
+            long rows=result==null?progress.lastRows():result.rows();
             Job end = new Job(j.id(),j.config(),j.fingerprint(),error == null && j.enabled(),false,
-                    now + TimeUnit.MINUTES.toMillis(j.config().intervalMinutes()),error == null ? "SUCCESS" : "FAILED",
-                    result == null ? j.watermark() : result.watermark(),result == null ? 0 : result.rows(),
-                    j.lastStarted(),now,error);
+                    error==null?nextAt(j.config(),now):now,status,mark,rows,j.lastStarted(),now,error,
+                    appendHistory(progress,status,now,rows,mark,error));
             try { save(end); }
             catch (RuntimeException e) {
                 // Keep RUNNING in memory and on disk; never dispatch again after a ledger failure.
                 LOG.error("JDBC batch {} cannot persist final result; restart and reconcile", j.id());
             }
         }
+    }
+    private static List<Run> appendHistory(Job j,String status,long finished,long rows,String mark,String error){
+        List<Run> h=new ArrayList<>(j.history());
+        h.add(new Run(j.lastStarted(),finished,status,rows,mark,error));
+        return List.copyOf(h.subList(Math.max(0,h.size()-32),h.size()));
+    }
+    private static long nextAt(Input c,long now){
+        return c.cron()==null?now+TimeUnit.MINUTES.toMillis(c.intervalMinutes()):JdbcBatchSchedule.next(c.cron(),now);
+    }
+    private synchronized void progress(String id,long rows,String idWatermark){
+        Job j=jobs.get(id);
+        if(j==null||!"RUNNING".equals(j.status()))throw new IllegalStateException("任务状态已改变");
+        save(new Job(j.id(),j.config(),j.fingerprint(),j.enabled(),false,j.nextAt(),j.status(),
+                idWatermark==null?j.watermark():idWatermark,rows,j.lastStarted(),0,null,j.history()));
     }
     private DataSourceConfig endpoint(String id,boolean source) {
         DataSourceConfig ds = store.findDataSource(id);
@@ -204,6 +227,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 || c.batchSize() < 1 || c.batchSize() > 1000 || c.lookbackMinutes() < 0 || c.lookbackMinutes() > 1440
                 || c.mode() == null || !Set.of("FULL","ID","TIME").contains(c.mode()))
             throw new IllegalArgumentException("无效 JDBC 同步配置");
+        if(c.cron()!=null){if(c.intervalMinutes()!=0)throw new IllegalArgumentException("Cron 与固定间隔互斥");JdbcBatchSchedule.next(c.cron(),System.currentTimeMillis());}
         identifier(c.sourceTable()); identifier(c.targetTable());
         if(c.targetNamespace()!=null&&!c.targetNamespace().isBlank())identifier(c.targetNamespace());
         if(c.columnMapping().size()>128)throw new IllegalArgumentException("字段映射数量过多");
@@ -305,6 +329,9 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         }
     }
     static Result execute(Input c,DataSourceConfig src,DataSourceConfig dst,String watermark) throws SQLException {
+        return execute(c,src,dst,watermark,(rows,mark)->{});
+    }
+    static Result execute(Input c,DataSourceConfig src,DataSourceConfig dst,String watermark,PageObserver observer) throws SQLException {
         validate(c);
         try(Connection read=connect(src);Connection write=connect(dst)){
             utc(read,false);
@@ -427,6 +454,9 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                     if(!layout.star())try{write.rollback();}catch(SQLException failed){e.addSuppressed(failed);}throw e;
                 }
                 rows+=count;
+                // Only append-only ID jobs can resume across source snapshots at a page boundary.
+                // FULL/TIME jobs replay the window to avoid skipping rows changed before the old cursor.
+                if(count>0)observer.committed(rows,id?((BigDecimal)cursor.get(0)).toPlainString():null);
                 if(count<c.batchSize())break;
             }
             read.rollback();
