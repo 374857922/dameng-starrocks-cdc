@@ -10,7 +10,7 @@ import java.util.regex.*;
  * are outside the grammar. The result must match the configured base table layout.
  */
 final class JdbcBatchQuery {
-    record Plan(String sql,List<Object> parameters,Set<String> baseColumns,boolean baseStar) {
+    record Plan(String sql,List<Object> parameters,Set<String> baseColumns,boolean baseStar,Set<String> relations) {
         boolean preservesKeys(List<String> keys){return baseStar||baseColumns.containsAll(keys);}
     }
     private record Ref(String qualifier,String column) {
@@ -30,6 +30,7 @@ final class JdbcBatchQuery {
     private final List<Object> params=new ArrayList<>();
     private final String database,table;
     private final Set<String> aliases=new HashSet<>();
+    private final Set<String> relations=new HashSet<>();
     private int pos;
     private JdbcBatchQuery(String sql,String database,String table){
         if(sql==null||sql.isBlank()||sql.length()>8192)throw bad();
@@ -90,7 +91,7 @@ final class JdbcBatchQuery {
             }else if(fromBase&&(p.alias()==null||p.alias().equals(ref.column())))baseColumns.add(ref.column());
         }
         String sql="SELECT "+String.join(",",projections.stream().map(Projection::sql).toList())+" FROM "+from+where;
-        return new Plan(sql,List.copyOf(params),Set.copyOf(baseColumns),star);
+        return new Plan(sql,List.copyOf(params),Set.copyOf(baseColumns),star,Set.copyOf(relations));
     }
     private Relation relation(){
         String first=name(),db=database,t=first;
@@ -99,6 +100,7 @@ final class JdbcBatchQuery {
         String alias=take("AS")?name():null;
         var relation=new Relation(db,t,alias);
         if(!aliases.add(relation.qualifier()))throw bad();
+        relations.add(t);
         return relation;
     }
     private String predicates(boolean join){
