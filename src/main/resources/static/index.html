@@ -70,6 +70,7 @@
                 <button class="nav-item" data-tab="tasks">⚡ 同步任务配置</button>
                 <button class="nav-item hidden" data-tab="csv-import">数据接入</button>
                 <button class="nav-item hidden" data-tab="api-pull">API 拉取</button>
+                <button class="nav-item hidden" data-tab="jdbc-batch">JDBC 定时同步</button>
                 <button class="nav-item" data-tab="monitor">📜 实时日志与数据核验</button>
                 <button class="nav-item" data-tab="security">🔐 账号与安全</button>
             </nav>
@@ -286,6 +287,37 @@
                 </div>
             </section>
 
+            <section id="tab-jdbc-batch" class="tab-panel hidden">
+                <div class="card">
+                    <h3>JDBC 定时同步（实验版）</h3>
+                    <p>无需开启 MySQL Binlog。首版仅限两个不同 MySQL 实例、预建相同结构的 InnoDB 单整数主键表；不删除目标数据。请确保目标表没有其他写入者。</p>
+                    <form id="jdbc-batch-form">
+                        <div class="form-row">
+                            <label>任务名称<input id="jb-name" required maxlength="128"></label>
+                            <label>源数据源<select id="jb-source" required></select></label>
+                            <label>目标数据源<select id="jb-target" required></select></label>
+                        </div>
+                        <div class="form-row">
+                            <label>源表<input id="jb-source-table" required maxlength="64"></label>
+                            <label>目标表<input id="jb-target-table" required maxlength="64"></label>
+                            <label>同步模式<select id="jb-mode"><option value="FULL">全量 UPSERT</option><option value="ID">自增主键增量（仅追加）</option><option value="TIME">更新时间增量</option></select></label>
+                        </div>
+                        <div class="form-row">
+                            <label>更新时间字段（TIME 模式）<input id="jb-time" placeholder="update_time" maxlength="64"></label>
+                            <label>执行间隔（分钟，0=手动）<input id="jb-interval" type="number" min="0" max="1440" value="5" required></label>
+                            <label>每页行数<input id="jb-size" type="number" min="1" max="1000" value="500" required></label>
+                            <label>时间回看（分钟）<input id="jb-lookback" type="number" min="1" max="1440" value="10" required></label>
+                        </div>
+                        <button class="btn btn-primary" type="submit">创建任务（默认暂停）</button>
+                    </form>
+                    <p id="jb-message" role="status"></p>
+                </div>
+                <div class="card">
+                    <h3>任务与运行状态</h3>
+                    <button class="btn btn-outline" id="jb-refresh">刷新</button>
+                    <div id="jb-list"></div>
+                </div>
+            </section>
             <section id="tab-api-pull" class="tab-panel hidden">
                 <div class="card">
                     <div class="card-header"><h3>全局运行设置</h3></div>
