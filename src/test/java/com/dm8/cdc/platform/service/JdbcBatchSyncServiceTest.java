@@ -26,6 +26,17 @@ class JdbcBatchSyncServiceTest {
         assertEquals("INSERT INTO `db`.`orders` (`id`,`name`) VALUES (?,?) ON DUPLICATE KEY UPDATE `name`=VALUES(`name`)",
                 JdbcBatchSyncService.upsert(JdbcBatchSyncService.table("db","orders"),List.of("id","name"),"id"));
     }
+    @Test void restrictedQueryParser() {
+        var plan=JdbcBatchQuery.parse("SELECT o.id,o.name FROM orders AS o INNER JOIN extra AS e ON o.id=e.id WHERE e.name = 'O''Brien' AND o.id>=10","batch_test","orders");
+        assertTrue(plan.preservesKeys(List.of("id")));
+        assertEquals(List.of("O'Brien",new java.math.BigDecimal("10")),plan.parameters());
+        assertFalse(plan.sql().contains("O'Brien"));
+        assertThrows(IllegalArgumentException.class,()->JdbcBatchQuery.parse("SELECT * FROM orders; DELETE FROM orders","batch_test","orders"));
+        assertThrows(IllegalArgumentException.class,()->JdbcBatchQuery.parse("SELECT SLEEP(1) FROM orders","batch_test","orders"));
+        assertThrows(IllegalArgumentException.class,()->JdbcBatchQuery.parse("SELECT * FROM orders INTO OUTFILE 'x'","batch_test","orders"));
+        assertThrows(IllegalArgumentException.class,()->JdbcBatchQuery.parse("SELECT * FROM other.orders","batch_test","orders"));
+        assertFalse(JdbcBatchQuery.parse("SELECT name FROM orders","batch_test","orders").preservesKeys(List.of("id")));
+    }
     @Test void compositeCursorAndCron() {
         var params=new java.util.ArrayList<Object>();
         assertEquals("((`tenant` > ?) OR (`tenant` = ? AND `code` > ?))",
@@ -53,6 +64,22 @@ class JdbcBatchSyncServiceTest {
             t.execute("DROP TABLE IF EXISTS batch_auto");
             var auto=new JdbcBatchSyncService.Input("auto","source","target","batch_composite","batch_auto","FULL",null,0,2,0,null,java.util.Map.of("payload","renamed"),null,true);
             assertEquals(3,JdbcBatchSyncService.execute(auto,source,target,null).rows());
+            t.execute("DELETE FROM batch_auto");
+            s.execute("DROP TABLE IF EXISTS batch_filter");
+            s.execute("CREATE TABLE batch_filter(tenant INT PRIMARY KEY) ENGINE=InnoDB");
+            s.execute("INSERT INTO batch_filter VALUES (1)");
+            var custom=new JdbcBatchSyncService.Input("custom","source","target","batch_composite","batch_auto","FULL",null,0,1,0,null,java.util.Map.of("payload","renamed"),null,false,
+                "SELECT c.* FROM batch_composite AS c JOIN batch_filter AS f ON c.tenant=f.tenant WHERE c.code <> 'z'");
+            assertEquals(2,JdbcBatchSyncService.execute(custom,source,target,null).rows());
+            s.execute("DROP TABLE IF EXISTS batch_fanout");
+            s.execute("CREATE TABLE batch_fanout(id INT PRIMARY KEY,tenant INT) ENGINE=InnoDB");
+            s.execute("INSERT INTO batch_fanout VALUES (1,1),(2,1)");
+            var fanout=new JdbcBatchSyncService.Input("custom","source","target","batch_composite","batch_auto","FULL",null,0,1,0,null,java.util.Map.of("payload","renamed"),null,false,
+                "SELECT c.* FROM batch_composite AS c JOIN batch_fanout AS f ON c.tenant=f.tenant");
+            assertThrows(IllegalArgumentException.class,()->JdbcBatchSyncService.execute(fanout,source,target,null));
+            t.execute("DELETE FROM batch_auto");
+            assertEquals(3,JdbcBatchSyncService.execute(auto,source,target,null).rows());
+
             try(ResultSet result=t.executeQuery("SELECT COUNT(*) FROM batch_auto")){assertTrue(result.next());assertEquals(3,result.getInt(1));}
 
             try(ResultSet result=t.executeQuery("SELECT COUNT(*) FROM batch_composite")){assertTrue(result.next());assertEquals(3,result.getInt(1));}
