@@ -21,17 +21,23 @@ import java.util.concurrent.*;
 public final class JdbcBatchSyncService implements AutoCloseable {
     public record Input(String name, String sourceId, String targetId, String sourceTable,
                         String targetTable, String mode, String timeColumn, int intervalMinutes,
-                        int batchSize, int lookbackMinutes, String targetNamespace, Map<String,String> columnMapping, String cron, boolean autoCreate) {
+                        int batchSize, int lookbackMinutes, String targetNamespace, Map<String,String> columnMapping, String cron, boolean autoCreate, String sourceQuery) {
         public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
                      String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes){
-            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,null,null,null,false);
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,null,null,null,false,null);
         }
         public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
                      String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes,String targetNamespace,
                      Map<String,String> columnMapping,String cron){
-            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,targetNamespace,columnMapping,cron,false);
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,targetNamespace,columnMapping,cron,false,null);
+        }
+        public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
+                     String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes,String targetNamespace,
+                     Map<String,String> columnMapping,String cron,boolean autoCreate){
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,targetNamespace,columnMapping,cron,autoCreate,null);
         }
         public Input {
+            sourceQuery=sourceQuery==null||sourceQuery.isBlank()?null:sourceQuery.trim();
             cron=cron==null||cron.isBlank()?null:cron.trim();
             columnMapping=columnMapping==null?Map.of():Map.copyOf(columnMapping);
         }
@@ -90,6 +96,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         if (closed || jobs.size() >= 64) throw new IllegalStateException("任务数量已达上限或服务已关闭");
         DataSourceConfig s = endpoint(c.sourceId(),true), t = endpoint(c.targetId(),false);
         namespace(c,t);
+        if(c.sourceQuery()!=null)JdbcBatchQuery.parse(c.sourceQuery(),s.databaseName,c.sourceTable());
         if(c.autoCreate()&&!"mysql".equalsIgnoreCase(t.type))throw new IllegalArgumentException("自动建表目前仅支持 MySQL");
         if (TaskRunnerService.sameEndpoint(s,t)) throw new IllegalArgumentException("首版不允许同一数据库实例作为源和目标");
         for (Job j : jobs.values()) {
@@ -235,6 +242,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             throw new IllegalArgumentException("无效 JDBC 同步配置");
         if(c.cron()!=null){if(c.intervalMinutes()!=0)throw new IllegalArgumentException("Cron 与固定间隔互斥");JdbcBatchSchedule.next(c.cron(),System.currentTimeMillis());}
         identifier(c.sourceTable()); identifier(c.targetTable());
+        if(c.sourceQuery()!=null&&(!"FULL".equals(c.mode())||c.sourceQuery().length()>8192))throw new IllegalArgumentException("自定义 SQL 仅支持全量 UPSERT，最长8192字符");
         if(c.targetNamespace()!=null&&!c.targetNamespace().isBlank())identifier(c.targetNamespace());
         if(c.columnMapping().size()>128)throw new IllegalArgumentException("字段映射数量过多");
         c.columnMapping().forEach((a,b)->{identifier(a);identifier(b);});
@@ -276,7 +284,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         defs.add("PRIMARY KEY ("+String.join(",",keys.stream().map(mapping::get).map(JdbcBatchSyncService::identifier).toList())+")");
         return "CREATE TABLE "+to+" ("+String.join(",",defs)+") ENGINE=InnoDB";
     }
-    private static Map<String,Column> columns(Connection c,String db,String name) throws SQLException {
+    private static void requireInnoDb(Connection c,String db,String name) throws SQLException {
         try (PreparedStatement p=c.prepareStatement("SELECT ENGINE,TABLE_TYPE FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ?")) {
             p.setQueryTimeout(60);p.setString(1,db);p.setString(2,name);
             try(ResultSet r=p.executeQuery()){
@@ -284,6 +292,9 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                     throw new IllegalArgumentException("只支持预建 InnoDB 基表");
             }
         }
+    }
+    private static Map<String,Column> columns(Connection c,String db,String name) throws SQLException {
+        requireInnoDb(c,db,name);
         Map<String,Column> result = new LinkedHashMap<>();
         try(PreparedStatement p=c.prepareStatement("SELECT COLUMN_NAME,DATA_TYPE,COLUMN_TYPE,IS_NULLABLE,EXTRA,COLLATION_NAME FROM information_schema.COLUMNS WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ? ORDER BY ORDINAL_POSITION")){
             p.setQueryTimeout(60);p.setString(1,db);p.setString(2,name);
@@ -384,6 +395,12 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             Map<String,String> map=mapping(c,names);
             List<String> targetNames=names.stream().map(map::get).toList(),targetKeys=keys.stream().map(map::get).toList();
             String from=table(src.databaseName,c.sourceTable());
+            JdbcBatchQuery.Plan queryPlan=null;
+            if(c.sourceQuery()!=null){
+                queryPlan=JdbcBatchQuery.parse(c.sourceQuery(),src.databaseName,c.sourceTable());
+                for(String relation:queryPlan.relations())requireInnoDb(read,src.databaseName,relation);
+                if(!queryPlan.preservesKeys(keys))throw new IllegalArgumentException("自定义 SQL 必须直接输出源表物理主键");
+            }
             for(String k:keys){
                 Column col=cols.get(k);
                 if(!NUMERIC_KEYS.contains(col.type())&&!("varchar".equals(col.type())&&col.collation()!=null&&col.collation().endsWith("_bin")))
@@ -398,6 +415,8 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 if(t==null||!Set.of("datetime","timestamp").contains(t.type())||!"NO".equals(t.nullable()))
                     throw new IllegalArgumentException("时间字段必须为非空 DATETIME/TIMESTAMP");
             }
+            read.setReadOnly(true);read.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);read.setAutoCommit(false);
+            if(queryPlan!=null)verifyQuery(read,from,queryPlan,names,keys);
             JdbcBatchTarget.Layout layout;
             if(!cross){
                 utc(write,true);
@@ -417,8 +436,8 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                     throw new IllegalArgumentException("跨库暂不支持 MySQL TIMESTAMP 时区语义，请使用 DATETIME");
                 layout=JdbcBatchTarget.prepare(write,dst,ns,c.targetTable(),read,from,names,keys,map);
             }
-            read.setReadOnly(true);read.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);read.setAutoCommit(false);
             write.setAutoCommit(layout.star());
+            if(queryPlan!=null)from="("+queryPlan.sql()+") AS batch_source";
             String pk=identifier(key), tc=time?identifier(c.timeColumn()):null;
             String fields=String.join(",",names.stream().map(JdbcBatchSyncService::identifier).toList());
             boolean id="ID".equals(c.mode());
@@ -452,6 +471,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             while(true){
                 if(Thread.currentThread().isInterrupted())throw new SQLException("Interrupted","57014");
                 List<Object> params=new ArrayList<>();
+                if(queryPlan!=null)params.addAll(queryPlan.parameters());
                 StringBuilder query=new StringBuilder("SELECT "+fields+" FROM "+from+" WHERE 1=1");
                 if(time){
                     query.append(" AND ").append(tc).append(" < ?");params.add(end);
@@ -509,6 +529,34 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             read.rollback();
             return new Result(time?end:("ID".equals(c.mode())?upper.toPlainString():null),rows);
         }
+    }
+    private static void verifyQuery(Connection read,String base,JdbcBatchQuery.Plan plan,List<String> names,List<String> keys)throws SQLException{
+        String derived="("+plan.sql()+") AS batch_source";
+        try(Statement a=read.createStatement();PreparedStatement b=read.prepareStatement("SELECT * FROM "+derived+" WHERE 1=0")){
+            a.setQueryTimeout(60);b.setQueryTimeout(60);bindParams(b,plan.parameters());
+            try(ResultSet expected=a.executeQuery("SELECT * FROM "+base+" WHERE 1=0");ResultSet actual=b.executeQuery()){
+                var x=expected.getMetaData();var y=actual.getMetaData();
+                Map<String,Integer> index=new HashMap<>();
+                for(int i=1;i<=y.getColumnCount();i++)if(index.put(y.getColumnLabel(i),i)!=null)
+                    throw new IllegalArgumentException("自定义 SQL 输出存在重复列");
+                if(!index.keySet().equals(new HashSet<>(names)))throw new IllegalArgumentException("自定义 SQL 必须输出与源表一致的列名");
+                for(int i=1;i<=x.getColumnCount();i++){
+                    int j=index.get(x.getColumnName(i));
+                    if(x.getColumnType(i)!=y.getColumnType(j)||x.getPrecision(i)!=y.getPrecision(j)
+                            ||x.getScale(i)!=y.getScale(j)||x.isSigned(i)!=y.isSigned(j))
+                        throw new IllegalArgumentException("自定义 SQL 输出类型与源表不一致："+x.getColumnName(i));
+                }
+            }
+        }
+        String pk=String.join(",",keys.stream().map(JdbcBatchSyncService::identifier).toList());
+        // All pages use the same repeatable-read view. Reject join fan-out before any target write.
+        try(PreparedStatement p=read.prepareStatement("SELECT 1 FROM "+derived+" GROUP BY "+pk+" HAVING COUNT(*)>1 LIMIT 1")){
+            p.setQueryTimeout(60);bindParams(p,plan.parameters());
+            try(ResultSet r=p.executeQuery()){if(r.next())throw new IllegalArgumentException("自定义 SQL 产生重复主键");}
+        }
+    }
+    private static void bindParams(PreparedStatement p,List<Object> values)throws SQLException{
+        for(int i=0;i<values.size();i++)p.setObject(i+1,values.get(i));
     }
     static void flush(PreparedStatement out,int expected)throws SQLException{
         int[] counts=out.executeBatch();
