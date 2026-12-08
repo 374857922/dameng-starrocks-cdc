@@ -21,20 +21,25 @@ import java.util.concurrent.*;
 public final class JdbcBatchSyncService implements AutoCloseable {
     public record Input(String name, String sourceId, String targetId, String sourceTable,
                         String targetTable, String mode, String timeColumn, int intervalMinutes,
-                        int batchSize, int lookbackMinutes, String targetNamespace, Map<String,String> columnMapping, String cron, boolean autoCreate, String sourceQuery) {
+                        int batchSize, int lookbackMinutes, String targetNamespace, Map<String,String> columnMapping, String cron, boolean autoCreate, String sourceQuery, boolean starStreamLoad, int maxRetries, int pageDelayMs) {
         public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
                      String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes){
-            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,null,null,null,false,null);
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,null,null,null,false,null,false,0,0);
         }
         public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
                      String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes,String targetNamespace,
                      Map<String,String> columnMapping,String cron){
-            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,targetNamespace,columnMapping,cron,false,null);
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,targetNamespace,columnMapping,cron,false,null,false,0,0);
         }
         public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
                      String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes,String targetNamespace,
                      Map<String,String> columnMapping,String cron,boolean autoCreate){
-            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,targetNamespace,columnMapping,cron,autoCreate,null);
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,targetNamespace,columnMapping,cron,autoCreate,null,false,0,0);
+        }
+        public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
+                     String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes,String targetNamespace,
+                     Map<String,String> columnMapping,String cron,boolean autoCreate,String sourceQuery){
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,targetNamespace,columnMapping,cron,autoCreate,sourceQuery,false,0,0);
         }
         public Input {
             sourceQuery=sourceQuery==null||sourceQuery.isBlank()?null:sourceQuery.trim();
@@ -44,7 +49,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
     }
     public record Job(String id, Input config, String fingerprint, boolean enabled, boolean requested,
                       long nextAt, String status, String watermark, long lastRows,
-                      long lastStarted, long lastFinished, String error, List<Run> history) {
+                      long lastStarted, long lastFinished, String error, List<Run> history, int retryAttempt) {
         public Job {history=history==null?List.of():List.copyOf(history);}
     }
     public record Run(long started,long finished,String status,long committedRows,String watermark,String error) {}
@@ -78,7 +83,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 if (j.id() == null || jobs.containsKey(j.id())) throw new IOException("Invalid JDBC batch job ID");
                 if ("RUNNING".equals(j.status())) {
                     j = new Job(j.id(),j.config(),j.fingerprint(),false,false,j.nextAt(),"INTERRUPTED",j.watermark(),
-                            j.lastRows(),j.lastStarted(),System.currentTimeMillis(),"上次执行中断，请核对目标后恢复",appendHistory(j,"INTERRUPTED",System.currentTimeMillis(),j.lastRows(),j.watermark(),"执行中断"));
+                            j.lastRows(),j.lastStarted(),System.currentTimeMillis(),"上次执行中断，请核对目标后恢复",appendHistory(j,"INTERRUPTED",System.currentTimeMillis(),j.lastRows(),j.watermark(),"执行中断"),0);
                 }
                 jobs.put(j.id(),j);
             }
@@ -96,6 +101,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         if (closed || jobs.size() >= 64) throw new IllegalStateException("任务数量已达上限或服务已关闭");
         DataSourceConfig s = endpoint(c.sourceId(),true), t = endpoint(c.targetId(),false);
         namespace(c,t);
+        if(c.starStreamLoad()&&!"starrocks".equalsIgnoreCase(t.type))throw new IllegalArgumentException("Stream Load 仅适用于 StarRocks");
         if(c.sourceQuery()!=null)JdbcBatchQuery.parse(c.sourceQuery(),s.databaseName,c.sourceTable());
         if(c.autoCreate()&&!"mysql".equalsIgnoreCase(t.type))throw new IllegalArgumentException("自动建表目前仅支持 MySQL");
         if (TaskRunnerService.sameEndpoint(s,t)) throw new IllegalArgumentException("首版不允许同一数据库实例作为源和目标");
@@ -104,7 +110,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             if (TaskRunnerService.sameEndpoint(other,t) && j.config().targetTable().equalsIgnoreCase(c.targetTable()))
                 throw new IllegalArgumentException("已有任务使用相同目标表");
         }
-        Job j = new Job(UUID.randomUUID().toString(),c,fingerprint(s,t),false,false,0,"IDLE",null,0,0,0,null,List.of());
+        Job j = new Job(UUID.randomUUID().toString(),c,fingerprint(s,t),false,false,0,"IDLE",null,0,0,0,null,List.of(),0);
         save(j); return j;
     }
     public synchronized Job action(String id, String action) {
@@ -115,10 +121,10 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         switch (action) {
             case "resume" -> {
                 if (j.config().intervalMinutes() == 0 && j.config().cron()==null) throw new IllegalArgumentException("手动任务没有定时周期");
-                j = new Job(id,j.config(),j.fingerprint(),true,false,j.config().cron()==null?now:nextAt(j.config(),now),"IDLE",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null,j.history());
+                j = new Job(id,j.config(),j.fingerprint(),true,false,j.config().cron()==null?now:nextAt(j.config(),now),"IDLE",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null,j.history(),0);
             }
-            case "pause" -> j = new Job(id,j.config(),j.fingerprint(),false,false,j.nextAt(),"IDLE",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null,j.history());
-            case "run" -> j = new Job(id,j.config(),j.fingerprint(),j.enabled(),true,now,"QUEUED",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null,j.history());
+            case "pause" -> j = new Job(id,j.config(),j.fingerprint(),false,false,j.nextAt(),"IDLE",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null,j.history(),0);
+            case "run" -> j = new Job(id,j.config(),j.fingerprint(),j.enabled(),true,now,"QUEUED",j.watermark(),j.lastRows(),j.lastStarted(),j.lastFinished(),null,j.history(),0);
             case "delete" -> {
                 Map<String,Job> next = new LinkedHashMap<>(jobs); next.remove(id); replace(next); return j;
             }
@@ -139,11 +145,12 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                     .min(Comparator.comparingLong(Job::nextAt)).orElse(null);
             if (j == null) return;
             j = new Job(j.id(),j.config(),j.fingerprint(),j.enabled(),false,j.nextAt(),"RUNNING",
-                    j.watermark(),0,now,0,null,j.history());
+                    j.watermark(),0,now,0,null,j.history(),j.retryAttempt());
             save(j);
         }
         Result result = null;
         String error = null;
+        boolean retryable=false;
         try {
             Input c = j.config();
             DataSourceConfig s, t;
@@ -159,6 +166,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 result = execute(c,s,t,j.watermark(),(rows,mark)->progress(jobId,rows,mark));
             }
         } catch (Exception e) {
+            retryable=e instanceof ConfirmedRollback && !Thread.currentThread().isInterrupted();
             // JDBC exception messages can include credentials, SQL values or server details.
             error = e instanceof SQLException sql ? "数据库执行失败，SQLSTATE=" + sql.getSQLState()
                     : "执行失败：" + e.getClass().getSimpleName();
@@ -168,18 +176,26 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             long now = System.currentTimeMillis();
             // Fail closed: any ambiguous commit or partial run requires operator review.
             Job progress=jobs.get(j.id());
-            String status=error==null?"SUCCESS":"FAILED";
+            boolean retry=!closed && error!=null && retryable && j.retryAttempt()<j.config().maxRetries();
+            String status=error==null?"SUCCESS":retry?"RETRY_WAIT":"FAILED";
             String mark=result==null?progress.watermark():result.watermark();
             long rows=result==null?progress.lastRows():result.rows();
-            Job end = new Job(j.id(),j.config(),j.fingerprint(),error == null && j.enabled(),false,
-                    error==null?nextAt(j.config(),now):now,status,mark,rows,j.lastStarted(),now,error,
-                    appendHistory(progress,status,now,rows,mark,error));
+            Job end = new Job(j.id(),j.config(),j.fingerprint(),(error == null || retry) && j.enabled(),retry,
+                    error==null?nextAt(j.config(),now):retry?now+retryDelayMs(j.retryAttempt()):now,status,mark,rows,j.lastStarted(),now,error,
+                    appendHistory(progress,status,now,rows,mark,error),retry?j.retryAttempt()+1:0);
             try { save(end); }
             catch (RuntimeException e) {
                 // Keep RUNNING in memory and on disk; never dispatch again after a ledger failure.
                 LOG.error("JDBC batch {} cannot persist final result; restart and reconcile", j.id());
             }
         }
+    }
+    static long retryDelayMs(int attempt){return 30000L << Math.min(4,Math.max(0,attempt));}
+    static boolean transientRollback(SQLException e){
+        return "40001".equals(e.getSQLState())||"40P01".equals(e.getSQLState())||e.getErrorCode()==1205;
+    }
+    private static final class ConfirmedRollback extends SQLException{
+        ConfirmedRollback(SQLException e){super("Target transaction rolled back",e.getSQLState(),e.getErrorCode(),e);}
     }
     private static List<Run> appendHistory(Job j,String status,long finished,long rows,String mark,String error){
         List<Run> h=new ArrayList<>(j.history());
@@ -193,7 +209,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         Job j=jobs.get(id);
         if(j==null||!"RUNNING".equals(j.status()))throw new IllegalStateException("任务状态已改变");
         save(new Job(j.id(),j.config(),j.fingerprint(),j.enabled(),false,j.nextAt(),j.status(),
-                idWatermark==null?j.watermark():idWatermark,rows,j.lastStarted(),0,null,j.history()));
+                idWatermark==null?j.watermark():idWatermark,rows,j.lastStarted(),0,null,j.history(),j.retryAttempt()));
     }
     private DataSourceConfig endpoint(String id,boolean source) {
         DataSourceConfig ds = store.findDataSource(id);
@@ -229,6 +245,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 var identity = Arrays.asList(d.id,d.type,d.host,d.port,d.databaseName,d.username,d.serverTimeZone,
                         d.jdbcParameters == null ? Map.of() : new TreeMap<>(d.jdbcParameters));
                 digest.update(JSON.writeValueAsBytes(identity));
+                if("starrocks".equalsIgnoreCase(d.type)&&d.loadUrl!=null&&!d.loadUrl.isBlank())digest.update(JSON.writeValueAsBytes(d.loadUrl));
             }
             return HexFormat.of().formatHex(digest.digest());
         } catch (Exception e) { throw new IllegalStateException("Cannot fingerprint endpoints",e); }
@@ -237,6 +254,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         if (c == null || c.name() == null || c.name().isBlank() || c.name().length() > 128
                 || c.sourceId() == null || c.targetId() == null || c.sourceId().equals(c.targetId())
                 || c.intervalMinutes() < 0 || c.intervalMinutes() > 1440
+                || c.maxRetries()<0||c.maxRetries()>5||c.pageDelayMs()<0||c.pageDelayMs()>60000
                 || c.batchSize() < 1 || c.batchSize() > 1000 || c.lookbackMinutes() < 0 || c.lookbackMinutes() > 1440
                 || c.mode() == null || !Set.of("FULL","ID","TIME").contains(c.mode()))
             throw new IllegalArgumentException("无效 JDBC 同步配置");
@@ -357,7 +375,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
     private static long valueBytes(Object v) {
         if(v==null)return 8;
         if(v instanceof byte[] bytes)return bytes.length+32L;
-        if(v instanceof String s)return s.length()*4L+32;
+        if(v instanceof String s)return s.length()*6L+32;
         return 64;
     }
     private static Connection connect(DataSourceConfig ds) throws SQLException {
@@ -436,6 +454,9 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                     throw new IllegalArgumentException("跨库暂不支持 MySQL TIMESTAMP 时区语义，请使用 DATETIME");
                 layout=JdbcBatchTarget.prepare(write,dst,ns,c.targetTable(),read,from,names,keys,map);
             }
+            if(c.starStreamLoad()&&!layout.star())throw new IllegalArgumentException("Stream Load 仅适用于 StarRocks");
+            StarRocksResyncLoad loader=c.starStreamLoad()?new StarRocksResyncLoad(dst,ns+"."+c.targetTable()):null;
+            if(loader!=null&&targetNames.stream().anyMatch("__op"::equalsIgnoreCase))throw new IllegalArgumentException("禁止 Stream Load __op 保留列");
             write.setAutoCommit(layout.star());
             if(queryPlan!=null)from="("+queryPlan.sql()+") AS batch_source";
             String pk=identifier(key), tc=time?identifier(c.timeColumn()):null;
@@ -481,12 +502,14 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 query.append(" ORDER BY ").append(String.join(",",order.stream().map(JdbcBatchSyncService::identifier).toList()));
                 query.append(" LIMIT ?");params.add(c.batchSize());
                 int count=0;
+                boolean commitAttempted=false;
                 try(PreparedStatement q=read.prepareStatement(query.toString(),ResultSet.TYPE_FORWARD_ONLY,ResultSet.CONCUR_READ_ONLY);
-                    PreparedStatement out=write.prepareStatement(sqlWrite)){
-                    q.setQueryTimeout(60);q.setFetchSize(Integer.MIN_VALUE);out.setQueryTimeout(60);
+                    PreparedStatement out=loader==null?write.prepareStatement(sqlWrite):null){
+                    q.setQueryTimeout(60);q.setFetchSize(Integer.MIN_VALUE);if(out!=null)out.setQueryTimeout(60);
                     for(int i=0;i<params.size();i++)q.setObject(i+1,params.get(i));
                     long pendingBytes=0;
                     int pending=0;
+                    List<Map<String,Object>> payload=new ArrayList<>();
                     try(ResultSet r=q.executeQuery()){
                         while(r.next()){
                             if(Thread.currentThread().isInterrupted())throw new SQLException("Interrupted","57014");
@@ -499,14 +522,21 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                                 if(bytes>8L*1024*1024)throw new SQLException("Row exceeds batch memory limit","22000");
                             }
                             if(pending>0&&pendingBytes+bytes>8L*1024*1024){
-                                flush(out,pending);pending=0;pendingBytes=0;
+                                if(loader!=null){loader.write(payload);payload.clear();}else flush(out,pending);
+                                pending=0;pendingBytes=0;
                             }
+                            if(loader!=null){
+                                Map<String,Object> row=new LinkedHashMap<>();
+                                for(int i=0;i<values.size();i++)row.put(targetNames.get(i),StarRocksResyncLoad.value(values.get(i)));
+                                payload.add(row);pending++;pendingBytes+=bytes;
+                            }else{
                             for(int i=0;i<values.size();i++)JdbcBatchTarget.bind(out,i+1,values.get(i),cols.get(names.get(i)).type(),cross);
                             if(layout.perRow()){
                                 int changed=out.executeUpdate();
                                 if(layout.star()&&changed!=1)throw new SQLException("StarRocks write not confirmed");
                                 checkWarnings(out.getWarnings());out.clearWarnings();
                             }else{out.addBatch();pending++;pendingBytes+=bytes;}
+                            }
                             cursor=new ArrayList<>();
                             for(String k:order){
                                 String type=cols.get(k).type();
@@ -515,16 +545,23 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                             count++;
                         }
                     }
-                    if(pending>0)flush(out,pending);
-                    if(!layout.star())write.commit();
+                    if(pending>0){if(loader!=null)loader.write(payload);else flush(out,pending);}
+                    if(!layout.star()){commitAttempted=true;write.commit();}
                 }catch(SQLException|RuntimeException e){
-                    if(!layout.star())try{write.rollback();}catch(SQLException failed){e.addSuppressed(failed);}throw e;
+                    if(!layout.star()){
+                        try{write.rollback();}
+                        catch(SQLException failed){e.addSuppressed(failed);throw e;}
+                        if(!commitAttempted&&e instanceof SQLException sql&&transientRollback(sql))
+                            throw new ConfirmedRollback(sql);
+                    }
+                    throw e;
                 }
                 rows+=count;
                 // Only append-only ID jobs can resume across source snapshots at a page boundary.
                 // FULL/TIME jobs replay the window to avoid skipping rows changed before the old cursor.
                 if(count>0)observer.committed(rows,id?((BigDecimal)cursor.get(0)).toPlainString():null);
                 if(count<c.batchSize())break;
+                if(c.pageDelayMs()>0)try{Thread.sleep(c.pageDelayMs());}catch(InterruptedException e){Thread.currentThread().interrupt();throw new SQLException("Interrupted","57014",e);}
             }
             read.rollback();
             return new Result(time?end:("ID".equals(c.mode())?upper.toPlainString():null),rows);
