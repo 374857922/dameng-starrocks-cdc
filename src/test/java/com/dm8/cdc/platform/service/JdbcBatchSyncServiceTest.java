@@ -50,6 +50,11 @@ class JdbcBatchSyncServiceTest {
             s.execute("INSERT INTO batch_composite VALUES(1,'a','first','2020-01-01'),(1,'b','second','2020-01-01'),(2,'a','third','2020-01-01')");
             var in=new JdbcBatchSyncService.Input("test","source","target","batch_composite","batch_composite","TIME","updated_at",5,1,10);
             assertEquals(3,JdbcBatchSyncService.execute(in,source,target,null).rows());
+            t.execute("DROP TABLE IF EXISTS batch_auto");
+            var auto=new JdbcBatchSyncService.Input("auto","source","target","batch_composite","batch_auto","FULL",null,0,2,0,null,java.util.Map.of("payload","renamed"),null,true);
+            assertEquals(3,JdbcBatchSyncService.execute(auto,source,target,null).rows());
+            try(ResultSet result=t.executeQuery("SELECT COUNT(*) FROM batch_auto")){assertTrue(result.next());assertEquals(3,result.getInt(1));}
+
             try(ResultSet result=t.executeQuery("SELECT COUNT(*) FROM batch_composite")){assertTrue(result.next());assertEquals(3,result.getInt(1));}
             if(System.getenv("CDC_BATCH_POSTGRES_PORT")!=null){
                 DataSourceConfig pg=ds("pg",Integer.parseInt(System.getenv("CDC_BATCH_POSTGRES_PORT")),"postgres",System.getenv("CDC_BATCH_ROOT_PASSWORD"));
