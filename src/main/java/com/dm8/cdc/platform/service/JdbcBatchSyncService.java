@@ -103,7 +103,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         namespace(c,t);
         if(c.starStreamLoad()&&!"starrocks".equalsIgnoreCase(t.type))throw new IllegalArgumentException("Stream Load 仅适用于 StarRocks");
         if(c.sourceQuery()!=null)JdbcBatchQuery.parse(c.sourceQuery(),s.databaseName,c.sourceTable());
-        if(c.autoCreate()&&!"mysql".equalsIgnoreCase(t.type))throw new IllegalArgumentException("自动建表目前仅支持 MySQL");
+        if(c.autoCreate()&&!Set.of("mysql","postgres").contains(t.type))throw new IllegalArgumentException("自动建表目前仅支持 MySQL/PostgreSQL");
         if (TaskRunnerService.sameEndpoint(s,t)) throw new IllegalArgumentException("首版不允许同一数据库实例作为源和目标");
         for (Job j : jobs.values()) {
             DataSourceConfig other = store.findDataSource(j.config().targetId());
@@ -450,9 +450,10 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                     throw new IllegalArgumentException("MySQL 目标字段定义或主键不一致");
                 layout=new JdbcBatchTarget.Layout(upsert(table(ns,c.targetTable()),targetNames,targetKeys),false,false);
             }else{
-                if(c.autoCreate())throw new IllegalArgumentException("跨库暂不支持自动建表");
+                if(c.autoCreate()&&!"postgres".equals(dst.type))throw new IllegalArgumentException("此跨库目标暂不支持自动建表");
                 if(cols.values().stream().anyMatch(col->"timestamp".equals(col.type())))
                     throw new IllegalArgumentException("跨库暂不支持 MySQL TIMESTAMP 时区语义，请使用 DATETIME");
+                if(c.autoCreate())JdbcBatchTarget.createPostgresIfMissing(write,ns,c.targetTable(),cols,keys,map);
                 layout=JdbcBatchTarget.prepare(write,dst,ns,c.targetTable(),read,from,names,keys,map);
             }
             if(c.starStreamLoad()&&!layout.star())throw new IllegalArgumentException("Stream Load 仅适用于 StarRocks");
