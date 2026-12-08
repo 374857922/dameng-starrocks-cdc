@@ -16,6 +16,7 @@ jobs:
       CDC_BATCH_MYSQL_TEST: 'true'
       CDC_BATCH_SOURCE_PORT: '13306'
       CDC_BATCH_TARGET_PORT: '13307'
+      CDC_BATCH_POSTGRES_PORT: '15432'
       CDC_BATCH_ROOT_PASSWORD: 'batch-ci-only-password'
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +29,7 @@ jobs:
         run: |
           docker run -d --name batch-source -p 127.0.0.1:13306:3306 -e MYSQL_ROOT_PASSWORD="$CDC_BATCH_ROOT_PASSWORD" -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=batch_test mysql:8.0 --skip-log-bin
           docker run -d --name batch-target -p 127.0.0.1:13307:3306 -e MYSQL_ROOT_PASSWORD="$CDC_BATCH_ROOT_PASSWORD" -e MYSQL_ROOT_HOST=% -e MYSQL_DATABASE=batch_test mysql:8.0 --skip-log-bin
+          docker run -d --name batch-postgres -p 127.0.0.1:15432:5432 -e POSTGRES_PASSWORD="$CDC_BATCH_ROOT_PASSWORD" -e POSTGRES_DB=batch_test postgres:16
           for db in batch-source batch-target; do
             ready=0
             for i in $(seq 1 120); do
@@ -36,6 +38,12 @@ jobs:
             done
             test "$ready" = 1
           done
+          ready=0
+          for i in $(seq 1 120); do
+            if docker exec batch-postgres pg_isready -h127.0.0.1 -U postgres -d batch_test >/dev/null 2>&1; then ready=1; break; fi
+            sleep 2
+          done
+          test "$ready" = 1
       - name: Exercise read-only source with binlog disabled
         run: mvn -B -ntp -Dtest=JdbcBatchSyncServiceTest test
       - name: Collect container logs on failure
@@ -43,6 +51,7 @@ jobs:
         run: |
           docker logs batch-source || true
           docker logs batch-target || true
+          docker logs batch-postgres || true
       - name: Remove test databases
         if: always()
-        run: docker rm -f batch-source batch-target || true
+        run: docker rm -f batch-source batch-target batch-postgres || true
