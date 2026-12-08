@@ -291,7 +291,7 @@ document.getElementById('jdbc-batch-form').addEventListener('submit',async e=>{
             mode:jb('mode').value,timeColumn:jb('time').value.trim()||null,
             intervalMinutes:jb('cron').value.trim()?0:Number(jb('interval').value),batchSize:Number(jb('size').value),lookbackMinutes:Number(jb('lookback').value),
             targetNamespace:jb('namespace').value.trim()||null,cron:jb('cron').value.trim()||null,
-            columnMapping:JSON.parse(jb('mapping').value.trim()||'{}')
+            columnMapping:JSON.parse(jb('mapping').value.trim()||'{}'),autoCreate:jb('auto-create').checked
         })});
         if(jbActive(user,token)){jb('message').textContent='任务已创建，请选择立即执行或启用定时。';await loadJdbcBatch();}
     }catch(error){if(jbActive(user,token))jb('message').textContent=error.message;}
