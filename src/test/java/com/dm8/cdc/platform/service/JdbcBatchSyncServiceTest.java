@@ -26,6 +26,47 @@ class JdbcBatchSyncServiceTest {
         assertEquals("INSERT INTO `db`.`orders` (`id`,`name`) VALUES (?,?) ON DUPLICATE KEY UPDATE `name`=VALUES(`name`)",
                 JdbcBatchSyncService.upsert(JdbcBatchSyncService.table("db","orders"),List.of("id","name"),"id"));
     }
+    @Test void compositeCursorAndCron() {
+        var params=new java.util.ArrayList<Object>();
+        assertEquals("((`tenant` > ?) OR (`tenant` = ? AND `code` > ?))",
+                JdbcBatchSyncService.after(List.of("tenant","code"),List.of(7,"a"),params));
+        assertEquals(List.of(7,7,"a"),params);
+        long now=java.time.Instant.parse("2026-12-08T08:01:42Z").toEpochMilli();
+        assertEquals(java.time.Instant.parse("2026-12-08T08:05:00Z").toEpochMilli(),JdbcBatchSchedule.next("*/5 * * * *",now));
+        assertThrows(IllegalArgumentException.class,()->JdbcBatchSchedule.next("*/0 * * * *",now));
+        assertThrows(IllegalArgumentException.class,()->JdbcBatchSchedule.next("0 0 31 2 *",now));
+        assertDoesNotThrow(()->JdbcBatchSyncService.checkWarnings(new SQLWarning("'VALUES function' is deprecated","HY000",1287)));
+        assertThrows(SQLException.class,()->JdbcBatchSyncService.checkWarnings(new SQLWarning("Data truncated","01000",1265)));
+    }
+    @Test
+    @EnabledIfEnvironmentVariable(named="CDC_BATCH_MYSQL_TEST",matches="true")
+    void compositeStringKeyAndMappedPostgres() throws Exception {
+        DataSourceConfig source=ds("source",Integer.parseInt(System.getenv("CDC_BATCH_SOURCE_PORT")),"root",System.getenv("CDC_BATCH_ROOT_PASSWORD"));
+        DataSourceConfig target=ds("target",Integer.parseInt(System.getenv("CDC_BATCH_TARGET_PORT")),"root",System.getenv("CDC_BATCH_ROOT_PASSWORD"));
+        String ddl="CREATE TABLE batch_composite (tenant INT NOT NULL, code VARCHAR(20) COLLATE utf8mb4_bin NOT NULL, payload VARCHAR(40) NOT NULL, updated_at DATETIME(6) NOT NULL, PRIMARY KEY(tenant,code)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
+        try(Connection a=connect(source);Connection b=connect(target);Statement s=a.createStatement();Statement t=b.createStatement()){
+            s.execute("DROP TABLE IF EXISTS batch_composite");t.execute("DROP TABLE IF EXISTS batch_composite");
+            s.execute(ddl);t.execute(ddl);
+            s.execute("INSERT INTO batch_composite VALUES(1,'a','first','2020-01-01'),(1,'b','second','2020-01-01'),(2,'a','third','2020-01-01')");
+            var in=new JdbcBatchSyncService.Input("test","source","target","batch_composite","batch_composite","TIME","updated_at",5,1,10);
+            assertEquals(3,JdbcBatchSyncService.execute(in,source,target,null).rows());
+            try(ResultSet result=t.executeQuery("SELECT COUNT(*) FROM batch_composite")){assertTrue(result.next());assertEquals(3,result.getInt(1));}
+            if(System.getenv("CDC_BATCH_POSTGRES_PORT")!=null){
+                DataSourceConfig pg=ds("pg",Integer.parseInt(System.getenv("CDC_BATCH_POSTGRES_PORT")),"postgres",System.getenv("CDC_BATCH_ROOT_PASSWORD"));
+                pg.type="postgres";
+                s.execute("DROP TABLE IF EXISTS batch_pg");s.execute("CREATE TABLE batch_pg(id BIGINT PRIMARY KEY, label VARCHAR(20) NOT NULL) ENGINE=InnoDB");
+                s.execute("INSERT INTO batch_pg VALUES(1,'first'),(2,'second')");
+                try(Connection dest=connect(pg);Statement p=dest.createStatement()){
+                    p.execute("DROP TABLE IF EXISTS public.batch_pg");p.execute("CREATE TABLE public.batch_pg(id BIGINT PRIMARY KEY, renamed VARCHAR(40) NOT NULL)");
+                    var cross=new JdbcBatchSyncService.Input("pg","source","pg","batch_pg","batch_pg","FULL",null,0,2,0,"public",java.util.Map.of("label","renamed"),null);
+                    assertEquals(2,JdbcBatchSyncService.execute(cross,source,pg,null).rows());
+                    s.execute("UPDATE batch_pg SET label='changed' WHERE id=1");
+                    assertEquals(2,JdbcBatchSyncService.execute(cross,source,pg,null).rows());
+                    try(ResultSet result=p.executeQuery("SELECT renamed FROM public.batch_pg WHERE id=1")){assertTrue(result.next());assertEquals("changed",result.getString(1));}
+                }
+            }
+        }
+    }
     @Test
     @EnabledIfEnvironmentVariable(named="CDC_BATCH_MYSQL_TEST",matches="true")
     void realMysqlWithoutBinlog() throws Exception {
