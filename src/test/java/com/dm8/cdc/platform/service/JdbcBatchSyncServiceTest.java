@@ -100,8 +100,8 @@ class JdbcBatchSyncServiceTest {
                 s.execute("DROP TABLE IF EXISTS batch_pg");s.execute("CREATE TABLE batch_pg(id BIGINT PRIMARY KEY, label VARCHAR(20) NOT NULL) ENGINE=InnoDB");
                 s.execute("INSERT INTO batch_pg VALUES(1,'first'),(2,'second')");
                 try(Connection dest=connect(pg);Statement p=dest.createStatement()){
-                    p.execute("DROP TABLE IF EXISTS public.batch_pg");p.execute("CREATE TABLE public.batch_pg(id BIGINT PRIMARY KEY, renamed VARCHAR(40) NOT NULL)");
-                    var cross=new JdbcBatchSyncService.Input("pg","source","pg","batch_pg","batch_pg","FULL",null,0,2,0,"public",java.util.Map.of("label","renamed"),null);
+                    p.execute("DROP TABLE IF EXISTS public.batch_pg");
+                    var cross=new JdbcBatchSyncService.Input("pg","source","pg","batch_pg","batch_pg","FULL",null,0,2,0,"public",java.util.Map.of("label","renamed"),null,true);
                     assertEquals(2,JdbcBatchSyncService.execute(cross,source,pg,null).rows());
                     s.execute("UPDATE batch_pg SET label='changed' WHERE id=1");
                     assertEquals(2,JdbcBatchSyncService.execute(cross,source,pg,null).rows());
