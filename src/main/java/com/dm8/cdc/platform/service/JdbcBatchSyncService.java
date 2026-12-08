@@ -454,7 +454,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 List<Object> params=new ArrayList<>();
                 StringBuilder query=new StringBuilder("SELECT "+fields+" FROM "+from+" WHERE 1=1");
                 if(time){
-                    query.append(tc).append(" < ?");params.add(end);
+                    query.append(" AND ").append(tc).append(" < ?");params.add(end);
                     if(lower!=null){query.append(" AND ").append(tc).append(" >= ?");params.add(lower);}
                 }else if(id){query.append(" AND ").append(pk).append(" <= ?");params.add(upper);}
                 if(cursor!=null)query.append(" AND ").append(after(order,cursor,params));
