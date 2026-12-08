@@ -316,7 +316,7 @@
                             <label>每页间隔（毫秒）<input id="jb-page-delay" type="number" min="0" max="60000" value="0"></label>
                             <label class="inline-check"><input id="jb-stream-load" type="checkbox">StarRocks Stream Load 批量写入</label>
                         </div>
-                        <label class="inline-check"><input id="jb-auto-create" type="checkbox">目标不存在时自动建表（仅 MySQL，需 CREATE 权限）</label>
+                        <label class="inline-check"><input id="jb-auto-create" type="checkbox">目标不存在时自动建表（MySQL/PostgreSQL，需 CREATE 权限）</label>
                         <button class="btn btn-primary" type="submit">创建任务（默认暂停）</button>
                     </form>
                     <p id="jb-message" role="status"></p>
