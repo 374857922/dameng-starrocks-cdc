@@ -116,6 +116,9 @@ function showApp() {
             if (tasksActive) {
                 loadTasks(true).catch(error => showToast(error.message));
             }
+            if(state.user?.role==='ADMIN'&&!document.getElementById('tab-jdbc-batch').classList.contains('hidden')){
+                loadJdbcBatch().catch(()=>{});
+            }
         }, 3000);
     }
 }
@@ -230,8 +233,8 @@ async function openJdbcBatch() {
     for(const field of ['source','target']){
         const select=jb(field), old=select.value;
         select.replaceChildren(new Option('请选择',''));
-        for(const ds of sources.filter(d=>String(d.type).toLowerCase()==='mysql')){
-            select.add(new Option(ds.name+' ('+ds.databaseName+')',ds.id));
+        for(const ds of sources.filter(d=> (field==='source'?['mysql']:['mysql','postgres','kingbase','dameng','starrocks']).includes(String(d.type).toLowerCase()))){
+            select.add(new Option(ds.name+' ('+ds.type+' / '+ds.databaseName+')',ds.id));
         }
         if([...select.options].some(o=>o.value===old))select.value=old;
     }
@@ -255,7 +258,7 @@ async function loadJdbcBatch() {
         card.append(title,info);
         for(const [action,label] of [['run','立即执行'],[job.enabled?'pause':'resume',job.enabled?'暂停定时':'启用定时'],['delete','删除任务']]){
             const btn=document.createElement('button');btn.className='btn btn-outline';btn.textContent=label;
-            btn.disabled=job.status==='RUNNING'||(action==='resume'&&job.config.intervalMinutes===0);
+            btn.disabled=job.status==='RUNNING'||(action==='resume'&&job.config.intervalMinutes===0&&!job.config.cron);
             btn.addEventListener('click',async()=>{
                 if(action==='delete'&&!confirm('删除任务和位点？目标数据不会被删除。'))return;
                 if((action==='run'||action==='resume')&&['FAILED','INTERRUPTED'].includes(job.status)&&!confirm('确认已核对目标数据，允许从旧水位重放？'))return;
@@ -263,6 +266,16 @@ async function loadJdbcBatch() {
                 try{await api(jbPath+'/'+encodeURIComponent(job.id)+'/'+action,{method:'POST'});await loadJdbcBatch();}
                 catch(error){showToast(error.message);btn.disabled=false;}
             });card.append(btn);
+        }
+        if(job.history?.length){
+            const details=document.createElement('details'), summary=document.createElement('summary');
+            summary.textContent='最近 '+job.history.length+' 次执行';details.append(summary);
+            for(const run of [...job.history].reverse()){
+                const line=document.createElement('p');
+                line.textContent=new Date(run.started).toLocaleString()+' · '+run.status+' · '+run.committedRows+' 行 · '+Math.round((run.finished-run.started)/1000)+' 秒'+(run.error?' · '+run.error:'');
+                details.append(line);
+            }
+            card.append(details);
         }
         list.append(card);
     }
@@ -276,7 +289,9 @@ document.getElementById('jdbc-batch-form').addEventListener('submit',async e=>{
             name:jb('name').value.trim(),sourceId:jb('source').value,targetId:jb('target').value,
             sourceTable:jb('source-table').value.trim(),targetTable:jb('target-table').value.trim(),
             mode:jb('mode').value,timeColumn:jb('time').value.trim()||null,
-            intervalMinutes:Number(jb('interval').value),batchSize:Number(jb('size').value),lookbackMinutes:Number(jb('lookback').value)
+            intervalMinutes:jb('cron').value.trim()?0:Number(jb('interval').value),batchSize:Number(jb('size').value),lookbackMinutes:Number(jb('lookback').value),
+            targetNamespace:jb('namespace').value.trim()||null,cron:jb('cron').value.trim()||null,
+            columnMapping:JSON.parse(jb('mapping').value.trim()||'{}')
         })});
         if(jbActive(user,token)){jb('message').textContent='任务已创建，请选择立即执行或启用定时。';await loadJdbcBatch();}
     }catch(error){if(jbActive(user,token))jb('message').textContent=error.message;}
