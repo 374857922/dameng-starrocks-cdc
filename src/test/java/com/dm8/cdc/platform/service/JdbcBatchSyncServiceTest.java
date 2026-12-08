@@ -26,6 +26,17 @@ class JdbcBatchSyncServiceTest {
         assertEquals("INSERT INTO `db`.`orders` (`id`,`name`) VALUES (?,?) ON DUPLICATE KEY UPDATE `name`=VALUES(`name`)",
                 JdbcBatchSyncService.upsert(JdbcBatchSyncService.table("db","orders"),List.of("id","name"),"id"));
     }
+    @Test void retryPolicyAndThrottleBounds() {
+        assertTrue(JdbcBatchSyncService.transientRollback(new SQLException("deadlock","40001",1213)));
+        assertTrue(JdbcBatchSyncService.transientRollback(new SQLException("deadlock","40P01")));
+        assertTrue(JdbcBatchSyncService.transientRollback(new SQLException("lock timeout","HY000",1205)));
+        assertFalse(JdbcBatchSyncService.transientRollback(new SQLException("connection lost","08006")));
+        assertFalse(JdbcBatchSyncService.transientRollback(new SQLException("constraint","23000")));
+        assertEquals(30000,JdbcBatchSyncService.retryDelayMs(0));
+        assertEquals(480000,JdbcBatchSyncService.retryDelayMs(4));
+        var invalid=new JdbcBatchSyncService.Input("test","source","target","orders","orders","FULL",null,0,100,0,null,null,null,false,null,false,6,0);
+        assertThrows(IllegalArgumentException.class,()->JdbcBatchSyncService.validate(invalid));
+    }
     @Test void restrictedQueryParser() {
         var plan=JdbcBatchQuery.parse("SELECT o.id,o.name FROM orders AS o INNER JOIN extra AS e ON o.id=e.id WHERE e.name = 'O''Brien' AND o.id>=10","batch_test","orders");
         assertTrue(plan.preservesKeys(List.of("id")));
