@@ -168,7 +168,8 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         } catch (Exception e) {
             retryable=e instanceof ConfirmedRollback && !Thread.currentThread().isInterrupted();
             // JDBC exception messages can include credentials, SQL values or server details.
-            error = e instanceof SQLException sql ? "数据库执行失败，SQLSTATE=" + sql.getSQLState()
+            error = e instanceof StarRocksResyncLoad.LoadFailure load ? "Stream Load 未确认，核对导入标签 "+load.label()
+                    : e instanceof SQLException sql ? "数据库执行失败，SQLSTATE=" + sql.getSQLState()
                     : "执行失败：" + e.getClass().getSimpleName();
             LOG.warn("JDBC batch {} failed: {}",j.id(),error);
         }
