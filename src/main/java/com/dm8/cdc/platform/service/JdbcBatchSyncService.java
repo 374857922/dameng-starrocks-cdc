@@ -16,15 +16,20 @@ import java.util.concurrent.*;
 /**
  * Experimental MySQL polling, without replication permissions.
  * A run freezes a source read view, commits bounded target pages, and advances
- * the durable watermark only after the entire run succeeds. Partial runs replay.
+ * the durable watermark after confirmed pages for append-only ID mode; FULL/TIME replay the round on failure.
  */
 public final class JdbcBatchSyncService implements AutoCloseable {
     public record Input(String name, String sourceId, String targetId, String sourceTable,
                         String targetTable, String mode, String timeColumn, int intervalMinutes,
-                        int batchSize, int lookbackMinutes, String targetNamespace, Map<String,String> columnMapping, String cron) {
+                        int batchSize, int lookbackMinutes, String targetNamespace, Map<String,String> columnMapping, String cron, boolean autoCreate) {
         public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
                      String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes){
-            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,null,null,null);
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,null,null,null,false);
+        }
+        public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
+                     String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes,String targetNamespace,
+                     Map<String,String> columnMapping,String cron){
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,targetNamespace,columnMapping,cron,false);
         }
         public Input {
             cron=cron==null||cron.isBlank()?null:cron.trim();
@@ -85,6 +90,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         if (closed || jobs.size() >= 64) throw new IllegalStateException("任务数量已达上限或服务已关闭");
         DataSourceConfig s = endpoint(c.sourceId(),true), t = endpoint(c.targetId(),false);
         namespace(c,t);
+        if(c.autoCreate()&&!"mysql".equalsIgnoreCase(t.type))throw new IllegalArgumentException("自动建表目前仅支持 MySQL");
         if (TaskRunnerService.sameEndpoint(s,t)) throw new IllegalArgumentException("首版不允许同一数据库实例作为源和目标");
         for (Job j : jobs.values()) {
             DataSourceConfig other = store.findDataSource(j.config().targetId());
@@ -243,6 +249,33 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         return "`" + s + "`";
     }
     static String table(String db,String name) { return identifier(db) + "." + identifier(name); }
+    private static boolean tableExists(Connection c,String db,String name)throws SQLException{
+        try(PreparedStatement p=c.prepareStatement("SELECT 1 FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ?")){
+            p.setQueryTimeout(30);p.setString(1,db);p.setString(2,name);
+            try(ResultSet r=p.executeQuery()){return r.next();}
+        }
+    }
+    static String createMysqlSql(String to, Map<String,Column> cols,List<String> keys,Map<String,String> mapping){
+        List<String> defs=new ArrayList<>();
+        for(var entry:cols.entrySet()){
+            Column col=entry.getValue();
+            String type=col.definition();
+            if(type==null||!type.matches("(?i)[a-z]+(?:\\([0-9]+(?:,[0-9]+)?\\))?(?: unsigned)?"))
+                throw new IllegalArgumentException("字段定义不支持自动建表");
+            if(!Set.of("","auto_increment").contains(col.extra()))
+                throw new IllegalArgumentException("自动建表暂不支持默认表达式及特殊字段属性");
+            String charset="";
+            if(col.collation()!=null){
+                String coll=col.collation();
+                if(!coll.matches("[a-zA-Z0-9_]+")||!coll.contains("_"))throw new IllegalArgumentException("非法排序规则");
+                charset=" CHARACTER SET "+identifier(coll.substring(0,coll.indexOf('_')))+" COLLATE "+identifier(coll);
+            }
+            defs.add(identifier(mapping.get(entry.getKey()))+" "+type+charset+("NO".equals(col.nullable())?" NOT NULL":" NULL")
+                    +("auto_increment".equals(col.extra())?" AUTO_INCREMENT":""));
+        }
+        defs.add("PRIMARY KEY ("+String.join(",",keys.stream().map(mapping::get).map(JdbcBatchSyncService::identifier).toList())+")");
+        return "CREATE TABLE "+to+" ("+String.join(",",defs)+") ENGINE=InnoDB";
+    }
     private static Map<String,Column> columns(Connection c,String db,String name) throws SQLException {
         try (PreparedStatement p=c.prepareStatement("SELECT ENGINE,TABLE_TYPE FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ?")) {
             p.setQueryTimeout(60);p.setString(1,db);p.setString(2,name);
@@ -317,7 +350,15 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         return 64;
     }
     private static Connection connect(DataSourceConfig ds) throws SQLException {
-        return DriverManager.getConnection(DiagnosticService.buildJdbcUrl(ds),ds.username,ds.password);
+        String url=DiagnosticService.buildJdbcUrl(ds);
+        var props=new Properties();
+        props.setProperty("user",ds.username);props.setProperty("password",ds.password==null?"":ds.password);
+        if(Set.of("mysql","starrocks").contains(ds.type)){
+            props.setProperty("connectTimeout","15000");props.setProperty("socketTimeout","120000");
+        }else if(Set.of("postgres","kingbase").contains(ds.type)){
+            props.setProperty("connectTimeout","15");props.setProperty("socketTimeout","120");
+        }
+        return DriverManager.getConnection(url,props);
     }
     private static void utc(Connection c,boolean target) throws SQLException {
         try(Statement s=c.createStatement()){
@@ -343,19 +384,6 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             Map<String,String> map=mapping(c,names);
             List<String> targetNames=names.stream().map(map::get).toList(),targetKeys=keys.stream().map(map::get).toList();
             String from=table(src.databaseName,c.sourceTable());
-            JdbcBatchTarget.Layout layout;
-            if(!cross){
-                utc(write,true);
-                var target=columns(write,ns,c.targetTable());
-                Map<String,Column> mapped=new LinkedHashMap<>();cols.forEach((n,col)->mapped.put(map.get(n),col));
-                if(!mapped.equals(target)||!targetKeys.equals(keys(write,ns,c.targetTable(),true)))
-                    throw new IllegalArgumentException("MySQL 目标字段定义或主键不一致");
-                layout=new JdbcBatchTarget.Layout(upsert(table(ns,c.targetTable()),targetNames,targetKeys),false,false);
-            }else{
-                if(cols.values().stream().anyMatch(col->"timestamp".equals(col.type())))
-                    throw new IllegalArgumentException("跨库暂不支持 MySQL TIMESTAMP 时区语义，请使用 DATETIME");
-                layout=JdbcBatchTarget.prepare(write,dst,ns,c.targetTable(),read,from,names,keys,map);
-            }
             for(String k:keys){
                 Column col=cols.get(k);
                 if(!NUMERIC_KEYS.contains(col.type())&&!("varchar".equals(col.type())&&col.collation()!=null&&col.collation().endsWith("_bin")))
@@ -369,6 +397,25 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 Column t=cols.get(c.timeColumn());
                 if(t==null||!Set.of("datetime","timestamp").contains(t.type())||!"NO".equals(t.nullable()))
                     throw new IllegalArgumentException("时间字段必须为非空 DATETIME/TIMESTAMP");
+            }
+            JdbcBatchTarget.Layout layout;
+            if(!cross){
+                utc(write,true);
+                if(c.autoCreate()&&!tableExists(write,ns,c.targetTable())){
+                    try(Statement ddl=write.createStatement()){
+                        ddl.setQueryTimeout(60);ddl.execute(createMysqlSql(table(ns,c.targetTable()),cols,keys,map));
+                    }
+                }
+                var target=columns(write,ns,c.targetTable());
+                Map<String,Column> mapped=new LinkedHashMap<>();cols.forEach((n,col)->mapped.put(map.get(n),col));
+                if(!mapped.equals(target)||!targetKeys.equals(keys(write,ns,c.targetTable(),true)))
+                    throw new IllegalArgumentException("MySQL 目标字段定义或主键不一致");
+                layout=new JdbcBatchTarget.Layout(upsert(table(ns,c.targetTable()),targetNames,targetKeys),false,false);
+            }else{
+                if(c.autoCreate())throw new IllegalArgumentException("跨库暂不支持自动建表");
+                if(cols.values().stream().anyMatch(col->"timestamp".equals(col.type())))
+                    throw new IllegalArgumentException("跨库暂不支持 MySQL TIMESTAMP 时区语义，请使用 DATETIME");
+                layout=JdbcBatchTarget.prepare(write,dst,ns,c.targetTable(),read,from,names,keys,map);
             }
             read.setReadOnly(true);read.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);read.setAutoCommit(false);
             write.setAutoCommit(layout.star());
