@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 120
     env:
       CDC_BATCH_MYSQL_TEST: 'true'
-      CDC_BATCH_STRESS_ROWS: ${{ inputs.stress_rows || '10000' }}
+      CDC_BATCH_STRESS_ROWS: ${{ inputs.stress_rows || '1000000' }}
       CDC_BATCH_SOURCE_PORT: '13306'
       CDC_BATCH_TARGET_PORT: '13307'
       CDC_BATCH_POSTGRES_PORT: '15432'
