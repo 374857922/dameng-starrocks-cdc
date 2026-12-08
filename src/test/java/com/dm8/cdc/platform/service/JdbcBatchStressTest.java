@@ -19,12 +19,14 @@ class JdbcBatchStressTest {
         try(Connection a=connection(src);Connection b=connection(dst);Statement s=a.createStatement();Statement t=b.createStatement()){
             s.execute("DROP TABLE IF EXISTS batch_stress");t.execute("DROP TABLE IF EXISTS batch_stress");
             s.execute(ddl);t.execute(ddl);
-            s.execute("CREATE TEMPORARY TABLE digits(d INT PRIMARY KEY)");
-            s.execute("INSERT INTO digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)");
+            s.execute("DROP TABLE IF EXISTS batch_stress_digits");
+            s.execute("CREATE TABLE batch_stress_digits(d INT PRIMARY KEY) ENGINE=InnoDB");
+            s.execute("INSERT INTO batch_stress_digits VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)");
             // Generate 10k rows in SQL, without constructing large Java objects.
-            try(PreparedStatement p=a.prepareStatement("INSERT INTO batch_stress(id,payload) SELECT n+?,REPEAT('x',64) FROM (SELECT a.d+10*b.d+100*c.d+1000*d.d AS n FROM digits a CROSS JOIN digits b CROSS JOIN digits c CROSS JOIN digits d) v")){
+            try(PreparedStatement p=a.prepareStatement("INSERT INTO batch_stress(id,payload) SELECT n+?,REPEAT('x',64) FROM (SELECT a.d+10*b.d+100*c.d+1000*d.d AS n FROM batch_stress_digits a CROSS JOIN batch_stress_digits b CROSS JOIN batch_stress_digits c CROSS JOIN batch_stress_digits d) v")){
                 for(long base=1;base<=total;base+=10000){p.setLong(1,base);assertEquals(10000,p.executeUpdate());}
             }
+            s.execute("DROP TABLE batch_stress_digits");
             var input=new JdbcBatchSyncService.Input("stress","source","target","batch_stress","batch_stress","ID",null,0,1000,0);
             var confirmed=new AtomicLong();
             long started=System.nanoTime();
