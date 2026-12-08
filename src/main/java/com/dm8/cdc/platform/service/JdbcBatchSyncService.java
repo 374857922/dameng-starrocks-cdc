@@ -187,7 +187,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
     }
     static String table(String db,String name) { return identifier(db) + "." + identifier(name); }
     private static Map<String,Column> columns(Connection c,String db,String name) throws SQLException {
-        try (PreparedStatement p=c.prepareStatement("SELECT ENGINE,TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA=? AND TABLE_NAME=?")) {
+        try (PreparedStatement p=c.prepareStatement("SELECT ENGINE,TABLE_TYPE FROM information_schema.TABLES WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ?")) {
             p.setQueryTimeout(60);p.setString(1,db);p.setString(2,name);
             try(ResultSet r=p.executeQuery()){
                 if(!r.next()||!"InnoDB".equalsIgnoreCase(r.getString(1))||!"BASE TABLE".equals(r.getString(2)))
@@ -195,13 +195,13 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             }
         }
         Map<String,Column> result = new LinkedHashMap<>();
-        try(PreparedStatement p=c.prepareStatement("SELECT COLUMN_NAME,DATA_TYPE,COLUMN_TYPE,IS_NULLABLE,EXTRA,COLLATION_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? ORDER BY ORDINAL_POSITION")){
+        try(PreparedStatement p=c.prepareStatement("SELECT COLUMN_NAME,DATA_TYPE,COLUMN_TYPE,IS_NULLABLE,EXTRA,COLLATION_NAME FROM information_schema.COLUMNS WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ? ORDER BY ORDINAL_POSITION")){
             p.setQueryTimeout(60);p.setString(1,db);p.setString(2,name);
             try(ResultSet r=p.executeQuery()){
                 while(r.next()){
                     String n=r.getString(1), type=r.getString(2), extra=r.getString(5);
                     identifier(n);
-                    if(!TYPES.contains(type)||extra.toUpperCase(Locale.ROOT).contains("GENERATED"))
+                    if(!TYPES.contains(type)||(extra.toUpperCase(Locale.ROOT).contains("VIRTUAL GENERATED")||extra.toUpperCase(Locale.ROOT).contains("STORED GENERATED")))
                         throw new IllegalArgumentException("存在未支持字段类型或生成列");
                     result.put(n,new Column(type,r.getString(3),r.getString(4),extra,r.getString(6)));
                 }
@@ -212,7 +212,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
     }
     private static String key(Connection c,String db,String name,boolean target) throws SQLException {
         List<String> pk=new ArrayList<>();
-        try(PreparedStatement p=c.prepareStatement("SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=? AND TABLE_NAME=? AND NON_UNIQUE=0 ORDER BY INDEX_NAME,SEQ_IN_INDEX")){
+        try(PreparedStatement p=c.prepareStatement("SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND NON_UNIQUE=0 ORDER BY INDEX_NAME,SEQ_IN_INDEX")){
             p.setQueryTimeout(60);p.setString(1,db);p.setString(2,name);
             try(ResultSet r=p.executeQuery()){
                 while(r.next()){
