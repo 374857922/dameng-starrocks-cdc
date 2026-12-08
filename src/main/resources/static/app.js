@@ -100,6 +100,7 @@ function showApp() {
     document.getElementById('current-user-label').textContent = state.user.displayName || state.user.username;
     document.getElementById('current-role-badge').textContent = state.user.role;
     document.querySelector('[data-tab="api-pull"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
+    document.querySelector('[data-tab="jdbc-batch"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.querySelector('[data-tab="csv-import"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('admin-operations-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('user-mgmt-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
@@ -135,7 +136,13 @@ function logoutLocal() {
     resetImportSheets();
     updateCsvPreviewButton();
     clearApiPullForm(true);
-    if (!document.getElementById('tab-csv-import').classList.contains('hidden')
+    document.getElementById('jb-list').replaceChildren();
+    document.getElementById('jdbc-batch-form').reset();
+    document.getElementById('jb-source').replaceChildren();
+    document.getElementById('jb-target').replaceChildren();
+    document.getElementById('jb-message').textContent = '';
+    if (!document.getElementById('tab-jdbc-batch').classList.contains('hidden')
+            || !document.getElementById('tab-csv-import').classList.contains('hidden')
             || !document.getElementById('tab-api-pull').classList.contains('hidden')) {
         document.querySelector('[data-tab="dashboard"]').click();
     }
@@ -182,7 +189,8 @@ const tabTitles = {
     monitor: '实时日志与目标数据核验',
     security: '账号与安全管理',
     'csv-import': '数据接入',
-    'api-pull': 'API 拉取'
+    'api-pull': 'API 拉取',
+    'jdbc-batch': 'JDBC 定时同步'
 };
 
 document.querySelectorAll('.nav-item').forEach(btn => {
@@ -202,11 +210,79 @@ document.querySelectorAll('.nav-item').forEach(btn => {
             openCsvImport();
         } else if (tab === 'api-pull') {
             openApiPull();
+        } else if (tab === 'jdbc-batch') {
+            openJdbcBatch().catch(error => showToast(error.message));
         }
     });
 });
 
 document.getElementById('refresh-btn').addEventListener('click', refreshAll);
+
+const jb = name => document.getElementById('jb-' + name);
+const jbPath = '/api/jdbc-batch/tasks';
+function jbActive(user, token) {
+    return state.user === user && state.token === token && user?.role === 'ADMIN';
+}
+async function openJdbcBatch() {
+    const user=state.user, token=state.token;
+    const sources=await api('/api/datasources');
+    if(!jbActive(user,token))return;
+    for(const field of ['source','target']){
+        const select=jb(field), old=select.value;
+        select.replaceChildren(new Option('请选择',''));
+        for(const ds of sources.filter(d=>String(d.type).toLowerCase()==='mysql')){
+            select.add(new Option(ds.name+' ('+ds.databaseName+')',ds.id));
+        }
+        if([...select.options].some(o=>o.value===old))select.value=old;
+    }
+    await loadJdbcBatch();
+}
+async function loadJdbcBatch() {
+    const user=state.user, token=state.token;
+    const jobs=await api(jbPath);
+    if(!jbActive(user,token))return;
+    const list=jb('list');list.replaceChildren();
+    if(!jobs.length){list.textContent='暂无定时任务';return;}
+    for(const job of jobs){
+        const card=document.createElement('div');card.className='config-panel';
+        const title=document.createElement('h4');title.textContent=job.config.name;
+        const info=document.createElement('p');
+        info.textContent=job.config.mode+' · '+job.config.sourceTable+' → '+job.config.targetTable+
+            ' · '+job.status+' · '+(job.enabled?'定时已启用':'定时已暂停')+
+            ' · 本轮行数 '+job.lastRows+' · 水位 '+(job.watermark??'无')+
+            (job.enabled&&job.nextAt?' · 下次 '+new Date(job.nextAt).toLocaleString():'')+
+            (job.error?' · '+job.error:'');
+        card.append(title,info);
+        for(const [action,label] of [['run','立即执行'],[job.enabled?'pause':'resume',job.enabled?'暂停定时':'启用定时'],['delete','删除任务']]){
+            const btn=document.createElement('button');btn.className='btn btn-outline';btn.textContent=label;
+            btn.disabled=job.status==='RUNNING'||(action==='resume'&&job.config.intervalMinutes===0);
+            btn.addEventListener('click',async()=>{
+                if(action==='delete'&&!confirm('删除任务和位点？目标数据不会被删除。'))return;
+                if((action==='run'||action==='resume')&&['FAILED','INTERRUPTED'].includes(job.status)&&!confirm('确认已核对目标数据，允许从旧水位重放？'))return;
+                btn.disabled=true;
+                try{await api(jbPath+'/'+encodeURIComponent(job.id)+'/'+action,{method:'POST'});await loadJdbcBatch();}
+                catch(error){showToast(error.message);btn.disabled=false;}
+            });card.append(btn);
+        }
+        list.append(card);
+    }
+}
+document.getElementById('jdbc-batch-form').addEventListener('submit',async e=>{
+    e.preventDefault();
+    const button=e.currentTarget.querySelector('button[type="submit"]');button.disabled=true;
+    const user=state.user, token=state.token;
+    try{
+        await api(jbPath,{method:'POST',body:JSON.stringify({
+            name:jb('name').value.trim(),sourceId:jb('source').value,targetId:jb('target').value,
+            sourceTable:jb('source-table').value.trim(),targetTable:jb('target-table').value.trim(),
+            mode:jb('mode').value,timeColumn:jb('time').value.trim()||null,
+            intervalMinutes:Number(jb('interval').value),batchSize:Number(jb('size').value),lookbackMinutes:Number(jb('lookback').value)
+        })});
+        if(jbActive(user,token)){jb('message').textContent='任务已创建，请选择立即执行或启用定时。';await loadJdbcBatch();}
+    }catch(error){if(jbActive(user,token))jb('message').textContent=error.message;}
+    finally{button.disabled=false;}
+});
+jb('refresh').addEventListener('click',()=>openJdbcBatch().catch(error=>showToast(error.message)));
 
 async function refreshAll() {
     await Promise.all([loadDashboard(), loadDataSources(), loadTasks()]);
