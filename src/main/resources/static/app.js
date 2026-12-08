@@ -253,8 +253,8 @@ async function loadJdbcBatch() {
         info.textContent=job.config.mode+' · '+job.config.sourceTable+' → '+job.config.targetTable+
             ' · '+job.status+' · '+(job.enabled?'定时已启用':'定时已暂停')+
             ' · 本轮行数 '+job.lastRows+' · 水位 '+(job.watermark??'无')+
-            (job.enabled&&job.nextAt?' · 下次 '+new Date(job.nextAt).toLocaleString():'')+
-            (job.error?' · '+job.error:'');
+            ((job.enabled||job.requested)&&job.nextAt?' · 下次 '+new Date(job.nextAt).toLocaleString():'')+
+            (job.retryAttempt?' · 重试 '+job.retryAttempt+'/'+job.config.maxRetries:'')+(job.error?' · '+job.error:'');
         card.append(title,info);
         for(const [action,label] of [['run','立即执行'],[job.enabled?'pause':'resume',job.enabled?'暂停定时':'启用定时'],['delete','删除任务']]){
             const btn=document.createElement('button');btn.className='btn btn-outline';btn.textContent=label;
@@ -291,7 +291,8 @@ document.getElementById('jdbc-batch-form').addEventListener('submit',async e=>{
             mode:jb('mode').value,timeColumn:jb('time').value.trim()||null,
             intervalMinutes:jb('cron').value.trim()?0:Number(jb('interval').value),batchSize:Number(jb('size').value),lookbackMinutes:Number(jb('lookback').value),
             targetNamespace:jb('namespace').value.trim()||null,cron:jb('cron').value.trim()||null,
-            columnMapping:JSON.parse(jb('mapping').value.trim()||'{}'),autoCreate:jb('auto-create').checked,sourceQuery:jb('query').value.trim()||null
+            columnMapping:JSON.parse(jb('mapping').value.trim()||'{}'),autoCreate:jb('auto-create').checked,sourceQuery:jb('query').value.trim()||null,starStreamLoad:jb('stream-load').checked,
+            maxRetries:Number(jb('retries').value),pageDelayMs:Number(jb('page-delay').value)
         })});
         if(jbActive(user,token)){jb('message').textContent='任务已创建，请选择立即执行或启用定时。';await loadJdbcBatch();}
     }catch(error){if(jbActive(user,token))jb('message').textContent=error.message;}
