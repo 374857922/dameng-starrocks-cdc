@@ -46,6 +46,62 @@ final class JdbcBatchTarget {
         String sql=star?"INSERT INTO "+dialect.qualifyTable(id)+" ("+String.join(",",schema.getColumnNames().stream().map(dialect::quoteIdentifier).toList())+") VALUES ("+String.join(",",Collections.nCopies(names.size(),"?"))+")":JdbcTargetWrites.upsert(dialect,id,schema);
         return new Layout(sql,star,"dameng".equals(type)||star);
     }
+    /** Only create PostgreSQL tables for types whose source semantics can be preserved. */
+    static String postgresCreateSql(String namespace,String table,Map<String,JdbcBatchSyncService.Column> columns,
+                                    List<String> keys,Map<String,String> mapping){
+        var dialect=JdbcDialect.of("postgres");
+        List<String> definitions=new ArrayList<>();
+        for(var entry:columns.entrySet()){
+            String name=entry.getKey();
+            var col=entry.getValue();
+            String type=col.type(), definition=col.definition().toLowerCase(Locale.ROOT);
+            if(definition.contains("unsigned")||!Set.of("","auto_increment","DEFAULT_GENERATED").contains(col.extra()))
+                throw new IllegalArgumentException("不支持该字段属性的跨库自动建表");
+            String sql=switch(type){
+                case "tinyint","smallint" -> "SMALLINT";
+                case "mediumint","int" -> "INTEGER";
+                case "bigint" -> "BIGINT";
+                case "varchar" -> "VARCHAR("+length(definition,"varchar")+")";
+                case "decimal" -> {
+                    var m=java.util.regex.Pattern.compile("decimal\\(([0-9]+),([0-9]+)\\)").matcher(definition);
+                    if(!m.matches())throw new IllegalArgumentException("非法 DECIMAL 定义");
+                    int precision=Integer.parseInt(m.group(1)),scale=Integer.parseInt(m.group(2));
+                    if(precision<1||precision>65||scale<0||scale>precision)throw new IllegalArgumentException("不支持的 DECIMAL 精度");
+                    yield "NUMERIC("+precision+","+scale+")";
+                }
+                case "date" -> "DATE";
+                case "datetime" -> {
+                    int scale=definition.equals("datetime")?0:length(definition,"datetime");
+                    if(scale<0||scale>6)throw new IllegalArgumentException("不支持的时间精度");
+                    yield "TIMESTAMP("+scale+") WITHOUT TIME ZONE";
+                }
+                default -> throw new IllegalArgumentException("跨库自动建表暂不支持 "+type);
+            };
+            if(keys.contains(name)&&!Set.of("tinyint","smallint","mediumint","int","bigint").contains(type))
+                throw new IllegalArgumentException("跨库自动建表主键必须为有符号整数");
+            definitions.add(dialect.quoteIdentifier(mapping.get(name))+" "+sql+("NO".equals(col.nullable())?" NOT NULL":""));
+        }
+        definitions.add("PRIMARY KEY ("+String.join(",",keys.stream().map(mapping::get).map(dialect::quoteIdentifier).toList())+")");
+        return "CREATE TABLE "+dialect.qualifyTable(TableId.tableId(namespace,table))+" ("+String.join(",",definitions)+")";
+    }
+    private static int length(String definition,String type){
+        var m=java.util.regex.Pattern.compile(type+"\\(([0-9]+)\\)").matcher(definition);
+        if(!m.matches())throw new IllegalArgumentException("非法字段长度");
+        int n=Integer.parseInt(m.group(1));
+        if(n<0||n>65535)throw new IllegalArgumentException("字段长度超限");
+        return n;
+    }
+    static void createPostgresIfMissing(Connection conn,String namespace,String table,
+                                        Map<String,JdbcBatchSyncService.Column> columns,List<String> keys,Map<String,String> mapping)throws SQLException{
+        boolean exists=false;
+        try(ResultSet r=conn.getMetaData().getTables(conn.getCatalog(),namespace,table,null)){
+            while(r.next())if(namespace.equals(r.getString("TABLE_SCHEM"))&&table.equals(r.getString("TABLE_NAME")))exists=true;
+        }
+        if(exists)return;
+        try(Statement s=conn.createStatement()){
+            s.setQueryTimeout(60);s.execute(postgresCreateSql(namespace,table,columns,keys,mapping));
+        }
+    }
     private static Map<String,Meta> metadata(Connection conn,String table)throws SQLException{
         Map<String,Meta> out=new LinkedHashMap<>();
         try(Statement s=conn.createStatement()){
