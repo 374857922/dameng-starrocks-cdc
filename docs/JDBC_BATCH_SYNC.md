@@ -21,9 +21,17 @@ JDBC 定时同步独立于 Flink CDC，无需 MySQL Binlog 或复制权限。管
 - 任务配置、最近 32 次执行、已确认进度与水位保存于 data/jdbc-batch-sync.json，不含密码；源目标密码复用平台数据源加密存储。
 - 执行期间复用端点租约；遇到运行中的相关 CDC 作业或其他写入可能失败。进程退出后已确认目标页不会回滚。异常暂停任务，管理员核对后手工恢复；没有全局事务或跨节点 exactly-once。源数据库外部写入和目标外部写入不能由本地租约约束。
 
+## 自定义 SQL（FULL）
+
+可选填写受限 SELECT，只支持同一 MySQL 数据库的 InnoDB 基表、显式 AS、INNER/LEFT JOIN、AND 比较、IS NULL。字面量绑定为 JDBC 参数，禁止函数、子查询、多语句、注释、锁定读及文件输出。结果必须保持配置源表的完整列名和兼容类型，主键直接来自源表；在同一一致读视图预检 JOIN 重复主键。仅支持 FULL，避免关联表更新未推进源表水位。示例：
+
+    SELECT o.* FROM orders AS o INNER JOIN active_customer AS c ON o.customer_id=c.id WHERE c.status='ACTIVE'
+
+条件过滤掉的旧目标行不会删除。不支持任意 SQL 聚合、函数或任意投影布局。查询 JOIN 可能增加源库压力，建议 DBA 创建索引。
+
 ## 尚未支持
 
-任意自定义 SQL、非 MySQL 源、跨库自动建表、字段裁剪或表达式转换、多表任务、分布式 Worker 执行、自动重试策略、物理删除、全量覆盖。当前任务串行，默认每轮结束后再计算下一轮计划，不重叠运行。配置不可在线编辑，删除后重建会重置水位。生产前完成真实数据库和故障恢复验收。
+非受限任意 SQL、非 MySQL 源、跨库自动建表、字段裁剪或表达式转换、多表任务、分布式 Worker 执行、自动重试策略、物理删除、全量覆盖。当前任务串行，默认每轮结束后再计算下一轮计划，不重叠运行。配置不可在线编辑，删除后重建会重置水位。生产前完成真实数据库和故障恢复验收。
 
 ## 测试
 
@@ -34,3 +42,9 @@ JDBC 定时同步独立于 Flink CDC，无需 MySQL Binlog 或复制权限。管
     mvn -B -ntp -Dtest=JdbcBatchSyncServiceTest test
 
 源目标数据库名均为 batch_test。所有测试结论以实际 Actions 结果为准。
+
+压力测试：CI 默认执行 10000 行，可通过 workflow_dispatch 的 stress_rows 选择 1000000/10000000（工作流需在默认分支可调度时使用）。也可在独立测试环境设置 CDC_BATCH_STRESS_ROWS 后运行：
+
+    mvn -B -ntp -Dtest=JdbcBatchStressTest test
+
+检查确认页中断后 ID 续跑、目标总行数、最小/最大 ID、ID 求和与载荷长度；输出吞吐。不是进程级断电或真实生产流量测试。百万/千万级结果不能由 10000 行测试外推。
