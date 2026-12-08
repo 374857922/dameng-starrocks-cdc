@@ -21,7 +21,15 @@ import java.util.concurrent.*;
 public final class JdbcBatchSyncService implements AutoCloseable {
     public record Input(String name, String sourceId, String targetId, String sourceTable,
                         String targetTable, String mode, String timeColumn, int intervalMinutes,
-                        int batchSize, int lookbackMinutes) {}
+                        int batchSize, int lookbackMinutes, String targetNamespace, Map<String,String> columnMapping) {
+        public Input(String name,String sourceId,String targetId,String sourceTable,String targetTable,String mode,
+                     String timeColumn,int intervalMinutes,int batchSize,int lookbackMinutes){
+            this(name,sourceId,targetId,sourceTable,targetTable,mode,timeColumn,intervalMinutes,batchSize,lookbackMinutes,null,null);
+        }
+        public Input {
+            columnMapping=columnMapping==null?Map.of():Map.copyOf(columnMapping);
+        }
+    }
     public record Job(String id, Input config, String fingerprint, boolean enabled, boolean requested,
                       long nextAt, String status, String watermark, long lastRows,
                       long lastStarted, long lastFinished, String error) {}
@@ -70,7 +78,8 @@ public final class JdbcBatchSyncService implements AutoCloseable {
     public synchronized Job add(Input c) {
         validate(c);
         if (closed || jobs.size() >= 64) throw new IllegalStateException("任务数量已达上限或服务已关闭");
-        DataSourceConfig s = endpoint(c.sourceId()), t = endpoint(c.targetId());
+        DataSourceConfig s = endpoint(c.sourceId(),true), t = endpoint(c.targetId(),false);
+        namespace(c,t);
         if (TaskRunnerService.sameEndpoint(s,t)) throw new IllegalArgumentException("首版不允许同一数据库实例作为源和目标");
         for (Job j : jobs.values()) {
             DataSourceConfig other = store.findDataSource(j.config().targetId());
@@ -122,7 +131,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             DataSourceConfig s, t;
             TaskRunnerService.RepairLease lease;
             synchronized (runner) {
-                s = endpoint(c.sourceId()); t = endpoint(c.targetId());
+                s = endpoint(c.sourceId(),true); t = endpoint(c.targetId(),false);
                 if (!fingerprint(s,t).equals(j.fingerprint()))
                     throw new IllegalStateException("数据源连接配置已变化");
                 lease = runner.reserveRepair(s,t);
@@ -150,11 +159,32 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             }
         }
     }
-    private DataSourceConfig endpoint(String id) {
+    private DataSourceConfig endpoint(String id,boolean source) {
         DataSourceConfig ds = store.findDataSource(id);
-        if (ds == null || !"mysql".equalsIgnoreCase(ds.type)) throw new IllegalArgumentException("首版仅支持 MySQL 数据源");
-        identifier(ds.databaseName);
+        if (ds == null || ds.type==null || !(source?Set.of("mysql"):Set.of("mysql","postgres","kingbase","dameng","starrocks")).contains(ds.type.toLowerCase(Locale.ROOT)))
+            throw new IllegalArgumentException("不支持的 JDBC 源或目标类型");
+        if(source)identifier(ds.databaseName);
         return ds;
+    }
+    static String namespace(Input c,DataSourceConfig dst){
+        String ns=c.targetNamespace()==null||c.targetNamespace().isBlank()?dst.databaseName:c.targetNamespace();
+        identifier(ns);
+        if(Set.of("mysql","starrocks").contains(dst.type)&&!Objects.equals(ns,dst.databaseName))
+            throw new IllegalArgumentException("MySQL/StarRocks 目标库必须与数据源配置一致");
+        if(Set.of("postgres","kingbase","dameng").contains(dst.type)&&(c.targetNamespace()==null||c.targetNamespace().isBlank()))
+            throw new IllegalArgumentException("跨库目标必须明确指定 Schema");
+        return ns;
+    }
+    static Map<String,String> mapping(Input c,List<String> names){
+        if(!names.containsAll(c.columnMapping().keySet()))throw new IllegalArgumentException("字段映射源列不存在");
+        Map<String,String> out=new LinkedHashMap<>();
+        Set<String> unique=new HashSet<>();
+        for(String n:names){
+            String to=c.columnMapping().getOrDefault(n,n);identifier(to);
+            if(!unique.add(to.toLowerCase(Locale.ROOT)))throw new IllegalArgumentException("重复目标列");
+            out.put(n,to);
+        }
+        return out;
     }
     private static String fingerprint(DataSourceConfig a, DataSourceConfig b) {
         try {
@@ -175,6 +205,9 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 || c.mode() == null || !Set.of("FULL","ID","TIME").contains(c.mode()))
             throw new IllegalArgumentException("无效 JDBC 同步配置");
         identifier(c.sourceTable()); identifier(c.targetTable());
+        if(c.targetNamespace()!=null&&!c.targetNamespace().isBlank())identifier(c.targetNamespace());
+        if(c.columnMapping().size()>128)throw new IllegalArgumentException("字段映射数量过多");
+        c.columnMapping().forEach((a,b)->{identifier(a);identifier(b);});
         if ("TIME".equals(c.mode())) {
             identifier(c.timeColumn());
             if (c.lookbackMinutes() < 1) throw new IllegalArgumentException("时间增量需要回看窗口");
@@ -274,13 +307,28 @@ public final class JdbcBatchSyncService implements AutoCloseable {
     static Result execute(Input c,DataSourceConfig src,DataSourceConfig dst,String watermark) throws SQLException {
         validate(c);
         try(Connection read=connect(src);Connection write=connect(dst)){
-            utc(read,false);utc(write,true);
+            utc(read,false);
+            boolean cross=!"mysql".equalsIgnoreCase(dst.type);
+            String ns=namespace(c,dst);
             var cols=columns(read,src.databaseName,c.sourceTable());
-            var target=columns(write,dst.databaseName,c.targetTable());
-            if(!cols.equals(target))throw new IllegalArgumentException("首版要求目标表与源表字段定义一致");
             List<String> keys=keys(read,src.databaseName,c.sourceTable(),false);
-            if(!keys.equals(keys(write,dst.databaseName,c.targetTable(),true)))
-                throw new IllegalArgumentException("目标主键与源主键不一致");
+            List<String> names=new ArrayList<>(cols.keySet());
+            Map<String,String> map=mapping(c,names);
+            List<String> targetNames=names.stream().map(map::get).toList(),targetKeys=keys.stream().map(map::get).toList();
+            String from=table(src.databaseName,c.sourceTable());
+            JdbcBatchTarget.Layout layout;
+            if(!cross){
+                utc(write,true);
+                var target=columns(write,ns,c.targetTable());
+                Map<String,Column> mapped=new LinkedHashMap<>();cols.forEach((n,col)->mapped.put(map.get(n),col));
+                if(!mapped.equals(target)||!targetKeys.equals(keys(write,ns,c.targetTable(),true)))
+                    throw new IllegalArgumentException("MySQL 目标字段定义或主键不一致");
+                layout=new JdbcBatchTarget.Layout(upsert(table(ns,c.targetTable()),targetNames,targetKeys),false,false);
+            }else{
+                if(cols.values().stream().anyMatch(col->"timestamp".equals(col.type())))
+                    throw new IllegalArgumentException("跨库暂不支持 MySQL TIMESTAMP 时区语义，请使用 DATETIME");
+                layout=JdbcBatchTarget.prepare(write,dst,ns,c.targetTable(),read,from,names,keys,map);
+            }
             for(String k:keys){
                 Column col=cols.get(k);
                 if(!NUMERIC_KEYS.contains(col.type())&&!("varchar".equals(col.type())&&col.collation()!=null&&col.collation().endsWith("_bin")))
@@ -296,10 +344,8 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                     throw new IllegalArgumentException("时间字段必须为非空 DATETIME/TIMESTAMP");
             }
             read.setReadOnly(true);read.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);read.setAutoCommit(false);
-            write.setAutoCommit(false);
-            String from=table(src.databaseName,c.sourceTable()), to=table(dst.databaseName,c.targetTable());
+            write.setAutoCommit(layout.star());
             String pk=identifier(key), tc=time?identifier(c.timeColumn()):null;
-            List<String> names=new ArrayList<>(cols.keySet());
             String fields=String.join(",",names.stream().map(JdbcBatchSyncService::identifier).toList());
             boolean id="ID".equals(c.mode());
             List<String> order=new ArrayList<>(keys);
@@ -328,7 +374,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 }
             }
             long rows=0;
-            String sqlWrite=upsert(to,names,keys);
+            String sqlWrite=layout.sql();
             while(true){
                 if(Thread.currentThread().isInterrupted())throw new SQLException("Interrupted","57014");
                 List<Object> params=new ArrayList<>();
@@ -361,8 +407,12 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                             if(pending>0&&pendingBytes+bytes>8L*1024*1024){
                                 flush(out,pending);pending=0;pendingBytes=0;
                             }
-                            for(int i=0;i<values.size();i++)out.setObject(i+1,values.get(i));
-                            out.addBatch();pending++;pendingBytes+=bytes;
+                            for(int i=0;i<values.size();i++)JdbcBatchTarget.bind(out,i+1,values.get(i),cols.get(names.get(i)).type(),cross);
+                            if(layout.perRow()){
+                                int changed=out.executeUpdate();
+                                if(layout.star()&&changed!=1)throw new SQLException("StarRocks write not confirmed");
+                                checkWarnings(out.getWarnings());out.clearWarnings();
+                            }else{out.addBatch();pending++;pendingBytes+=bytes;}
                             cursor=new ArrayList<>();
                             for(String k:order){
                                 String type=cols.get(k).type();
@@ -372,9 +422,9 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                         }
                     }
                     if(pending>0)flush(out,pending);
-                    write.commit();
+                    if(!layout.star())write.commit();
                 }catch(SQLException|RuntimeException e){
-                    try{write.rollback();}catch(SQLException failed){e.addSuppressed(failed);}throw e;
+                    if(!layout.star())try{write.rollback();}catch(SQLException failed){e.addSuppressed(failed);}throw e;
                 }
                 rows+=count;
                 if(count<c.batchSize())break;
