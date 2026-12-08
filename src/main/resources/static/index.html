@@ -310,6 +310,7 @@
                             <label>时间回看（分钟）<input id="jb-lookback" type="number" min="1" max="1440" value="10" required></label>
                         </div>
                         <div class="form-row"><label>Cron（UTC，五段；填写后忽略固定间隔）<input id="jb-cron" placeholder="*/5 * * * *" maxlength="128"></label><label>字段重命名（JSON 对象）<textarea id="jb-mapping" rows="2" placeholder='{"source_name":"target_name"}'></textarea></label></div>
+                        <label>自定义 SELECT（可选，仅全量 UPSERT；必须保持源表列与主键）<textarea id="jb-query" rows="3" maxlength="8192" placeholder="SELECT * FROM orders WHERE id >= 100"></textarea></label>
                         <label class="inline-check"><input id="jb-auto-create" type="checkbox">目标不存在时自动建表（仅 MySQL，需 CREATE 权限）</label>
                         <button class="btn btn-primary" type="submit">创建任务（默认暂停）</button>
                     </form>
