@@ -210,7 +210,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         if(result.isEmpty()||result.size()>128)throw new IllegalArgumentException("表字段数量不受支持");
         return result;
     }
-    private static String key(Connection c,String db,String name,boolean target) throws SQLException {
+    private static List<String> keys(Connection c,String db,String name,boolean target) throws SQLException {
         List<String> pk=new ArrayList<>();
         try(PreparedStatement p=c.prepareStatement("SELECT INDEX_NAME,COLUMN_NAME FROM information_schema.STATISTICS WHERE BINARY TABLE_SCHEMA=BINARY ? AND BINARY TABLE_NAME=BINARY ? AND NON_UNIQUE=0 ORDER BY INDEX_NAME,SEQ_IN_INDEX")){
             p.setQueryTimeout(60);p.setString(1,db);p.setString(2,name);
@@ -221,15 +221,43 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 }
             }
         }
-        if(pk.size()!=1)throw new IllegalArgumentException("仅支持单列主键");
-        return pk.get(0);
+        if(pk.isEmpty()||pk.size()>4)throw new IllegalArgumentException("要求 1–4 列物理主键");
+        return List.copyOf(pk);
     }
     static String upsert(String table,List<String> columns,String key) {
+        return upsert(table,columns,List.of(key));
+    }
+    static String upsert(String table,List<String> columns,List<String> keys) {
         List<String> names=columns.stream().map(JdbcBatchSyncService::identifier).toList();
-        var updates=columns.stream().filter(n->!n.equals(key)).map(n->identifier(n)+"=VALUES("+identifier(n)+")").toList();
-        if(updates.isEmpty())updates=List.of(identifier(key)+"="+identifier(key));
+        var updates=columns.stream().filter(n->!keys.contains(n)).map(n->identifier(n)+"=VALUES("+identifier(n)+")").toList();
+        if(updates.isEmpty())updates=List.of(identifier(keys.get(0))+"="+identifier(keys.get(0)));
         return "INSERT INTO "+table+" ("+String.join(",",names)+") VALUES ("+
                 String.join(",",Collections.nCopies(names.size(),"?"))+") ON DUPLICATE KEY UPDATE "+String.join(",",updates);
+    }
+    // Only suppress MySQL's VALUES() deprecation warning, not conversion/truncation warnings.
+    static void checkWarnings(SQLWarning warning) throws SQLException {
+        for (SQLWarning w=warning;w!=null;w=w.getNextWarning()) {
+            String msg=w.getMessage();
+            if(w.getErrorCode()!=1287 || msg==null || !msg.toLowerCase(Locale.ROOT).contains("values function"))
+                throw new SQLException("Target write warning",w.getSQLState(),w.getErrorCode());
+        }
+    }
+    static String after(List<String> columns, List<Object> values, List<Object> params) {
+        if(columns.isEmpty()||columns.size()!=values.size())throw new IllegalArgumentException("Invalid cursor");
+        List<String> terms=new ArrayList<>();
+        for(int i=0;i<columns.size();i++){
+            List<String> term=new ArrayList<>();
+            for(int j=0;j<i;j++){term.add(identifier(columns.get(j))+" = ?");params.add(values.get(j));}
+            term.add(identifier(columns.get(i))+" > ?");params.add(values.get(i));
+            terms.add("("+String.join(" AND ",term)+")");
+        }
+        return "("+String.join(" OR ",terms)+")";
+    }
+    private static long valueBytes(Object v) {
+        if(v==null)return 8;
+        if(v instanceof byte[] bytes)return bytes.length+32L;
+        if(v instanceof String s)return s.length()*4L+32;
+        return 64;
     }
     private static Connection connect(DataSourceConfig ds) throws SQLException {
         return DriverManager.getConnection(DiagnosticService.buildJdbcUrl(ds),ds.username,ds.password);
@@ -250,11 +278,17 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             var cols=columns(read,src.databaseName,c.sourceTable());
             var target=columns(write,dst.databaseName,c.targetTable());
             if(!cols.equals(target))throw new IllegalArgumentException("首版要求目标表与源表字段定义一致");
-            String key=key(read,src.databaseName,c.sourceTable(),false);
-            if(!key.equals(key(write,dst.databaseName,c.targetTable(),true))||!NUMERIC_KEYS.contains(cols.get(key).type()))
-                throw new IllegalArgumentException("首版要求相同单列整数主键");
-            if("ID".equals(c.mode())&&!cols.get(key).extra().contains("auto_increment"))
-                throw new IllegalArgumentException("ID 增量要求自增主键");
+            List<String> keys=keys(read,src.databaseName,c.sourceTable(),false);
+            if(!keys.equals(keys(write,dst.databaseName,c.targetTable(),true)))
+                throw new IllegalArgumentException("目标主键与源主键不一致");
+            for(String k:keys){
+                Column col=cols.get(k);
+                if(!NUMERIC_KEYS.contains(col.type())&&!("varchar".equals(col.type())&&col.collation()!=null&&col.collation().endsWith("_bin")))
+                    throw new IllegalArgumentException("主键必须为整数或二进制排序 VARCHAR");
+            }
+            String key=keys.get(0);
+            if("ID".equals(c.mode())&&(keys.size()!=1||!NUMERIC_KEYS.contains(cols.get(key).type())||!cols.get(key).extra().contains("auto_increment")))
+                throw new IllegalArgumentException("ID 增量要求单列整数自增主键");
             boolean time="TIME".equals(c.mode());
             if(time){
                 Column t=cols.get(c.timeColumn());
@@ -267,9 +301,12 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             String pk=identifier(key), tc=time?identifier(c.timeColumn()):null;
             List<String> names=new ArrayList<>(cols.keySet());
             String fields=String.join(",",names.stream().map(JdbcBatchSyncService::identifier).toList());
-            BigDecimal cursor=!time&&"ID".equals(c.mode())&&watermark!=null?new BigDecimal(watermark):null;
+            boolean id="ID".equals(c.mode());
+            List<String> order=new ArrayList<>(keys);
+            if(time){order.remove(c.timeColumn());order.add(0,c.timeColumn());}
+            List<Object> cursor=id&&watermark!=null?List.of(new BigDecimal(watermark)):null;
             BigDecimal upper=null;
-            String lower=null, end=null, lastTime=null;
+            String lower=null, end=null;
             try(Statement p=read.createStatement()){
                 p.setQueryTimeout(60);
                 if(time){
@@ -285,51 +322,56 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                             lower=previous.minusMinutes(c.lookbackMinutes()).format(TIME);
                         }
                     }
-                }else try(ResultSet r=p.executeQuery("SELECT MAX("+pk+") FROM "+from)){
+                }else if(id)try(ResultSet r=p.executeQuery("SELECT MAX("+pk+") FROM "+from)){
                     r.next();upper=r.getBigDecimal(1);
-                    if(upper==null||cursor!=null&&upper.compareTo(cursor)<=0)return new Result(watermark,0);
+                    if(upper==null||cursor!=null&&upper.compareTo((BigDecimal)cursor.get(0))<=0)return new Result(watermark,0);
                 }
             }
             long rows=0;
-            String sqlWrite=upsert(to,names,key);
+            String sqlWrite=upsert(to,names,keys);
             while(true){
                 if(Thread.currentThread().isInterrupted())throw new SQLException("Interrupted","57014");
                 List<Object> params=new ArrayList<>();
-                StringBuilder query=new StringBuilder("SELECT "+fields+" FROM "+from+" WHERE ");
+                StringBuilder query=new StringBuilder("SELECT "+fields+" FROM "+from+" WHERE 1=1");
                 if(time){
                     query.append(tc).append(" < ?");params.add(end);
                     if(lower!=null){query.append(" AND ").append(tc).append(" >= ?");params.add(lower);}
-                    if(lastTime!=null){
-                        query.append(" AND (").append(tc).append(" > ? OR (").append(tc).append(" = ? AND ").append(pk).append(" > ?))");
-                        params.add(lastTime);params.add(lastTime);params.add(cursor);
-                    }
-                    query.append(" ORDER BY ").append(tc).append(",").append(pk);
-                }else{
-                    query.append(pk).append(" <= ?");params.add(upper);
-                    if(cursor!=null){query.append(" AND ").append(pk).append(" > ?");params.add(cursor);}
-                    query.append(" ORDER BY ").append(pk);
-                }
+                }else if(id){query.append(" AND ").append(pk).append(" <= ?");params.add(upper);}
+                if(cursor!=null)query.append(" AND ").append(after(order,cursor,params));
+                query.append(" ORDER BY ").append(String.join(",",order.stream().map(JdbcBatchSyncService::identifier).toList()));
                 query.append(" LIMIT ?");params.add(c.batchSize());
                 int count=0;
                 try(PreparedStatement q=read.prepareStatement(query.toString(),ResultSet.TYPE_FORWARD_ONLY,ResultSet.CONCUR_READ_ONLY);
                     PreparedStatement out=write.prepareStatement(sqlWrite)){
                     q.setQueryTimeout(60);q.setFetchSize(Integer.MIN_VALUE);out.setQueryTimeout(60);
                     for(int i=0;i<params.size();i++)q.setObject(i+1,params.get(i));
+                    long pendingBytes=0;
+                    int pending=0;
                     try(ResultSet r=q.executeQuery()){
                         while(r.next()){
                             if(Thread.currentThread().isInterrupted())throw new SQLException("Interrupted","57014");
+                            List<Object> values=new ArrayList<>();
+                            long bytes=0;
                             for(int i=0;i<names.size();i++){
                                 String type=cols.get(names.get(i)).type();
                                 Object v=Set.of("date","datetime","timestamp","time").contains(type)?r.getString(i+1):r.getObject(i+1);
-                                out.setObject(i+1,v);
+                                values.add(v);bytes+=valueBytes(v);
+                                if(bytes>8L*1024*1024)throw new SQLException("Row exceeds batch memory limit","22000");
                             }
-                            out.executeUpdate();
-                            if(out.getWarnings()!=null)throw new SQLException("Target write warning","22000");
-                            cursor=r.getBigDecimal(key);
-                            if(time)lastTime=r.getString(c.timeColumn());
+                            if(pending>0&&pendingBytes+bytes>8L*1024*1024){
+                                flush(out,pending);pending=0;pendingBytes=0;
+                            }
+                            for(int i=0;i<values.size();i++)out.setObject(i+1,values.get(i));
+                            out.addBatch();pending++;pendingBytes+=bytes;
+                            cursor=new ArrayList<>();
+                            for(String k:order){
+                                String type=cols.get(k).type();
+                                cursor.add(NUMERIC_KEYS.contains(type)?r.getBigDecimal(k):r.getString(k));
+                            }
                             count++;
                         }
                     }
+                    if(pending>0)flush(out,pending);
                     write.commit();
                 }catch(SQLException|RuntimeException e){
                     try{write.rollback();}catch(SQLException failed){e.addSuppressed(failed);}throw e;
@@ -340,6 +382,13 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             read.rollback();
             return new Result(time?end:("ID".equals(c.mode())?upper.toPlainString():null),rows);
         }
+    }
+    static void flush(PreparedStatement out,int expected)throws SQLException{
+        int[] counts=out.executeBatch();
+        if(counts.length!=expected||Arrays.stream(counts).anyMatch(n->n==Statement.EXECUTE_FAILED))
+            throw new SQLException("Incomplete JDBC batch");
+        checkWarnings(out.getWarnings());
+        out.clearWarnings();out.clearBatch();
     }
     private void save(Job j) { Map<String,Job> next=new LinkedHashMap<>(jobs);next.put(j.id(),j);replace(next); }
     private void replace(Map<String,Job> next) {
