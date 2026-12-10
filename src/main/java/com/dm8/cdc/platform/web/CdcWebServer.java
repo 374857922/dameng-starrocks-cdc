@@ -77,6 +77,7 @@ public class CdcWebServer {
     private final com.dm8.cdc.platform.service.TaskSchemaHistory schemaHistory;
     private final com.dm8.cdc.platform.service.SyncProbe syncProbe;
     private final com.dm8.cdc.platform.service.ApiPullService apiPull;
+    private final com.dm8.cdc.platform.service.JdbcBatchSyncService jdbcBatch;
     private final com.dm8.cdc.platform.service.CsvImportService csvImport;
     private final com.dm8.cdc.platform.service.SyncTrendHistory syncTrends;
     private final com.dm8.cdc.platform.service.CriticalTableSla tableSla;
@@ -114,6 +115,7 @@ public class CdcWebServer {
         this.apiPull = new com.dm8.cdc.platform.service.ApiPullService(dataPath, store, taskRunnerService);
         this.csvImport = new com.dm8.cdc.platform.service.CsvImportService(dataPath.resolve("csv-import"), store, taskRunnerService, diagnosticService);
         this.historyRetention = new com.dm8.cdc.platform.service.HistoryRetention(dataPath,quality,tableResync,syncTrends);
+        this.jdbcBatch = new com.dm8.cdc.platform.service.JdbcBatchSyncService(dataPath, store, taskRunnerService);
         this.mapper = new ObjectMapper()
                 .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
         taskRunnerService.attachWorkers(workers);
@@ -152,6 +154,7 @@ public class CdcWebServer {
         historyRetention.start();
         workers.startHeartbeat();
         taskRunnerService.startAutoResume();
+        jdbcBatch.start();
         LOG.info("======================================================================");
         LOG.info("  DataSyncPilot 多源异构实时数据同步平台已启动!");
         LOG.info("  HTTP 监听地址: {}:{}", bind, port);
@@ -163,6 +166,7 @@ public class CdcWebServer {
 
     public void stop() {
         if (server != null) server.stop(1);
+        jdbcBatch.close();
         apiPull.close();
         csvImport.close();
         tableResync.close();
@@ -405,6 +409,21 @@ public class CdcWebServer {
             }
 
             // DataSources CRUD & Diagnostics & Metadata
+            if (path.startsWith("/api/jdbc-batch/")) {
+                requireAdmin(session);
+                if ("GET".equals(method) && "/api/jdbc-batch/tasks".equals(path)) {
+                    sendJson(ex, 200, jdbcBatch.list()); return;
+                }
+                if ("POST".equals(method) && "/api/jdbc-batch/tasks".equals(path)) {
+                    var input = readJson(ex, com.dm8.cdc.platform.service.JdbcBatchSyncService.Input.class);
+                    sendJson(ex, 201, jdbcBatch.add(input)); return;
+                }
+                if ("POST".equals(method) && path.matches("/api/jdbc-batch/tasks/[0-9a-f-]{36}/(run|pause|resume|delete)")) {
+                    String[] parts = path.split("/");
+                    sendJson(ex, 200, jdbcBatch.action(parts[4], parts[5])); return;
+                }
+                sendJson(ex, 404, Map.of("error", "Unknown JDBC batch endpoint")); return;
+            }
             if (path.startsWith("/api/api-pull/")) {
                 requireAdmin(session);
                 switch (method + " " + path) {

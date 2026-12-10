@@ -83,8 +83,11 @@ final class StarRocksResyncLoad {
     }
 
     static final class LoadFailure extends SQLException {
+        private final String label;
+        String label(){return label;}
         LoadFailure(String message, String label, Exception cause) {
             super(message + "。查询导入标签 " + label + " 确认状态后再续跑", cause);
+            this.label=label;
         }
     }
 

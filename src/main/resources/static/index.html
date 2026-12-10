@@ -70,6 +70,7 @@
                 <button class="nav-item" data-tab="tasks">⚡ 同步任务配置</button>
                 <button class="nav-item hidden" data-tab="csv-import">数据接入</button>
                 <button class="nav-item hidden" data-tab="api-pull">API 拉取</button>
+                <button class="nav-item hidden" data-tab="jdbc-batch">JDBC 定时同步</button>
                 <button class="nav-item" data-tab="monitor">📜 实时日志与数据核验</button>
                 <button class="nav-item" data-tab="security">🔐 账号与安全</button>
             </nav>
@@ -286,6 +287,46 @@
                 </div>
             </section>
 
+            <section id="tab-jdbc-batch" class="tab-panel hidden">
+                <div class="card">
+                    <h3>JDBC 定时同步（实验版）</h3>
+                    <p>无需开启 MySQL Binlog。MySQL 源无需 Binlog；目标可选 MySQL、StarRocks、PostgreSQL、金仓、达梦（跨库实验适配，预建表且严格检查类型）。请确保目标无其他写入者。</p>
+                    <form id="jdbc-batch-form">
+                        <div class="form-row">
+                            <label>任务名称<input id="jb-name" required maxlength="128"></label>
+                            <label>源数据源<select id="jb-source" required></select></label>
+                            <label>目标数据源<select id="jb-target" required></select></label>
+                        </div>
+                        <div class="form-row">
+                            <label>源表<input id="jb-source-table" required maxlength="64"></label>
+                            <label>目标库或 Schema<input id="jb-namespace" maxlength="64" placeholder="跨库必填 Schema"></label>
+                            <label>目标表<input id="jb-target-table" required maxlength="64"></label>
+                            <label>同步模式<select id="jb-mode"><option value="FULL">全量 UPSERT</option><option value="ID">自增主键增量（仅追加）</option><option value="TIME">更新时间增量</option></select></label>
+                        </div>
+                        <div class="form-row">
+                            <label>更新时间字段（TIME 模式）<input id="jb-time" placeholder="update_time" maxlength="64"></label>
+                            <label>执行间隔（分钟，0=手动）<input id="jb-interval" type="number" min="0" max="1440" value="5" required></label>
+                            <label>每页行数<input id="jb-size" type="number" min="1" max="1000" value="500" required></label>
+                            <label>时间回看（分钟）<input id="jb-lookback" type="number" min="1" max="1440" value="10" required></label>
+                        </div>
+                        <div class="form-row"><label>Cron（UTC，五段；填写后忽略固定间隔）<input id="jb-cron" placeholder="*/5 * * * *" maxlength="128"></label><label>字段重命名（JSON 对象）<textarea id="jb-mapping" rows="2" placeholder='{"source_name":"target_name"}'></textarea></label></div>
+                        <label>自定义 SELECT（可选，仅全量 UPSERT；必须保持源表列与主键）<textarea id="jb-query" rows="3" maxlength="8192" placeholder="SELECT * FROM orders WHERE id >= 100"></textarea></label>
+                        <div class="form-row">
+                            <label>确认回滚后重试次数<input id="jb-retries" type="number" min="0" max="5" value="0"></label>
+                            <label>每页间隔（毫秒）<input id="jb-page-delay" type="number" min="0" max="60000" value="0"></label>
+                            <label class="inline-check"><input id="jb-stream-load" type="checkbox">StarRocks Stream Load 批量写入</label>
+                        </div>
+                        <label class="inline-check"><input id="jb-auto-create" type="checkbox">目标不存在时自动建表（MySQL/PostgreSQL，需 CREATE 权限）</label>
+                        <button class="btn btn-primary" type="submit">创建任务（默认暂停）</button>
+                    </form>
+                    <p id="jb-message" role="status"></p>
+                </div>
+                <div class="card">
+                    <h3>任务与运行状态</h3>
+                    <button class="btn btn-outline" id="jb-refresh">刷新</button>
+                    <div id="jb-list"></div>
+                </div>
+            </section>
             <section id="tab-api-pull" class="tab-panel hidden">
                 <div class="card">
                     <div class="card-header"><h3>全局运行设置</h3></div>
