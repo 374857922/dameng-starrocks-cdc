@@ -257,12 +257,22 @@ public class CdcWebServer implements WebContext {
         closeWorkerDispatch();
     }
 
+    static boolean isSafeStaticPath(String path) {
+        if (path == null || !path.startsWith("/") || path.length() > 256) {
+            return false;
+        }
+        if (path.contains("..") || path.contains("\\") || path.contains("//") || path.indexOf('\0') >= 0) {
+            return false;
+        }
+        return path.matches("/[A-Za-z0-9/._-]*");
+    }
+
     private void handleStatic(HttpExchange ex) throws IOException {
         String path = ex.getRequestURI().getPath();
         if (path == null || path.equals("/") || path.isEmpty()) {
             path = "/index.html";
         }
-        if (path.contains("..")) {
+        if (!isSafeStaticPath(path)) {
             sendText(ex, 403, "Forbidden", "text/plain");
             return;
         }

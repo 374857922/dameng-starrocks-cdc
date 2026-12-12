@@ -6,8 +6,10 @@ import com.dm8.cdc.platform.service.WorkerDispatch;
 import com.dm8.cdc.platform.store.PlatformStore;
 import com.sun.net.httpserver.HttpExchange;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
-/** 纯内网 Prometheus 指标端点处理器（零外部依赖，供政务内网 Prometheus / Zabbix 采集）。 */
+/** 纯内网 Prometheus 指标端点处理器（零外部依赖，支持可选 {@code CDC_METRICS_TOKEN} Bearer 鉴权）。 */
 final class WebMetricsHandler {
 
     private final WebContext web;
@@ -15,6 +17,7 @@ final class WebMetricsHandler {
     private final PlatformStore store;
     private final JdbcBatchSyncService jdbcBatch;
     private final WorkerDispatch workers;
+    private final String metricsToken;
 
     WebMetricsHandler(
             WebContext web,
@@ -22,16 +25,44 @@ final class WebMetricsHandler {
             PlatformStore store,
             JdbcBatchSyncService jdbcBatch,
             WorkerDispatch workers) {
+        this(web, leaderElection, store, jdbcBatch, workers, System.getenv("CDC_METRICS_TOKEN"));
+    }
+
+    WebMetricsHandler(
+            WebContext web,
+            ControllerLeaderElection leaderElection,
+            PlatformStore store,
+            JdbcBatchSyncService jdbcBatch,
+            WorkerDispatch workers,
+            String metricsToken) {
         this.web = web;
         this.leaderElection = leaderElection;
         this.store = store;
         this.jdbcBatch = jdbcBatch;
         this.workers = workers;
+        this.metricsToken = (metricsToken == null || metricsToken.isBlank()) ? null : metricsToken.trim();
+    }
+
+    static boolean isAuthorized(String expectedToken, String authorizationHeader) {
+        if (expectedToken == null || expectedToken.isBlank()) {
+            return true;
+        }
+        if (authorizationHeader == null || !authorizationHeader.startsWith("Bearer ")) {
+            return false;
+        }
+        String provided = authorizationHeader.substring(7).trim();
+        return MessageDigest.isEqual(
+                expectedToken.getBytes(StandardCharsets.UTF_8), provided.getBytes(StandardCharsets.UTF_8));
     }
 
     void handle(HttpExchange ex) throws IOException {
         if (!"GET".equalsIgnoreCase(ex.getRequestMethod())) {
             web.sendText(ex, 405, "Method Not Allowed\n", "text/plain; charset=utf-8");
+            return;
+        }
+        if (!isAuthorized(metricsToken, ex.getRequestHeaders().getFirst("Authorization"))) {
+            ex.getResponseHeaders().set("WWW-Authenticate", "Bearer realm=\"metrics\"");
+            web.sendText(ex, 401, "Unauthorized\n", "text/plain; charset=utf-8");
             return;
         }
         var ha = leaderElection.status();
