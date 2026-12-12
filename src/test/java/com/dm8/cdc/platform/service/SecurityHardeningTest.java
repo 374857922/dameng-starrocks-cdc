@@ -1,15 +1,14 @@
 package com.dm8.cdc.platform.service;
 
+import static org.junit.jupiter.api.Assertions.*;
+
 import com.dm8.cdc.platform.model.PlatformModels;
 import com.dm8.cdc.platform.store.PlatformStore;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
 import java.io.File;
 import java.nio.file.Files;
 import java.util.List;
-
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class SecurityHardeningTest {
 
@@ -127,7 +126,8 @@ class SecurityHardeningTest {
             assertNull(auth.login("admin", "wrong-password", "10.0.0.66"));
         }
         assertThrows(AuthService.ThrottledException.class, () -> auth.login("admin", "NewStrong@2026", "10.0.0.66"));
-        assertNotNull(auth.login("admin", "NewStrong@2026", "10.0.0.1"),
+        assertNotNull(
+                auth.login("admin", "NewStrong@2026", "10.0.0.1"),
                 "A remote attacker must not lock the account out for other addresses");
     }
 
@@ -139,8 +139,8 @@ class SecurityHardeningTest {
         }
         assertNotNull(auth.login("admin", "DataSyncPilotTest@2026", "10.0.0.7"));
         assertNull(auth.login("guess-last", "wrong", "10.0.0.7"));
-        var blocked = assertThrows(AuthService.ThrottledException.class,
-                () -> auth.login("admin", "DataSyncPilotTest@2026", "10.0.0.7"));
+        var blocked = assertThrows(
+                AuthService.ThrottledException.class, () -> auth.login("admin", "DataSyncPilotTest@2026", "10.0.0.7"));
         assertTrue(blocked.getMessage().contains("该地址"));
         assertNotNull(auth.login("admin", "DataSyncPilotTest@2026", "10.0.0.8"));
     }
@@ -152,8 +152,8 @@ class SecurityHardeningTest {
             assertNull(auth.login("nobody", "wrong", "ip-" + i));
         }
         // An attempt that cannot be counted is refused before the password is checked.
-        assertThrows(AuthService.ThrottledException.class,
-                () -> auth.login("admin", "DataSyncPilotTest@2026", "fresh-ip"));
+        assertThrows(
+                AuthService.ThrottledException.class, () -> auth.login("admin", "DataSyncPilotTest@2026", "fresh-ip"));
         assertNull(auth.login("nobody", "wrong", "ip-0"), "Tracked keys keep working");
     }
 
@@ -163,7 +163,8 @@ class SecurityHardeningTest {
         var captcha = auth.generateCaptcha("10.0.0.1");
         String image = captcha.get("image");
         assertTrue(image.startsWith("data:image/svg+xml;base64,"));
-        String svg = new String(java.util.Base64.getDecoder().decode(image.substring(image.indexOf(',') + 1)),
+        String svg = new String(
+                java.util.Base64.getDecoder().decode(image.substring(image.indexOf(',') + 1)),
                 java.nio.charset.StandardCharsets.UTF_8);
         assertTrue(svg.startsWith("<svg") && svg.contains("<path"));
         assertFalse(svg.contains("<text"), "The expression must not be a parseable text node");
@@ -184,7 +185,9 @@ class SecurityHardeningTest {
         // Global capacity: new challenges are refused instead of invalidating everyone's.
         int active = auth.activeCaptchaCount();
         for (int ip = 0; active < AuthService.MAX_ACTIVE_CAPTCHAS; ip++) {
-            for (int i = 0; i < AuthService.MAX_ACTIVE_CAPTCHAS_PER_IP && active < AuthService.MAX_ACTIVE_CAPTCHAS; i++) {
+            for (int i = 0;
+                    i < AuthService.MAX_ACTIVE_CAPTCHAS_PER_IP && active < AuthService.MAX_ACTIVE_CAPTCHAS;
+                    i++) {
                 auth.generateCaptcha("172.16.0." + ip);
                 active++;
             }
@@ -210,7 +213,9 @@ class SecurityHardeningTest {
         String secret = new CryptoUtils(fresh).encrypt("pw");
         assertEquals("pw", new CryptoUtils(fresh).decrypt(secret), "A created key is reused, never regenerated");
         try (var files = Files.list(fresh.toPath())) {
-            assertEquals(List.of(".master.key"), files.map(p -> p.getFileName().toString()).toList(),
+            assertEquals(
+                    List.of(".master.key"),
+                    files.map(p -> p.getFileName().toString()).toList(),
                     "No temporary key file is left behind");
         }
     }

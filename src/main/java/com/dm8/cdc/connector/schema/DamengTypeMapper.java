@@ -1,16 +1,5 @@
 package com.dm8.cdc.connector.schema;
 
-import org.apache.flink.cdc.common.data.DateData;
-import org.apache.flink.cdc.common.data.DecimalData;
-import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
-import org.apache.flink.cdc.common.data.TimeData;
-import org.apache.flink.cdc.common.data.TimestampData;
-import org.apache.flink.cdc.common.data.binary.BinaryStringData;
-import org.apache.flink.cdc.common.types.DataType;
-import org.apache.flink.cdc.common.types.DataTypes;
-import org.apache.flink.cdc.common.types.DecimalType;
-import org.apache.flink.cdc.common.types.TimestampType;
-
 import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.nio.charset.StandardCharsets;
@@ -30,6 +19,16 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
 import java.util.Locale;
+import org.apache.flink.cdc.common.data.DateData;
+import org.apache.flink.cdc.common.data.DecimalData;
+import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
+import org.apache.flink.cdc.common.data.TimeData;
+import org.apache.flink.cdc.common.data.TimestampData;
+import org.apache.flink.cdc.common.data.binary.BinaryStringData;
+import org.apache.flink.cdc.common.types.DataType;
+import org.apache.flink.cdc.common.types.DataTypes;
+import org.apache.flink.cdc.common.types.DecimalType;
+import org.apache.flink.cdc.common.types.TimestampType;
 
 /**
  * 达梦 8 (DM8) 与 Flink CDC 3.x 内部数据类型双向映射与值转换器。
@@ -68,19 +67,14 @@ public final class DamengTypeMapper {
             .optionalEnd()
             .toFormatter();
 
-    private DamengTypeMapper() {
-    }
+    private DamengTypeMapper() {}
 
     /**
      * Converts a DM8 column definition from ALL_TAB_COLUMNS into a Flink CDC
      * DataType.
      */
     public static DataType toFlinkDataType(
-            String dmTypeName,
-            Integer dataLength,
-            Integer dataPrecision,
-            Integer dataScale,
-            boolean nullable) {
+            String dmTypeName, Integer dataLength, Integer dataPrecision, Integer dataScale, boolean nullable) {
         String upper = dmTypeName == null ? "VARCHAR" : dmTypeName.trim().toUpperCase(Locale.ROOT);
         // Strip precision suffix if returned like TIMESTAMP(6)
         int parenIdx = upper.indexOf('(');
@@ -110,9 +104,7 @@ public final class DamengTypeMapper {
                 break;
             case "REAL":
             case "FLOAT":
-                dt = (dataPrecision != null && dataPrecision > 24)
-                        ? DataTypes.DOUBLE()
-                        : DataTypes.FLOAT();
+                dt = (dataPrecision != null && dataPrecision > 24) ? DataTypes.DOUBLE() : DataTypes.FLOAT();
                 break;
             case "DOUBLE":
             case "DOUBLE PRECISION":
@@ -203,12 +195,48 @@ public final class DamengTypeMapper {
      * database-local wall time labelled UTC, so the instant is shifted by the server offset.
      */
     private static final java.util.Set<String> DEBEZIUM_TYPES = java.util.Set.of(
-            "BIT", "BOOL", "BOOLEAN", "TINYINT", "BYTE", "SMALLINT", "INT", "INTEGER", "PLS_INTEGER",
-            "BIGINT", "REAL", "FLOAT", "DOUBLE", "DOUBLE PRECISION", "BINARY_DOUBLE", "BINARY_FLOAT",
-            "DECIMAL", "DEC", "NUMERIC", "NUMBER", "DATE", "TIME", "TIME WITH TIME ZONE", "TIMESTAMP",
+            "BIT",
+            "BOOL",
+            "BOOLEAN",
+            "TINYINT",
+            "BYTE",
+            "SMALLINT",
+            "INT",
+            "INTEGER",
+            "PLS_INTEGER",
+            "BIGINT",
+            "REAL",
+            "FLOAT",
+            "DOUBLE",
+            "DOUBLE PRECISION",
+            "BINARY_DOUBLE",
+            "BINARY_FLOAT",
+            "DECIMAL",
+            "DEC",
+            "NUMERIC",
+            "NUMBER",
+            "DATE",
+            "TIME",
+            "TIME WITH TIME ZONE",
+            "TIMESTAMP",
             "DATETIME",
-            "CHAR", "CHARACTER", "NCHAR", "VARCHAR", "VARCHAR2", "NVARCHAR", "NVARCHAR2", "TEXT",
-            "LONGVARCHAR", "CLOB", "NCLOB", "BINARY", "VARBINARY", "RAW", "BLOB", "IMAGE", "LONGVARBINARY");
+            "CHAR",
+            "CHARACTER",
+            "NCHAR",
+            "VARCHAR",
+            "VARCHAR2",
+            "NVARCHAR",
+            "NVARCHAR2",
+            "TEXT",
+            "LONGVARCHAR",
+            "CLOB",
+            "NCLOB",
+            "BINARY",
+            "VARBINARY",
+            "RAW",
+            "BLOB",
+            "IMAGE",
+            "LONGVARBINARY");
 
     /** Whether a DM8 type name (with or without precision suffixes) is supported by the Debezium chain. */
     public static boolean isDebeziumSupported(String dmTypeName) {
@@ -216,8 +244,11 @@ public final class DamengTypeMapper {
             return false;
         }
         // Drop every precision group: "TIMESTAMP(6) WITH TIME ZONE" must not be read as plain TIMESTAMP.
-        String baseType = dmTypeName.toUpperCase(Locale.ROOT).replaceAll("\\([^)]*\\)", " ")
-                .trim().replaceAll("\\s+", " ");
+        String baseType = dmTypeName
+                .toUpperCase(Locale.ROOT)
+                .replaceAll("\\([^)]*\\)", " ")
+                .trim()
+                .replaceAll("\\s+", " ");
         return DEBEZIUM_TYPES.contains(baseType);
     }
 
@@ -252,8 +283,7 @@ public final class DamengTypeMapper {
      * Reads a column value from a JDBC ResultSet and converts it to Flink CDC
      * internal value.
      */
-    public static Object readFromResultSet(ResultSet rs, int jdbcIndex, DataType targetType)
-            throws SQLException {
+    public static Object readFromResultSet(ResultSet rs, int jdbcIndex, DataType targetType) throws SQLException {
         Object raw = rs.getObject(jdbcIndex);
         if (raw == null) {
             return null;
@@ -444,6 +474,7 @@ public final class DamengTypeMapper {
         if (raw instanceof Timestamp) {
             return ((Timestamp) raw).toInstant();
         }
-        return OffsetDateTime.parse(raw.toString().trim(), DateTimeFormatter.ISO_OFFSET_DATE_TIME).toInstant();
+        return OffsetDateTime.parse(raw.toString().trim(), DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+                .toInstant();
     }
 }

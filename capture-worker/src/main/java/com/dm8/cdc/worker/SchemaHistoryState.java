@@ -2,7 +2,6 @@ package com.dm8.cdc.worker;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -59,7 +58,9 @@ final class SchemaHistoryState {
             if (id == null || !id.isTextual() || id.textValue().isEmpty()) return new Entry(line, bytes, null);
             touched.add(source + '\u0000' + id.textValue());
             JsonNode previous = change.get("previousId");
-            if (previous != null && previous.isTextual() && !previous.textValue().isEmpty()) {
+            if (previous != null
+                    && previous.isTextual()
+                    && !previous.textValue().isEmpty()) {
                 touched.add(source + '\u0000' + previous.textValue());
             }
         }
@@ -88,10 +89,11 @@ final class SchemaHistoryState {
             chars += entry.line.length() + 1;
         }
         if (bytes > limit) {
-            throw new IOException("DM8 schema history needs " + bytes + " bytes in the Flink checkpoint after keeping only "
-                    + "the latest structure record per table, above the limit of " + limit + " bytes ("
-                    + LIMIT_ENV + "). Capture fewer tables or raise " + LIMIT_ENV
-                    + " while keeping it below the Flink checkpoint storage state limit (JobManager storage: 5 MiB).");
+            throw new IOException(
+                    "DM8 schema history needs " + bytes + " bytes in the Flink checkpoint after keeping only "
+                            + "the latest structure record per table, above the limit of " + limit + " bytes ("
+                            + LIMIT_ENV + "). Capture fewer tables or raise " + LIMIT_ENV
+                            + " while keeping it below the Flink checkpoint storage state limit (JobManager storage: 5 MiB).");
         }
         var text = new StringBuilder(chars);
         for (Entry entry : entries) text.append(entry.line).append('\n');

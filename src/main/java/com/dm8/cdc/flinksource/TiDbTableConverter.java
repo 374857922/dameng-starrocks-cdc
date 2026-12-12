@@ -1,5 +1,8 @@
 package com.dm8.cdc.flinksource;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import org.apache.flink.cdc.common.data.DateData;
 import org.apache.flink.cdc.common.data.DecimalData;
 import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
@@ -36,10 +39,6 @@ import org.tikv.common.meta.TiIndexColumn;
 import org.tikv.common.meta.TiIndexInfo;
 import org.tikv.common.meta.TiTableInfo;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Objects;
-
 /**
  * Pipeline schema and row conversion for one TiDB table. Decoded TiKV values are converted with the official
  * connector's {@link RowDataTiKVEventDeserializationSchemaBase} converters (unsigned handling, temporal decoding) and
@@ -75,10 +74,12 @@ final class TiDbTableConverter {
         this.converter = RowDataTiKVEventDeserializationSchemaBase.createNotNullConverter(new RowType(fields));
         this.generator = new BinaryRecordDataGenerator(types.toArray(DataType[]::new));
         List<String> names = schema.getColumnNames();
-        this.primaryKeyGetters = primaryKey.stream().map(name -> {
-            int position = names.indexOf(name);
-            return RecordData.createFieldGetter(types.get(position), position);
-        }).toList();
+        this.primaryKeyGetters = primaryKey.stream()
+                .map(name -> {
+                    int position = names.indexOf(name);
+                    return RecordData.createFieldGetter(types.get(position), position);
+                })
+                .toList();
     }
 
     Schema schema() {
@@ -113,7 +114,9 @@ final class TiDbTableConverter {
         }
         for (TiIndexInfo index : table.getIndices()) {
             if (index.isPrimary()) {
-                return index.getIndexColumns().stream().map(TiIndexColumn::getName).toList();
+                return index.getIndexColumns().stream()
+                        .map(TiIndexColumn::getName)
+                        .toList();
             }
         }
         throw new IllegalStateException("TiDB table " + id + " has no primary key; tidb-cdc requires one");
@@ -123,7 +126,8 @@ final class TiDbTableConverter {
         org.tikv.common.types.DataType type = column.getType();
         boolean unsigned = type.isUnsigned();
         return switch (type.getType()) {
-            case TypeTiny -> type.getLength() == 1 && !unsigned ? new BooleanType()
+            case TypeTiny -> type.getLength() == 1 && !unsigned
+                    ? new BooleanType()
                     : unsigned ? new SmallIntType() : new TinyIntType();
             case TypeShort -> unsigned ? new IntType() : new SmallIntType();
             case TypeInt24, TypeYear -> new IntType();
@@ -139,14 +143,19 @@ final class TiDbTableConverter {
                         : new VarCharType(VarCharType.MAX_LENGTH);
             }
             case TypeDate, TypeNewDate -> new DateType();
-            // the official converter yields milliseconds of day
+                // the official converter yields milliseconds of day
             case TypeDuration -> new TimeType(Math.min(fsp(type), 3));
             case TypeDatetime -> new TimestampType(fsp(type));
             case TypeTimestamp -> new LocalZonedTimestampType(fsp(type));
-            case TypeVarchar, TypeVarString, TypeString, TypeTinyBlob, TypeMediumBlob, TypeLongBlob, TypeBlob ->
-                    "binary".equalsIgnoreCase(type.getCharset())
-                            ? new VarBinaryType(VarBinaryType.MAX_LENGTH)
-                            : new VarCharType(VarCharType.MAX_LENGTH);
+            case TypeVarchar,
+                    TypeVarString,
+                    TypeString,
+                    TypeTinyBlob,
+                    TypeMediumBlob,
+                    TypeLongBlob,
+                    TypeBlob -> "binary".equalsIgnoreCase(type.getCharset())
+                    ? new VarBinaryType(VarBinaryType.MAX_LENGTH)
+                    : new VarCharType(VarCharType.MAX_LENGTH);
             case TypeJSON, TypeEnum, TypeSet -> new VarCharType(VarCharType.MAX_LENGTH);
             case TypeBit -> type.getLength() == 1 ? new BooleanType() : new BigIntType();
             default -> throw new IllegalArgumentException("tidb-cdc does not support column " + column.getName()
@@ -171,8 +180,8 @@ final class TiDbTableConverter {
             case DATE -> DataTypes.DATE();
             case TIME_WITHOUT_TIME_ZONE -> DataTypes.TIME(((TimeType) type).getPrecision());
             case TIMESTAMP_WITHOUT_TIME_ZONE -> DataTypes.TIMESTAMP(((TimestampType) type).getPrecision());
-            case TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-                    DataTypes.TIMESTAMP_LTZ(((LocalZonedTimestampType) type).getPrecision());
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> DataTypes.TIMESTAMP_LTZ(
+                    ((LocalZonedTimestampType) type).getPrecision());
             case VARBINARY -> DataTypes.BYTES();
             case VARCHAR -> DataTypes.STRING();
             default -> throw new IllegalStateException("Unmapped TiDB logical type " + type);
@@ -185,8 +194,10 @@ final class TiDbTableConverter {
         }
         return switch (type.getTypeRoot()) {
             case VARCHAR -> BinaryStringData.fromString(value.toString());
-            case DECIMAL -> DecimalData.fromBigDecimal(((org.apache.flink.table.data.DecimalData) value).toBigDecimal(),
-                    ((DecimalType) type).getPrecision(), ((DecimalType) type).getScale());
+            case DECIMAL -> DecimalData.fromBigDecimal(
+                    ((org.apache.flink.table.data.DecimalData) value).toBigDecimal(),
+                    ((DecimalType) type).getPrecision(),
+                    ((DecimalType) type).getScale());
             case DATE -> DateData.fromEpochDay((Integer) value);
             case TIME_WITHOUT_TIME_ZONE -> TimeData.fromMillisOfDay((Integer) value);
             case TIMESTAMP_WITHOUT_TIME_ZONE -> {
@@ -195,8 +206,8 @@ final class TiDbTableConverter {
             }
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> {
                 var timestamp = (org.apache.flink.table.data.TimestampData) value;
-                yield LocalZonedTimestampData.fromEpochMillis(timestamp.getMillisecond(),
-                        timestamp.getNanoOfMillisecond());
+                yield LocalZonedTimestampData.fromEpochMillis(
+                        timestamp.getMillisecond(), timestamp.getNanoOfMillisecond());
             }
             default -> value;
         };

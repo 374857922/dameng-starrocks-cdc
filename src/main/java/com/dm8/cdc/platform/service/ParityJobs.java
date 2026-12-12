@@ -13,16 +13,29 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 public final class ParityJobs implements AutoCloseable {
-    public enum State { QUEUED, RUNNING, CANCELLING, CANCELLED, COMPLETED, FAILED }
+    public enum State {
+        QUEUED,
+        RUNNING,
+        CANCELLING,
+        CANCELLED,
+        COMPLETED,
+        FAILED
+    }
 
-    public record View(String id, State state, long sourceRows, long targetRows, long elapsedMs,
-                       QualityCenter.ManualPreview preview, String error) {}
+    public record View(
+            String id,
+            State state,
+            long sourceRows,
+            long targetRows,
+            long elapsedMs,
+            QualityCenter.ManualPreview preview,
+            String error) {}
 
     private static final int MAX_JOBS = 16;
     private static final long RETENTION = Duration.ofMinutes(15).toMillis();
     private final Map<String, Job> jobs = new LinkedHashMap<>();
-    private final ThreadPoolExecutor pool = new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS,
-            new ArrayBlockingQueue<>(8), runnable -> {
+    private final ThreadPoolExecutor pool =
+            new ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, new ArrayBlockingQueue<>(8), runnable -> {
                 var thread = new Thread(runnable, "manual-parity-scan");
                 thread.setDaemon(true);
                 return thread;
@@ -39,7 +52,8 @@ public final class ParityJobs implements AutoCloseable {
         if (request == null) throw new IllegalArgumentException("缺少对账参数");
         removeExpired();
         while (jobs.size() >= MAX_JOBS) {
-            var expired = jobs.values().stream().filter(job -> job.finishedAt != 0).findFirst();
+            var expired =
+                    jobs.values().stream().filter(job -> job.finishedAt != 0).findFirst();
             if (expired.isEmpty()) throw new RejectedExecutionException("对账队列已满");
             jobs.remove(expired.get().id);
         }
@@ -105,7 +119,8 @@ public final class ParityJobs implements AutoCloseable {
             this.request = request;
         }
 
-        @Override public void run() {
+        @Override
+        public void run() {
             synchronized (ParityJobs.this) {
                 if (state == State.CANCELLING) {
                     finish(State.CANCELLED);
@@ -137,12 +152,16 @@ public final class ParityJobs implements AutoCloseable {
                 }
             } catch (Exception e) {
                 synchronized (ParityJobs.this) {
-                    if (state == State.CANCELLING || e instanceof InterruptedException || e instanceof CancellationException) {
+                    if (state == State.CANCELLING
+                            || e instanceof InterruptedException
+                            || e instanceof CancellationException) {
                         finish(State.CANCELLED);
                     } else {
-                        error = e instanceof SQLException ? "数据库对账失败，请检查连接和表结构"
+                        error = e instanceof SQLException
+                                ? "数据库对账失败，请检查连接和表结构"
                                 : e instanceof IllegalArgumentException || e instanceof IllegalStateException
-                                ? e.getMessage() : "对账失败";
+                                        ? e.getMessage()
+                                        : "对账失败";
                         finish(State.FAILED);
                     }
                 }
@@ -158,8 +177,14 @@ public final class ParityJobs implements AutoCloseable {
         }
 
         private View view() {
-            return new View(id, state, sourceRows, targetRows,
-                    (finishedAt == 0 ? System.currentTimeMillis() : finishedAt) - submittedAt, preview, error);
+            return new View(
+                    id,
+                    state,
+                    sourceRows,
+                    targetRows,
+                    (finishedAt == 0 ? System.currentTimeMillis() : finishedAt) - submittedAt,
+                    preview,
+                    error);
         }
     }
 }

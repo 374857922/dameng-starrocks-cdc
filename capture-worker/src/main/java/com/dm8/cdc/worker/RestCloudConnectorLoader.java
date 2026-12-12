@@ -1,11 +1,5 @@
 package com.dm8.cdc.worker;
 
-import org.objectweb.asm.ClassReader;
-import org.objectweb.asm.ClassVisitor;
-import org.objectweb.asm.ClassWriter;
-import org.objectweb.asm.MethodVisitor;
-import org.objectweb.asm.Opcodes;
-
 import java.io.IOException;
 import java.net.URL;
 import java.net.URLClassLoader;
@@ -13,6 +7,11 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.jar.JarFile;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 /**
  * Loads one RestCloud Debezium connector JAR child-first and adapts it to upstream Debezium 1.9.7.
@@ -39,18 +38,19 @@ final class RestCloudConnectorLoader extends URLClassLoader {
     private final Map<String, byte[]> patched;
 
     private RestCloudConnectorLoader(URL jar, String packagePrefix, Map<String, byte[]> patched, ClassLoader parent) {
-        super(new URL[]{jar}, parent);
+        super(new URL[] {jar}, parent);
         this.packagePrefix = packagePrefix;
         this.patched = Map.copyOf(patched);
     }
 
     /** @param connector {@code dameng} or {@code kingbase} */
     static RestCloudConnectorLoader open(Path jar, String connector, ClassLoader parent) throws IOException {
-        String task = switch (connector) {
-            case "dameng" -> "io/debezium/connector/dm/DMConnectorTask";
-            case "kingbase" -> "io/debezium/connector/kingbase/KBConnectorTask";
-            default -> throw new IllegalArgumentException("Unsupported RestCloud connector: " + connector);
-        };
+        String task =
+                switch (connector) {
+                    case "dameng" -> "io/debezium/connector/dm/DMConnectorTask";
+                    case "kingbase" -> "io/debezium/connector/kingbase/KBConnectorTask";
+                    default -> throw new IllegalArgumentException("Unsupported RestCloud connector: " + connector);
+                };
         var patched = new HashMap<String, byte[]>();
         try (var file = new JarFile(jar.toFile())) {
             patched.put(task.replace('/', '.'), patchTask(read(file, task, jar), task));
@@ -88,39 +88,50 @@ final class RestCloudConnectorLoader extends URLClassLoader {
     static byte[] patchTask(byte[] original, String task) {
         var writer = new ClassWriter(0);
         int[] matches = new int[2];
-        new ClassReader(original).accept(new ClassVisitor(Opcodes.ASM9, writer) {
-            @Override
-            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
-                                             String[] exceptions) {
-                var method = super.visitMethod(access, name, descriptor, signature, exceptions);
-                if (!"start".equals(name)) return method;
-                return new MethodVisitor(Opcodes.ASM9, method) {
-                    @Override
-                    public void visitFieldInsn(int opcode, String owner, String field, String type) {
-                        if (opcode == Opcodes.GETFIELD && task.equals(owner) && "initCallBack".equals(field)
-                                && CALLBACK.equals(type)) {
-                            matches[0]++;
-                            super.visitInsn(Opcodes.POP);
-                            super.visitInsn(Opcodes.ACONST_NULL);
-                            return;
-                        }
-                        super.visitFieldInsn(opcode, owner, field, type);
-                    }
+        new ClassReader(original)
+                .accept(
+                        new ClassVisitor(Opcodes.ASM9, writer) {
+                            @Override
+                            public MethodVisitor visitMethod(
+                                    int access, String name, String descriptor, String signature, String[] exceptions) {
+                                var method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                                if (!"start".equals(name)) return method;
+                                return new MethodVisitor(Opcodes.ASM9, method) {
+                                    @Override
+                                    public void visitFieldInsn(int opcode, String owner, String field, String type) {
+                                        if (opcode == Opcodes.GETFIELD
+                                                && task.equals(owner)
+                                                && "initCallBack".equals(field)
+                                                && CALLBACK.equals(type)) {
+                                            matches[0]++;
+                                            super.visitInsn(Opcodes.POP);
+                                            super.visitInsn(Opcodes.ACONST_NULL);
+                                            return;
+                                        }
+                                        super.visitFieldInsn(opcode, owner, field, type);
+                                    }
 
-                    @Override
-                    public void visitMethodInsn(int opcode, String owner, String invoked, String type,
-                                                boolean isInterface) {
-                        if (opcode == Opcodes.INVOKEVIRTUAL && COORDINATOR.equals(owner)
-                                && "setInitCallBack".equals(invoked) && ("(" + CALLBACK + ")V").equals(type)) {
-                            matches[1]++;
-                            super.visitInsn(Opcodes.POP2);
-                            return;
-                        }
-                        super.visitMethodInsn(opcode, owner, invoked, type, isInterface);
-                    }
-                };
-            }
-        }, 0);
+                                    @Override
+                                    public void visitMethodInsn(
+                                            int opcode,
+                                            String owner,
+                                            String invoked,
+                                            String type,
+                                            boolean isInterface) {
+                                        if (opcode == Opcodes.INVOKEVIRTUAL
+                                                && COORDINATOR.equals(owner)
+                                                && "setInitCallBack".equals(invoked)
+                                                && ("(" + CALLBACK + ")V").equals(type)) {
+                                            matches[1]++;
+                                            super.visitInsn(Opcodes.POP2);
+                                            return;
+                                        }
+                                        super.visitMethodInsn(opcode, owner, invoked, type, isInterface);
+                                    }
+                                };
+                            }
+                        },
+                        0);
         if (matches[0] != 1 || matches[1] != 1) {
             throw new IllegalStateException("Unsupported RestCloud lifecycle callback layout: " + task);
         }
@@ -140,27 +151,32 @@ final class RestCloudConnectorLoader extends URLClassLoader {
     static byte[] patchClobConverter(byte[] original) {
         var writer = new ClassWriter(0);
         int[] matches = new int[1];
-        new ClassReader(original).accept(new ClassVisitor(Opcodes.ASM9, writer) {
-            @Override
-            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature,
-                                             String[] exceptions) {
-                var method = super.visitMethod(access, name, descriptor, signature, exceptions);
-                if (!"convertString".equals(name) || !CONVERT_STRING.equals(descriptor)) return method;
-                return new MethodVisitor(Opcodes.ASM9, method) {
-                    @Override
-                    public void visitFieldInsn(int opcode, String owner, String field, String type) {
-                        if (opcode == Opcodes.GETFIELD && DM_CONVERTERS.equals(owner) && "lobEnabled".equals(field)
-                                && "Z".equals(type)) {
-                            matches[0]++;
-                            super.visitInsn(Opcodes.POP);
-                            super.visitInsn(Opcodes.ICONST_1);
-                            return;
-                        }
-                        super.visitFieldInsn(opcode, owner, field, type);
-                    }
-                };
-            }
-        }, 0);
+        new ClassReader(original)
+                .accept(
+                        new ClassVisitor(Opcodes.ASM9, writer) {
+                            @Override
+                            public MethodVisitor visitMethod(
+                                    int access, String name, String descriptor, String signature, String[] exceptions) {
+                                var method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                                if (!"convertString".equals(name) || !CONVERT_STRING.equals(descriptor)) return method;
+                                return new MethodVisitor(Opcodes.ASM9, method) {
+                                    @Override
+                                    public void visitFieldInsn(int opcode, String owner, String field, String type) {
+                                        if (opcode == Opcodes.GETFIELD
+                                                && DM_CONVERTERS.equals(owner)
+                                                && "lobEnabled".equals(field)
+                                                && "Z".equals(type)) {
+                                            matches[0]++;
+                                            super.visitInsn(Opcodes.POP);
+                                            super.visitInsn(Opcodes.ICONST_1);
+                                            return;
+                                        }
+                                        super.visitFieldInsn(opcode, owner, field, type);
+                                    }
+                                };
+                            }
+                        },
+                        0);
         if (matches[0] != 1) throw new IllegalStateException("Unsupported RestCloud DM CLOB converter layout");
         return writer.toByteArray();
     }

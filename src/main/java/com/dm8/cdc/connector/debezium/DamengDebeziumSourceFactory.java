@@ -1,12 +1,11 @@
 package com.dm8.cdc.connector.debezium;
 
 import com.dm8.cdc.connector.factory.DamengDataSourceFactory;
+import java.util.ServiceLoader;
+import java.util.Set;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.factories.DataSourceFactory;
 import org.apache.flink.cdc.common.source.DataSource;
-
-import java.util.ServiceLoader;
-import java.util.Set;
 
 /** Stable pipeline identifier for an independently installed DM8 Debezium adapter. */
 public final class DamengDebeziumSourceFactory implements DataSourceFactory {
@@ -42,7 +41,8 @@ public final class DamengDebeziumSourceFactory implements DataSourceFactory {
 
     private static DataSourceFactory adapter(ClassLoader loader) {
         var providers = ServiceLoader.load(DamengDebeziumAdapter.class, loader).stream()
-                .map(ServiceLoader.Provider::get).toList();
+                .map(ServiceLoader.Provider::get)
+                .toList();
         if (providers.isEmpty()) {
             throw new IllegalStateException("未安装 DM8 Debezium 适配器，请先安装兼容的适配器");
         }

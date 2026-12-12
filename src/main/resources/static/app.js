@@ -106,6 +106,7 @@ function showApp() {
     document.getElementById('user-mgmt-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('verify-data-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
     refreshAll();
+    api('/api/health').then(h => window.DataSyncModules?.renderControllerHaStatus(h)).catch(() => {});
     if (!state.logTimer) {
         state.logTimer = setInterval(() => {
             const monitorActive = !document.getElementById('tab-monitor').classList.contains('hidden');
@@ -221,84 +222,27 @@ document.querySelectorAll('.nav-item').forEach(btn => {
 
 document.getElementById('refresh-btn').addEventListener('click', refreshAll);
 
-const jb = name => document.getElementById('jb-' + name);
-const jbPath = '/api/jdbc-batch/tasks';
-function jbActive(user, token) {
-    return state.user === user && state.token === token && user?.role === 'ADMIN';
+let jdbcBatchController = null;
+function ensureJdbcBatchController() {
+    if (!jdbcBatchController && window.DataSyncModules?.createJdbcBatchController) {
+        jdbcBatchController = window.DataSyncModules.createJdbcBatchController({
+            getState: () => state,
+            api,
+            showToast
+        });
+        jdbcBatchController.bindEvents();
+    }
+    return jdbcBatchController;
 }
 async function openJdbcBatch() {
-    const user=state.user, token=state.token;
-    const sources=await api('/api/datasources');
-    if(!jbActive(user,token))return;
-    for(const field of ['source','target']){
-        const select=jb(field), old=select.value;
-        select.replaceChildren(new Option('请选择',''));
-        for(const ds of sources.filter(d=> (field==='source'?['mysql']:['mysql','postgres','kingbase','dameng','starrocks']).includes(String(d.type).toLowerCase()))){
-            select.add(new Option(ds.name+' ('+ds.type+' / '+ds.databaseName+')',ds.id));
-        }
-        if([...select.options].some(o=>o.value===old))select.value=old;
-    }
-    await loadJdbcBatch();
+    const ctrl = ensureJdbcBatchController();
+    if (ctrl) await ctrl.open();
 }
 async function loadJdbcBatch() {
-    const user=state.user, token=state.token;
-    const jobs=await api(jbPath);
-    if(!jbActive(user,token))return;
-    const list=jb('list');list.replaceChildren();
-    if(!jobs.length){list.textContent='暂无定时任务';return;}
-    for(const job of jobs){
-        const card=document.createElement('div');card.className='config-panel';
-        const title=document.createElement('h4');title.textContent=job.config.name;
-        const info=document.createElement('p');
-        info.textContent=job.config.mode+' · '+job.config.sourceTable+' → '+job.config.targetTable+
-            ' · '+job.status+' · '+(job.enabled?'定时已启用':'定时已暂停')+
-            ' · 本轮行数 '+job.lastRows+' · 水位 '+(job.watermark??'无')+
-            ((job.enabled||job.requested)&&job.nextAt?' · 下次 '+new Date(job.nextAt).toLocaleString():'')+
-            (job.retryAttempt?' · 重试 '+job.retryAttempt+'/'+job.config.maxRetries:'')+(job.error?' · '+job.error:'');
-        card.append(title,info);
-        for(const [action,label] of [['run','立即执行'],[job.enabled?'pause':'resume',job.enabled?'暂停定时':'启用定时'],['delete','删除任务']]){
-            const btn=document.createElement('button');btn.className='btn btn-outline';btn.textContent=label;
-            btn.disabled=job.status==='RUNNING'||(action==='resume'&&job.config.intervalMinutes===0&&!job.config.cron);
-            btn.addEventListener('click',async()=>{
-                if(action==='delete'&&!confirm('删除任务和位点？目标数据不会被删除。'))return;
-                if((action==='run'||action==='resume')&&['FAILED','INTERRUPTED'].includes(job.status)&&!confirm('确认已核对目标数据，允许从旧水位重放？'))return;
-                btn.disabled=true;
-                try{await api(jbPath+'/'+encodeURIComponent(job.id)+'/'+action,{method:'POST'});await loadJdbcBatch();}
-                catch(error){showToast(error.message);btn.disabled=false;}
-            });card.append(btn);
-        }
-        if(job.history?.length){
-            const details=document.createElement('details'), summary=document.createElement('summary');
-            summary.textContent='最近 '+job.history.length+' 次执行';details.append(summary);
-            for(const run of [...job.history].reverse()){
-                const line=document.createElement('p');
-                line.textContent=new Date(run.started).toLocaleString()+' · '+run.status+' · '+run.committedRows+' 行 · '+Math.round((run.finished-run.started)/1000)+' 秒'+(run.error?' · '+run.error:'');
-                details.append(line);
-            }
-            card.append(details);
-        }
-        list.append(card);
-    }
+    const ctrl = ensureJdbcBatchController();
+    if (ctrl) await ctrl.load();
 }
-document.getElementById('jdbc-batch-form').addEventListener('submit',async e=>{
-    e.preventDefault();
-    const button=e.currentTarget.querySelector('button[type="submit"]');button.disabled=true;
-    const user=state.user, token=state.token;
-    try{
-        await api(jbPath,{method:'POST',body:JSON.stringify({
-            name:jb('name').value.trim(),sourceId:jb('source').value,targetId:jb('target').value,
-            sourceTable:jb('source-table').value.trim(),targetTable:jb('target-table').value.trim(),
-            mode:jb('mode').value,timeColumn:jb('time').value.trim()||null,
-            intervalMinutes:jb('cron').value.trim()?0:Number(jb('interval').value),batchSize:Number(jb('size').value),lookbackMinutes:Number(jb('lookback').value),
-            targetNamespace:jb('namespace').value.trim()||null,cron:jb('cron').value.trim()||null,
-            columnMapping:JSON.parse(jb('mapping').value.trim()||'{}'),autoCreate:jb('auto-create').checked,sourceQuery:jb('query').value.trim()||null,starStreamLoad:jb('stream-load').checked,
-            maxRetries:Number(jb('retries').value),pageDelayMs:Number(jb('page-delay').value)
-        })});
-        if(jbActive(user,token)){jb('message').textContent='任务已创建，请选择立即执行或启用定时。';await loadJdbcBatch();}
-    }catch(error){if(jbActive(user,token))jb('message').textContent=error.message;}
-    finally{button.disabled=false;}
-});
-jb('refresh').addEventListener('click',()=>openJdbcBatch().catch(error=>showToast(error.message)));
+document.addEventListener('DOMContentLoaded', () => ensureJdbcBatchController());
 
 async function refreshAll() {
     await Promise.all([loadDashboard(), loadDataSources(), loadTasks()]);
@@ -498,6 +442,7 @@ async function openDataSourceModal(type, existing = null) {
     let capabilities;
     try {
         capabilities = await api('/api/health');
+        window.DataSyncModules?.renderControllerHaStatus(capabilities);
     } catch (error) {
         showToast(error.message);
         return;
@@ -1265,7 +1210,7 @@ function taskCardMarkup(t) {
                     ${tiDbDraft && !handoff?.confirmedAt && !running ? '' : running
                 ? `<button class="btn btn-danger btn-sm" data-action="stop-task" data-id="${esc(t.id)}" ${rt.status === 'STOPPING' ? 'disabled' : ''}>${rt.status === 'QUEUED' ? '取消排队' : '⏹ 停止'}</button>`
                 : `<button class="btn btn-secondary btn-sm" data-action="start-task" data-id="${esc(t.id)}">▶ 启动同步</button>`}
-                    ${state.user?.role==='ADMIN'&&t.postgresFencing&&t.workerNode==='AUTO'&&rt.workerNode&&(!running||rt.migrationState==='PENDING')?`<button class="btn btn-outline btn-sm" data-action="migrate-task" data-id="${esc(t.id)}">${rt.migrationState==='PENDING'?'重试迁移':'迁移节点'}</button>`:''}
+                    ${state.user?.role==='ADMIN'&&(t.postgresFencing||t.starRocksFencing)&&t.workerNode==='AUTO'&&rt.workerNode&&(!running||rt.migrationState==='PENDING')?`<button class="btn btn-outline btn-sm" data-action="migrate-task" data-id="${esc(t.id)}">${rt.migrationState==='PENDING'?'重试迁移':'迁移节点'}</button>`:''}
                     ${state.dataSources.some(d => (d.id === t.sinkId && ['doris', ...NON_JDBC_SINKS].includes(d.type)) || (d.id === t.sourceId && ['oracle', 'mongodb', 'tidb', 'db2', 'vitess'].includes(d.type)))
                         ? '' : `<button class="btn btn-outline btn-sm" data-action="open-parity" data-id="${esc(t.id)}">对账</button>`}
                     <button class="btn btn-outline btn-sm" data-action="table-progress" data-id="${esc(t.id)}">表级进度</button>
@@ -1281,6 +1226,8 @@ function taskCardMarkup(t) {
                             ${canSplit ? `<button class="btn btn-outline btn-sm" data-action="open-task-groups" data-id="${esc(t.id)}">按表分组</button>` : ''}
                             ${['postgres','postgresql','kingbase'].includes(sourceType)
                                 ? `<button class="btn btn-outline btn-sm" data-action="open-task-wal" data-id="${esc(t.id)}">复制槽与 WAL</button>` : ''}
+                            ${state.user?.role === 'ADMIN' && state.dataSources.some(d => d.id === t.sinkId && d.type === 'starrocks')
+                                ? `<button class="btn btn-outline btn-sm" data-action="starrocks-load-ops" data-id="${esc(t.id)}">StarRocks 导入核对</button>` : ''}
                             <button class="btn btn-outline btn-sm" data-action="flink-diagnostics" data-id="${esc(t.id)}">Flink 运行诊断</button>
                             <button class="btn btn-outline btn-sm" data-action="launch-inspection" data-id="${esc(t.id)}">上线体检</button>
                             ${!running ? `<button class="btn btn-outline btn-sm" data-action="preflight-task" data-id="${esc(t.id)}">启动预检</button>` : ''}
@@ -1307,6 +1254,7 @@ function taskCardMarkup(t) {
                 <span>模式: <code>${esc(t.startupMode)}</code></span>
                 <span>执行: <code>${esc(rt.workerNode || (t.workerNode ? 'Worker '+t.workerNode : t.remoteFlinkCluster ? '远程 Flink' : '内置'))}</code></span>
                 ${t.postgresFencing ? `<span>Fencing: <code>${esc(rt.leaseState||'未运行')}${rt.leaseEpoch?' / '+esc(rt.leaseEpoch):''}</code></span>` : ''}
+                ${t.starRocksFencing ? `<span>StarRocks 围栏: <code>已启用</code></span>` : ''}
                 ${t.replicationSlot ? `<span>复制槽 <code>${esc(t.replicationSlot)}</code></span>` : ''}
                 <span>DDL 演进: <code>${t.schemaChangeEnabled ? '开启' : '关闭'}</code></span>
                 ${t.snapshotChunkSize > 0 ? `<span>快照分片: <code>${t.snapshotChunkSize} 行</code></span>` : ''}
@@ -1396,6 +1344,11 @@ async function openTaskModal(taskId) {
     const fence=document.getElementById('task-postgres-fence');
     fence.checked=!!existing?.postgresFencing;
     fence.disabled=state.user?.role!=='ADMIN'||!!existing?.postgresFencing;
+    const srFence=document.getElementById('task-starrocks-fence');
+    if (srFence) {
+        srFence.checked=!!existing?.starRocksFencing;
+        srFence.disabled=state.user?.role!=='ADMIN'||!!existing?.starRocksFencing;
+    }
     state.selectedTables = new Set(existing ? (existing.tables || []) : []);
     state.batchTableKeys = {};
     state.editingTablePrimaryKeys = existing && existing.tablePrimaryKeys ? { ...existing.tablePrimaryKeys } : {};
@@ -1642,6 +1595,7 @@ function collectTaskForm() {
         dlqEnabled: document.getElementById('task-dlq').checked,
         allowKeyless: document.getElementById('task-allow-keyless').checked,
         postgresFencing: document.getElementById('task-postgres-fence').checked,
+        starRocksFencing: Boolean(document.getElementById('task-starrocks-fence')?.checked),
         truncateOversizedStarRocksText: document.getElementById('task-truncate-starrocks-text').disabled
             ? null : document.getElementById('task-truncate-starrocks-text').checked,
         targetDatabase: document.getElementById('task-target-db').value,
@@ -2591,11 +2545,15 @@ function clearApiPullForm(clearAll = false) {
     pullField('url').placeholder = 'https://api.example.com/orders';
     pullField('token-url').placeholder = '';
     pullField('interval').value = '0';
+    const cronEl = pullField('cron');
+    if (cronEl) cronEl.value = '';
     pullField('incremental').checked = false;
     pullField('lookback').value = '10';
     pullField('auth').value = 'NONE';
     pullField('method').value = 'GET';
     pullField('pagination').value = 'SINGLE';
+    const loc = pullField('param-location');
+    if (loc) loc.value = 'QUERY';
     pullField('mapping').classList.add('hidden');
     pullField('ddl-output').classList.add('hidden');
     pullField('action-modal').classList.add('hidden');
@@ -2606,20 +2564,27 @@ function clearApiPullForm(clearAll = false) {
 function updateApiPullVisibility() {
     const auth = pullField('auth').value;
     const pages = pullField('pagination').value;
+    const isPost = pullField('method').value === 'POST';
     for (const [control, show] of Object.entries({
         user: ['BASIC','OAUTH'].includes(auth), secret: ['BASIC','BEARER','OAUTH'].includes(auth),
-        'token-url': auth === 'OAUTH', scope: auth === 'OAUTH', body: pullField('method').value === 'POST',
+        'token-url': auth === 'OAUTH', scope: auth === 'OAUTH', body: isPost,
+        'param-location': isPost,
         param: pages !== 'SINGLE', cursor: pages === 'CURSOR', incremental: pullField('incremental').checked
-    })) pullField(control + '-field').classList.toggle('hidden', !show);
+    })) {
+        const el = pullField(control + '-field');
+        if (el) el.classList.toggle('hidden', !show);
+    }
 }
 
 function pullSource() {
-    const value = name => pullField(name).value;
+    const value = name => pullField(name)?.value ?? '';
     const headers = pullHeaders(value('headers'));
     if (value('method') === 'POST' && value('body').trim()) JSON.parse(value('body'));
     return {url:value('url').trim(), method:value('method'), records:value('records').trim(), auth:value('auth'), headers,
         username:value('user'), secret:value('secret'), tokenUrl:value('token-url').trim(), scope:value('scope'),
-        body:value('body').trim() ? value('body') : null, pagination:value('pagination'), parameter:value('param').trim(), nextCursor:value('cursor').trim()};
+        body:value('body').trim() ? value('body') : null, pagination:value('pagination'), parameter:value('param').trim(),
+        nextCursor:value('cursor').trim(),
+        paramLocation: value('method') === 'POST' ? (value('param-location') || 'QUERY') : 'QUERY'};
 }
 
 function pullHeaders(text) {
@@ -2760,7 +2725,8 @@ async function applyApiPullConfig(input, id = null) {
     const source = input.source;
     const mapping = {'name':input.name,url:source.url,method:source.method,records:source.records,
         auth:source.auth,'token-url':source.tokenUrl,scope:source.scope,pagination:source.pagination,
-        param:source.parameter,cursor:source.nextCursor,interval:input.intervalMinutes};
+        'param-location':source.paramLocation || 'QUERY',
+        param:source.parameter,cursor:source.nextCursor,interval:input.intervalMinutes,cron:input.cron || ''};
     for (const [name,value] of Object.entries(mapping)) pullField(name).value = value ?? '';
     if (id) {
         pullField('url').placeholder = '留空保留已配置 URL';
@@ -2812,8 +2778,9 @@ async function apiPullDdl(create) {
 }
 
 async function saveApiPull() {
+    const cronVal = (pullField('cron')?.value || '').trim() || null;
     const input = {name:pullField('name').value, source:pullSource(), target:pullTarget(),
-        intervalMinutes:Number(pullField('interval').value), incremental:pullIncremental(),
+        intervalMinutes: cronVal ? 0 : Number(pullField('interval').value), cron: cronVal, incremental:pullIncremental(),
         knownFields:state.apiPullKnownFields};
     const id = state.apiPullEditing;
     if (id) {
@@ -4274,6 +4241,11 @@ document.addEventListener('click', e => {
         case 'delete-ds': deleteDataSource(id); break;
         case 'tidb-handoff': manageTiDbHandoff(id).catch(error => showToast(error.message)); break;
         case 'migrate-task': migrateWorkerTask(id).catch(e=>showToast(e.message)); break;
+        case 'starrocks-load-ops': {
+            const task = state.tasks.find(x => x.id === id);
+            window.DataSyncModules?.openStarRocksLoadOpsModal(id, task?.name || id, api, showToast);
+            break;
+        }
         case 'confirm-initial-complete':
             if (confirm('已确认该任务的全量快照结束？确认后，队列可启动同端点的下一个全量任务。')) {
                 api('/api/tasks/' + encodeURIComponent(id) + '/confirm-initial-complete', {method: 'POST'})

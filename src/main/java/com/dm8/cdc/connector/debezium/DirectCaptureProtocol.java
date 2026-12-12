@@ -3,7 +3,6 @@ package com.dm8.cdc.connector.debezium;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.Writer;
@@ -21,23 +20,29 @@ import java.util.TreeMap;
  * {@code checkpoint <batch>} ACK for its last fully delivered batch, never for a later open batch.
  */
 final class DirectCaptureProtocol {
-    private static final ObjectMapper JSON = new ObjectMapper().enable(
-            DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
-            DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
-            DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
+    private static final ObjectMapper JSON = new ObjectMapper()
+            .enable(
+                    DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
 
     sealed interface Frame permits Change, BatchEnd, Phase {
-        default long batch() { return 0; }
+        default long batch() {
+            return 0;
+        }
     }
 
     record Phase(CaptureProgress.Phase phase) implements Frame {}
-    record Change(long batch, String destination, String key, String value,
-                  JsonNode keyJson, JsonNode valueJson) implements Frame {
+
+    record Change(long batch, String destination, String key, String value, JsonNode keyJson, JsonNode valueJson)
+            implements Frame {
         Change(long batch, String destination, String key, String value) {
-            this(batch,destination,key,value,null,null);
+            this(batch, destination, key, value, null, null);
         }
     }
+
     record Position(String partitionJson, String offsetJson, String schemaHistory) {}
+
     record BatchEnd(long batch, Position position, boolean snapshot) implements Frame {}
 
     private record CheckpointPosition(long batch, boolean snapshot) {}
@@ -51,6 +56,7 @@ final class DirectCaptureProtocol {
     private final NavigableMap<Long, CheckpointPosition> snapshots = new TreeMap<>();
     /** Reader thread only: the worker sends the history only when it changed. */
     private String lastHistory;
+
     private long lastBatch;
     private long openBatch;
     private long lastAcknowledgedBatch;
@@ -90,7 +96,8 @@ final class DirectCaptureProtocol {
             if (length > maxChars - (line == null ? 0 : line.length()))
                 throw new IOException("DM8 capture frame exceeds its size limit");
             if (cursor < buffered) {
-                String text = line == null ? new String(readBuffer, start, length)
+                String text = line == null
+                        ? new String(readBuffer, start, length)
                         : line.append(readBuffer, start, length).toString();
                 cursor++;
                 int bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length + 1;
@@ -104,23 +111,33 @@ final class DirectCaptureProtocol {
     private Frame parse(String line) throws IOException {
         try {
             var node = JSON.readTree(line);
-            if (node != null && node.isObject() && "phase".equals(node.path("type").asText())) {
+            if (node != null
+                    && node.isObject()
+                    && "phase".equals(node.path("type").asText())) {
                 try {
                     return new Phase(CaptureProgress.Phase.valueOf(text(node, "phase", false)));
                 } catch (IllegalArgumentException e) {
                     throw new IOException("Invalid Debezium capture phase");
                 }
             }
-            if (node == null || !node.isObject() || !node.path("batch").isIntegralNumber()
-                    || !node.path("batch").canConvertToLong() || node.path("batch").longValue() <= 0) {
+            if (node == null
+                    || !node.isObject()
+                    || !node.path("batch").isIntegralNumber()
+                    || !node.path("batch").canConvertToLong()
+                    || node.path("batch").longValue() <= 0) {
                 throw new IOException("Invalid DM8 capture frame");
             }
             long id = node.get("batch").longValue();
             return switch (node.path("type").asText()) {
-                case "event" -> new Change(id, text(node, "destination", false),
-                        text(node, "key", true), text(node, "value", true));
-                case "event-json" -> new Change(id, text(node, "destination", false), null, null,
-                        jsonField(node,"key"), jsonField(node,"value"));
+                case "event" -> new Change(
+                        id, text(node, "destination", false), text(node, "key", true), text(node, "value", true));
+                case "event-json" -> new Change(
+                        id,
+                        text(node, "destination", false),
+                        null,
+                        null,
+                        jsonField(node, "key"),
+                        jsonField(node, "value"));
                 case "batch-end" -> {
                     if (node.has("schemaHistory")) {
                         lastHistory = text(node, "schemaHistory", false);
@@ -130,13 +147,20 @@ final class DirectCaptureProtocol {
                     // The producer owns the ACK decision. For old workers, match the old
                     // Java Boolean.TRUE comparison exactly (never coerce strings).
                     var ack = node.get("requiresCheckpointAck");
-                    if(ack!=null&&!ack.isBoolean())throw new IOException("Invalid checkpoint ACK flag");
-                    boolean snapshot = ack==null
-                            ? node.path("sourceOffset").path("snapshot").isBoolean()&&node.path("sourceOffset").path("snapshot").booleanValue()
+                    if (ack != null && !ack.isBoolean()) throw new IOException("Invalid checkpoint ACK flag");
+                    boolean snapshot = ack == null
+                            ? node.path("sourceOffset").path("snapshot").isBoolean()
+                                    && node.path("sourceOffset")
+                                            .path("snapshot")
+                                            .booleanValue()
                             : !ack.booleanValue();
-                    if(!acknowledgeCheckpoints&&ack!=null&&ack.booleanValue())throw new IOException("Unexpected capture ACK requirement");
-                    yield new BatchEnd(id, new Position(
-                            objectJson(node, "sourcePartition"), objectJson(node, "sourceOffset"), lastHistory), snapshot);
+                    if (!acknowledgeCheckpoints && ack != null && ack.booleanValue())
+                        throw new IOException("Unexpected capture ACK requirement");
+                    yield new BatchEnd(
+                            id,
+                            new Position(
+                                    objectJson(node, "sourcePartition"), objectJson(node, "sourceOffset"), lastHistory),
+                            snapshot);
                 }
                 default -> throw new IOException("Unknown DM8 capture frame type");
             };
@@ -146,9 +170,9 @@ final class DirectCaptureProtocol {
         }
     }
 
-    private static JsonNode jsonField(JsonNode node,String field) throws IOException {
+    private static JsonNode jsonField(JsonNode node, String field) throws IOException {
         JsonNode value = node.get(field);
-        if (value == null) throw new IOException("Missing JSON capture field: "+field);
+        if (value == null) throw new IOException("Missing JSON capture field: " + field);
         return value.isNull() ? null : value;
     }
 
@@ -163,7 +187,9 @@ final class DirectCaptureProtocol {
     private static String text(JsonNode node, String field, boolean nullable) throws IOException {
         JsonNode value = node.get(field);
         if (nullable && value != null && value.isNull()) return null;
-        if (value == null || !value.isTextual() || (!nullable && value.textValue().isBlank())) {
+        if (value == null
+                || !value.isTextual()
+                || (!nullable && value.textValue().isBlank())) {
             throw new IOException("Invalid field in DM8 capture frame: " + field);
         }
         return value.textValue();
@@ -176,8 +202,7 @@ final class DirectCaptureProtocol {
     void markDelivered(Frame frame) throws IOException {
         if (frame instanceof Phase) return;
         long batch = frame.batch();
-        boolean expected = openBatch != 0 ? batch == openBatch
-                : batch > lastBatch;
+        boolean expected = openBatch != 0 ? batch == openBatch : batch > lastBatch;
         if (!expected) throw new IOException("Unexpected DM8 capture batch " + batch);
         if (frame instanceof Change) {
             openBatch = batch;

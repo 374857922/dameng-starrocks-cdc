@@ -1,8 +1,5 @@
 package com.dm8.cdc.platform.service;
 
-import javax.crypto.Cipher;
-import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.SecretKeySpec;
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -12,6 +9,9 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.Base64;
+import javax.crypto.Cipher;
+import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * 本地敏感凭据加解密工具（AES-256-GCM 认证加密）。
@@ -31,13 +31,33 @@ public class CryptoUtils {
     private static final int GCM_TAG_BITS = 128;
 
     private final SecretKeySpec secretKey;
+    private final SecretKeySpec previousKey;
     private final SecureRandom random = new SecureRandom();
 
     public CryptoUtils(File dataDir) {
-        this.secretKey = new SecretKeySpec(loadOrCreateKeyBytes(dataDir), "AES");
+        this(loadOrCreateKeyBytes(dataDir), loadPreviousKeyBytes());
     }
 
-    private byte[] loadOrCreateKeyBytes(File dataDir) {
+    /** 显式传入当前主密钥与可选旧主密钥（用于密钥轮换与单元测试）。 */
+    public CryptoUtils(byte[] currentKeyBytes, byte[] previousKeyBytes) {
+        if (currentKeyBytes == null || currentKeyBytes.length != 32) {
+            throw new IllegalArgumentException("AES-256 主密钥必须为 32 字节");
+        }
+        this.secretKey = new SecretKeySpec(currentKeyBytes.clone(), "AES");
+        this.previousKey = (previousKeyBytes != null && previousKeyBytes.length == 32)
+                ? new SecretKeySpec(previousKeyBytes.clone(), "AES")
+                : null;
+    }
+
+    private static byte[] loadPreviousKeyBytes() {
+        String prev = System.getenv("CDC_MASTER_KEY_PREVIOUS");
+        if (prev != null && !prev.isBlank()) {
+            return sha256(prev.getBytes(StandardCharsets.UTF_8));
+        }
+        return null;
+    }
+
+    private static byte[] loadOrCreateKeyBytes(File dataDir) {
         String envKey = System.getenv("CDC_MASTER_KEY");
         if (envKey != null && !envKey.isBlank()) {
             return sha256(envKey.getBytes(StandardCharsets.UTF_8));
@@ -48,7 +68,7 @@ public class CryptoUtils {
                 return readKeyFile(keyFile.toPath());
             }
             byte[] key = new byte[32];
-            random.nextBytes(key);
+            new SecureRandom().nextBytes(key);
             Path tmp = Files.createTempFile(dataDir.toPath(), ".master.key", ".tmp");
             try {
                 Files.writeString(tmp, Base64.getEncoder().encodeToString(key), StandardCharsets.UTF_8);
@@ -76,12 +96,12 @@ public class CryptoUtils {
         try {
             decoded = Base64.getDecoder().decode(b64);
         } catch (IllegalArgumentException e) {
-            throw new IllegalStateException("本地加密主密钥文件不是有效的 Base64，已拒绝启动且未修改该文件: " + keyFile
-                    + "（请恢复原密钥文件或设置 CDC_MASTER_KEY）", e);
+            throw new IllegalStateException(
+                    "本地加密主密钥文件不是有效的 Base64，已拒绝启动且未修改该文件: " + keyFile + "（请恢复原密钥文件或设置 CDC_MASTER_KEY）", e);
         }
         if (decoded.length != 32) {
-            throw new IllegalStateException("本地加密主密钥文件长度为 " + decoded.length
-                    + " 字节（应为 32），已拒绝启动且未修改该文件: " + keyFile + "（请恢复原密钥文件或设置 CDC_MASTER_KEY）");
+            throw new IllegalStateException("本地加密主密钥文件长度为 " + decoded.length + " 字节（应为 32），已拒绝启动且未修改该文件: " + keyFile
+                    + "（请恢复原密钥文件或设置 CDC_MASTER_KEY）");
         }
         return decoded;
     }
@@ -109,24 +129,51 @@ public class CryptoUtils {
         }
     }
 
-    public String decrypt(String value) {
-        if (value == null || value.isEmpty() || !isEncrypted(value)) {
-            return value;
-        }
-        try {
-            String b64 = value.substring(PREFIX.length(), value.length() - SUFFIX.length());
-            byte[] combined = Base64.getDecoder().decode(b64);
-            byte[] iv = new byte[GCM_IV_BYTES];
-            byte[] ct = new byte[combined.length - GCM_IV_BYTES];
-            System.arraycopy(combined, 0, iv, 0, GCM_IV_BYTES);
-            System.arraycopy(combined, GCM_IV_BYTES, ct, 0, ct.length);
+    /** 解密结果，标记该密文是否使用了旧主密钥（需用新主密钥重加密落盘）。 */
+    public record DecryptResult(String plaintext, boolean rotatedFromPreviousKey) {}
 
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, iv));
-            return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
+    public String decrypt(String value) {
+        return decryptWithMetadata(value).plaintext();
+    }
+
+    public DecryptResult decryptWithMetadata(String value) {
+        if (value == null || value.isEmpty() || !isEncrypted(value)) {
+            return new DecryptResult(value, false);
+        }
+        String b64 = value.substring(PREFIX.length(), value.length() - SUFFIX.length());
+        byte[] combined;
+        try {
+            combined = Base64.getDecoder().decode(b64);
+            if (combined.length <= GCM_IV_BYTES) {
+                throw new IllegalArgumentException("密文长度不足");
+            }
         } catch (Exception e) {
             throw new IllegalStateException("凭据解密失败（请确认 CDC_MASTER_KEY 或 .master.key 一致）", e);
         }
+        try {
+            return new DecryptResult(decryptBytes(combined, secretKey), false);
+        } catch (Exception primaryFailure) {
+            if (previousKey != null) {
+                try {
+                    return new DecryptResult(decryptBytes(combined, previousKey), true);
+                } catch (Exception ignored) {
+                    // fall through to unified error
+                }
+            }
+            throw new IllegalStateException(
+                    "凭据解密失败（请确认 CDC_MASTER_KEY / CDC_MASTER_KEY_PREVIOUS 或 .master.key 一致）", primaryFailure);
+        }
+    }
+
+    private static String decryptBytes(byte[] combined, SecretKeySpec key) throws Exception {
+        byte[] iv = new byte[GCM_IV_BYTES];
+        byte[] ct = new byte[combined.length - GCM_IV_BYTES];
+        System.arraycopy(combined, 0, iv, 0, GCM_IV_BYTES);
+        System.arraycopy(combined, GCM_IV_BYTES, ct, 0, ct.length);
+
+        Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(GCM_TAG_BITS, iv));
+        return new String(cipher.doFinal(ct), StandardCharsets.UTF_8);
     }
 
     public static boolean isEncrypted(String value) {

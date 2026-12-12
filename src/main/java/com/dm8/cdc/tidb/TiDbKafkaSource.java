@@ -1,5 +1,10 @@
 package com.dm8.cdc.tidb;
 
+import java.io.IOException;
+import java.math.BigInteger;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
@@ -15,15 +20,9 @@ import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.kafka.shaded.org.apache.kafka.clients.consumer.KafkaConsumer;
 import org.apache.flink.kafka.shaded.org.apache.kafka.common.serialization.ByteArrayDeserializer;
 
-import java.io.IOException;
-import java.math.BigInteger;
-import java.util.List;
-import java.util.Map;
-import java.util.stream.Collectors;
-
 /** One dedicated Kafka partition per TiDB handoff. */
-final class TiDbKafkaSource implements Source<Event, TiDbSourceSplit, TiDbKafkaSource.Assignment>,
-        ResultTypeQueryable<Event> {
+final class TiDbKafkaSource
+        implements Source<Event, TiDbSourceSplit, TiDbKafkaSource.Assignment>, ResultTypeQueryable<Event> {
     private static final long serialVersionUID = 1L;
     private final String brokers;
     private final String topic;
@@ -32,8 +31,13 @@ final class TiDbKafkaSource implements Source<Event, TiDbSourceSplit, TiDbKafkaS
     private final BigInteger snapshotTso;
     private final Map<TableId, Schema> schemas;
 
-    TiDbKafkaSource(String brokers, String topic, String handoffId, long firstOffset,
-                    BigInteger snapshotTso, Map<TableId, Schema> schemas) {
+    TiDbKafkaSource(
+            String brokers,
+            String topic,
+            String handoffId,
+            long firstOffset,
+            BigInteger snapshotTso,
+            Map<TableId, Schema> schemas) {
         this.brokers = brokers;
         this.topic = topic;
         this.handoffId = handoffId;
@@ -53,14 +57,25 @@ final class TiDbKafkaSource implements Source<Event, TiDbSourceSplit, TiDbKafkaS
         var tables = schemas.keySet().stream()
                 .map(id -> new TiDbReadProgress.Table(id.getSchemaName(), id.getTableName()))
                 .collect(Collectors.toUnmodifiableSet());
-        var reader = new TiDbKafkaReader(handoffId, topic, snapshotTso, tables,
-                () -> new KafkaConsumer<>(Map.of(
-                        "bootstrap.servers", brokers,
-                        "enable.auto.commit", false,
-                        "auto.offset.reset", "none",
-                        "max.poll.records", 100,
-                        "allow.auto.create.topics", false),
-                        new ByteArrayDeserializer(), new ByteArrayDeserializer()),
+        var reader = new TiDbKafkaReader(
+                handoffId,
+                topic,
+                snapshotTso,
+                tables,
+                () -> new KafkaConsumer<>(
+                        Map.of(
+                                "bootstrap.servers",
+                                brokers,
+                                "enable.auto.commit",
+                                false,
+                                "auto.offset.reset",
+                                "none",
+                                "max.poll.records",
+                                100,
+                                "allow.auto.create.topics",
+                                false),
+                        new ByteArrayDeserializer(),
+                        new ByteArrayDeserializer()),
                 new TiDbRowProjection(schemas),
                 offset -> TiDbHandoff.verifyReaderTopic(brokers, topic, handoffId, offset));
         context.metricGroup().gauge("tidbNextOffset", reader::nextOffset);
@@ -72,7 +87,8 @@ final class TiDbKafkaSource implements Source<Event, TiDbSourceSplit, TiDbKafkaS
     }
 
     @Override
-    public SplitEnumerator<TiDbSourceSplit, Assignment> createEnumerator(SplitEnumeratorContext<TiDbSourceSplit> context) {
+    public SplitEnumerator<TiDbSourceSplit, Assignment> createEnumerator(
+            SplitEnumeratorContext<TiDbSourceSplit> context) {
         var initial = new TiDbReadProgress.Snapshot(firstOffset, BigInteger.ZERO, Map.of());
         return restoreEnumerator(context, new Assignment(new TiDbSourceSplit(handoffId, initial)));
     }
@@ -85,7 +101,8 @@ final class TiDbKafkaSource implements Source<Event, TiDbSourceSplit, TiDbKafkaS
 
             @Override
             public void start() {
-                if (context.currentParallelism() != 1) throw new IllegalStateException("TiDB source parallelism must be 1");
+                if (context.currentParallelism() != 1)
+                    throw new IllegalStateException("TiDB source parallelism must be 1");
             }
 
             @Override
@@ -143,7 +160,8 @@ final class TiDbKafkaSource implements Source<Event, TiDbSourceSplit, TiDbKafkaS
 
             @Override
             public Assignment deserialize(int version, byte[] bytes) throws IOException {
-                if (version != getVersion()) throw new IOException("Unsupported TiDB assignment checkpoint version: " + version);
+                if (version != getVersion())
+                    throw new IOException("Unsupported TiDB assignment checkpoint version: " + version);
                 return new Assignment(bytes.length == 0 ? null : splits.deserialize(version, bytes));
             }
         };

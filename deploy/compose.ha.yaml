@@ -1,0 +1,93 @@
+# DataSyncPilot 多控制器主备高可用（Active / Standby）政务内网部署模板
+# 包含：1 个 PostgreSQL 元数据/租约库 + 2 个主备控制器 + 1 个内网 Nginx 入口
+# 使用前请先将 .env 中的密码与 CDC_MASTER_KEY 替换为强随机值。
+
+services:
+  meta-postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: datasyncpilot_meta
+      POSTGRES_USER: dsp_meta
+      POSTGRES_PASSWORD: ${META_DB_PASSWORD:?META_DB_PASSWORD is required}
+    volumes:
+      - meta_pg_data:/var/lib/postgresql/data
+      - ./postgres-platform-store.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dsp_meta -d datasyncpilot_meta"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  controller-a:
+    image: ${DSP_IMAGE:-datasyncpilot:latest}
+    restart: unless-stopped
+    depends_on:
+      meta-postgres:
+        condition: service_healthy
+    environment:
+      CDC_WEB_BIND: "0.0.0.0"
+      CDC_ADMIN_INITIAL_PASSWORD: ${CDC_ADMIN_INITIAL_PASSWORD:?CDC_ADMIN_INITIAL_PASSWORD is required}
+      CDC_MASTER_KEY: ${CDC_MASTER_KEY:?CDC_MASTER_KEY is required}
+      CDC_META_DB_URL: "jdbc:postgresql://meta-postgres:5432/datasyncpilot_meta"
+      CDC_META_DB_USER: "dsp_meta"
+      CDC_META_DB_PASSWORD: ${META_DB_PASSWORD}
+      CDC_HA_ENABLED: "true"
+      CDC_CONTROLLER_ID: "controller-a"
+      CDC_HA_LEASE_TTL_SECONDS: "20"
+      CDC_TRUSTED_PROXIES: "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+      CDC_INBOX_ROOT: "/opt/datasyncpilot/inbox"
+    volumes:
+      - ctrl_a_data:/var/lib/datasyncpilot
+      - ../vendor:/opt/datasyncpilot/vendor:ro
+      - shared_inbox:/opt/datasyncpilot/inbox
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18080/api/health >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  controller-b:
+    image: ${DSP_IMAGE:-datasyncpilot:latest}
+    restart: unless-stopped
+    depends_on:
+      meta-postgres:
+        condition: service_healthy
+    environment:
+      CDC_WEB_BIND: "0.0.0.0"
+      CDC_ADMIN_INITIAL_PASSWORD: ${CDC_ADMIN_INITIAL_PASSWORD}
+      CDC_MASTER_KEY: ${CDC_MASTER_KEY}
+      CDC_META_DB_URL: "jdbc:postgresql://meta-postgres:5432/datasyncpilot_meta"
+      CDC_META_DB_USER: "dsp_meta"
+      CDC_META_DB_PASSWORD: ${META_DB_PASSWORD}
+      CDC_HA_ENABLED: "true"
+      CDC_CONTROLLER_ID: "controller-b"
+      CDC_HA_LEASE_TTL_SECONDS: "20"
+      CDC_TRUSTED_PROXIES: "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+      CDC_INBOX_ROOT: "/opt/datasyncpilot/inbox"
+    volumes:
+      - ctrl_b_data:/var/lib/datasyncpilot
+      - ../vendor:/opt/datasyncpilot/vendor:ro
+      - shared_inbox:/opt/datasyncpilot/inbox
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:18080/api/health >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  ha-proxy:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - controller-a
+      - controller-b
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./ha-nginx.conf.example:/etc/nginx/conf.d/default.conf:ro
+
+volumes:
+  meta_pg_data:
+  ctrl_a_data:
+  ctrl_b_data:
+  shared_inbox:

@@ -1,13 +1,5 @@
 package com.dm8.cdc.platform.service;
 
-import org.apache.flink.cdc.common.pipeline.PipelineOptions;
-import org.apache.flink.configuration.CheckpointingOptions;
-import org.apache.flink.configuration.Configuration;
-import org.apache.flink.configuration.ExternalizedCheckpointRetention;
-import org.apache.flink.configuration.RestartStrategyOptions;
-import org.apache.flink.configuration.StateRecoveryOptions;
-import org.apache.flink.core.execution.CheckpointingMode;
-
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -21,6 +13,13 @@ import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
+import org.apache.flink.cdc.common.pipeline.PipelineOptions;
+import org.apache.flink.configuration.CheckpointingOptions;
+import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.ExternalizedCheckpointRetention;
+import org.apache.flink.configuration.RestartStrategyOptions;
+import org.apache.flink.configuration.StateRecoveryOptions;
+import org.apache.flink.core.execution.CheckpointingMode;
 
 /**
  * 内置 MiniCluster 作业的公共 Flink 配置、有界重启策略与外部化检查点的保留/恢复。
@@ -32,6 +31,7 @@ public final class FlinkRecovery {
 
     /** Flink CDC composer 仅在设置该前缀时为 source / schema / transform / partition / sink 分配固定 uid。 */
     public static final String OPERATOR_UID_PREFIX = "dm8cdc";
+
     public static final int RETAINED_CHECKPOINTS = 3;
     public static final int MAX_RESTART_ATTEMPTS = 10;
 
@@ -51,7 +51,9 @@ public final class FlinkRecovery {
      */
     public static Configuration jobConfiguration() {
         Configuration cfg = new Configuration();
-        cfg.set(CheckpointingOptions.CHECKPOINTING_INTERVAL, checkpointInterval(System.getenv("CDC_CHECKPOINT_INTERVAL_MS")));
+        cfg.set(
+                CheckpointingOptions.CHECKPOINTING_INTERVAL,
+                checkpointInterval(System.getenv("CDC_CHECKPOINT_INTERVAL_MS")));
         cfg.set(CheckpointingOptions.CHECKPOINTING_CONSISTENCY_MODE, CheckpointingMode.EXACTLY_ONCE);
         cfg.setString("classloader.resolve-order", "parent-first");
         cfg.set(RestartStrategyOptions.RESTART_STRATEGY, "exponential-delay");
@@ -98,7 +100,8 @@ public final class FlinkRecovery {
         // Explicit position reset remains the administrator-controlled cleanup path.
         cfg.set(CheckpointingOptions.CHECKPOINT_STORAGE, "filesystem");
         cfg.set(CheckpointingOptions.CHECKPOINTS_DIRECTORY, flinkUri(root));
-        cfg.set(CheckpointingOptions.EXTERNALIZED_CHECKPOINT_RETENTION,
+        cfg.set(
+                CheckpointingOptions.EXTERNALIZED_CHECKPOINT_RETENTION,
                 ExternalizedCheckpointRetention.RETAIN_ON_CANCELLATION);
         cfg.set(CheckpointingOptions.MAX_RETAINED_CHECKPOINTS, RETAINED_CHECKPOINTS);
         resume.ifPresent(c -> cfg.set(StateRecoveryOptions.SAVEPOINT_PATH, flinkUri(c.directory())));
@@ -111,31 +114,44 @@ public final class FlinkRecovery {
      */
     public static Optional<RetainedCheckpoint> newestComplete(Path dir) throws IOException {
         Path root = dir.toAbsolutePath().normalize();
-        if(!Files.isDirectory(root))return Optional.empty();
-        RetainedCheckpoint best=null;
-        int scanned=0;
-        var order=Comparator.comparingLong(RetainedCheckpoint::completedAt).thenComparingLong(RetainedCheckpoint::id);
-        try(Stream<Path> jobs=Files.list(root)){
-            for(var jobIt=jobs.iterator();jobIt.hasNext();){
-                Path job=jobIt.next();
-                if(++scanned>100000)throw new IOException("Local checkpoint scan exceeds 100000 entries; inspect retention");
-                if(!Files.isDirectory(job)||!JOB_DIR.matcher(job.getFileName().toString()).matches())continue;
-                try(Stream<Path> children=Files.list(job)){
-                    for(var it=children.iterator();it.hasNext();){
-                        Path chk=it.next();
-                        if(++scanned>100000)throw new IOException("Local checkpoint scan exceeds 100000 entries; inspect retention");
-                        Matcher m=CHECKPOINT_DIR.matcher(chk.getFileName().toString());Path metadata=chk.resolve(METADATA_FILE);
-                        if(!m.matches()||m.group(1).length()>18||!Files.isDirectory(chk))continue;
-                        try{
-                            if(Files.isRegularFile(metadata)&&Files.size(metadata)>0){
-                                var candidate=new RetainedCheckpoint(Long.parseLong(m.group(1)),chk,Files.getLastModifiedTime(metadata).toMillis());
-                                if(best==null||order.compare(candidate,best)>0)best=candidate;
+        if (!Files.isDirectory(root)) return Optional.empty();
+        RetainedCheckpoint best = null;
+        int scanned = 0;
+        var order = Comparator.comparingLong(RetainedCheckpoint::completedAt).thenComparingLong(RetainedCheckpoint::id);
+        try (Stream<Path> jobs = Files.list(root)) {
+            for (var jobIt = jobs.iterator(); jobIt.hasNext(); ) {
+                Path job = jobIt.next();
+                if (++scanned > 100000)
+                    throw new IOException("Local checkpoint scan exceeds 100000 entries; inspect retention");
+                if (!Files.isDirectory(job)
+                        || !JOB_DIR.matcher(job.getFileName().toString()).matches()) continue;
+                try (Stream<Path> children = Files.list(job)) {
+                    for (var it = children.iterator(); it.hasNext(); ) {
+                        Path chk = it.next();
+                        if (++scanned > 100000)
+                            throw new IOException("Local checkpoint scan exceeds 100000 entries; inspect retention");
+                        Matcher m = CHECKPOINT_DIR.matcher(chk.getFileName().toString());
+                        Path metadata = chk.resolve(METADATA_FILE);
+                        if (!m.matches() || m.group(1).length() > 18 || !Files.isDirectory(chk)) continue;
+                        try {
+                            if (Files.isRegularFile(metadata) && Files.size(metadata) > 0) {
+                                var candidate = new RetainedCheckpoint(
+                                        Long.parseLong(m.group(1)),
+                                        chk,
+                                        Files.getLastModifiedTime(metadata).toMillis());
+                                if (best == null || order.compare(candidate, best) > 0) best = candidate;
                             }
-                        }catch(NoSuchFileException removed){/* discarded by Flink */}
+                        } catch (NoSuchFileException removed) {
+                            /* discarded by Flink */
+                        }
                     }
-                }catch(NoSuchFileException removed){/* discarded by Flink */}
+                } catch (NoSuchFileException removed) {
+                    /* discarded by Flink */
+                }
             }
-        }catch(UncheckedIOException e){throw e.getCause();}
+        } catch (UncheckedIOException e) {
+            throw e.getCause();
+        }
         return Optional.ofNullable(best);
     }
 
@@ -159,7 +175,8 @@ public final class FlinkRecovery {
         }
         List<Path> result = new ArrayList<>();
         try (Stream<Path> children = Files.list(root)) {
-            children.filter(p -> Files.isDirectory(p) && JOB_DIR.matcher(p.getFileName().toString()).matches())
+            children.filter(p -> Files.isDirectory(p)
+                            && JOB_DIR.matcher(p.getFileName().toString()).matches())
                     .forEach(result::add);
         }
         return result;

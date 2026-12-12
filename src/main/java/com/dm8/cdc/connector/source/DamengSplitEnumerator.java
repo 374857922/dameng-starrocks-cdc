@@ -1,11 +1,10 @@
 package com.dm8.cdc.connector.source;
 
+import java.util.List;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
-import java.util.List;
 
 /**
  * 达梦 8 单分片（Single-Split）枚举器。
@@ -15,8 +14,7 @@ import java.util.List;
  * 保证全局事件有序性，与 Flink CDC 3.x 默认
  * SchemaOperator（{@code isParallelMetadataSource=false}）完全兼容。
  */
-public class DamengSplitEnumerator
-        implements SplitEnumerator<DamengSplit, DamengCheckpointState> {
+public class DamengSplitEnumerator implements SplitEnumerator<DamengSplit, DamengCheckpointState> {
 
     private static final Logger LOG = LoggerFactory.getLogger(DamengSplitEnumerator.class);
     private static final String DEFAULT_SPLIT_ID = "dm8-logminer-split-0";
@@ -25,8 +23,7 @@ public class DamengSplitEnumerator
     private boolean splitAssigned;
     private DamengSplit pendingSplit;
 
-    public DamengSplitEnumerator(
-            SplitEnumeratorContext<DamengSplit> context, DamengCheckpointState restoredState) {
+    public DamengSplitEnumerator(SplitEnumeratorContext<DamengSplit> context, DamengCheckpointState restoredState) {
         this.context = context;
         if (restoredState != null) {
             this.splitAssigned = restoredState.isSplitAssigned();
@@ -39,10 +36,7 @@ public class DamengSplitEnumerator
 
     @Override
     public void start() {
-        LOG.info(
-                "Started DamengSplitEnumerator (splitAssigned={}, pendingSplit={})",
-                splitAssigned,
-                pendingSplit);
+        LOG.info("Started DamengSplitEnumerator (splitAssigned={}, pendingSplit={})", splitAssigned, pendingSplit);
     }
 
     @Override

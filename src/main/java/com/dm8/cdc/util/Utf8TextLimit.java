@@ -27,7 +27,7 @@ public final class Utf8TextLimit {
         var input = new BufferedReader(reader);
         var result = new StringBuilder();
         long bytes = 0;
-        for (int first; (first = input.read()) != -1;) {
+        for (int first; (first = input.read()) != -1; ) {
             int codePoint = first;
             if (Character.isHighSurrogate((char) first)) {
                 input.mark(1);

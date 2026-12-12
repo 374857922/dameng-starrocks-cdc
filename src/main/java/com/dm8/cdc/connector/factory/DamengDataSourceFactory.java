@@ -3,14 +3,13 @@ package com.dm8.cdc.connector.factory;
 import com.dm8.cdc.connector.config.DamengDataSourceOptions;
 import com.dm8.cdc.connector.config.DamengSourceConfig;
 import com.dm8.cdc.connector.source.DamengDataSource;
+import java.util.HashSet;
+import java.util.Set;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.factories.DataSourceFactory;
 import org.apache.flink.cdc.common.factories.FactoryHelper;
 import org.apache.flink.cdc.common.source.DataSource;
-
-import java.util.HashSet;
-import java.util.Set;
 
 /**
  * 达梦 8 (DM8) 连接选项与 JDBC 元数据入口；LogMiner 采集已作废。
@@ -68,8 +67,7 @@ public class DamengDataSourceFactory implements DataSourceFactory {
     }
 
     public static final String DEPRECATION_MESSAGE =
-            "达梦 LogMiner 采集（source.type: dameng）已作废：实时增量会把行外 CLOB 写成 OUT_CLOB。"
-                    + "请改用 source.type: dameng-debezium";
+            "达梦 LogMiner 采集（source.type: dameng）已作废：实时增量会把行外 CLOB 写成 OUT_CLOB。" + "请改用 source.type: dameng-debezium";
 
     /** Builds the JDBC-backed source used only for table discovery and schemas. */
     public DamengDataSource openMetadataSource(Context context) {
@@ -88,10 +86,8 @@ public class DamengDataSourceFactory implements DataSourceFactory {
                 cfg.get(DamengDataSourceOptions.PASSWORD),
                 cfg.get(DamengDataSourceOptions.DATABASE_NAME),
                 DamengSourceConfig.splitPatterns(cfg.get(DamengDataSourceOptions.TABLES)),
-                DamengSourceConfig.splitPatterns(
-                        cfg.get(DamengDataSourceOptions.TABLES_EXCLUDE)),
-                DamengSourceConfig.StartupMode.fromString(
-                        cfg.get(DamengDataSourceOptions.SCAN_STARTUP_MODE)),
+                DamengSourceConfig.splitPatterns(cfg.get(DamengDataSourceOptions.TABLES_EXCLUDE)),
+                DamengSourceConfig.StartupMode.fromString(cfg.get(DamengDataSourceOptions.SCAN_STARTUP_MODE)),
                 cfg.get(DamengDataSourceOptions.SCAN_STARTUP_SPECIFIC_OFFSET_SCN),
                 cfg.get(DamengDataSourceOptions.LOGMINER_POLL_INTERVAL_MS),
                 cfg.get(DamengDataSourceOptions.LOGMINER_SCN_BATCH_SIZE),

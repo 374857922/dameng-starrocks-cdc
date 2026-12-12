@@ -1,18 +1,16 @@
 package com.dm8.cdc.connector.logminer;
 
-import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
 
 import java.math.BigDecimal;
-
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.Test;
 
 class DamengSqlRedoParserTest {
 
     @Test
     void testParseInsertWithEscapedQuotesChineseAndTemporal() {
-        String sql =
-                "INSERT INTO \"SYSDBA\".\"_TMP_LM_PROBE\"(\"ID\", \"NAME\", \"AMT\", \"DT\", \"TS\", \"NOTE\") "
-                        + "VALUES(1, 'Alice''s 测试', 123.45, DATE'2026-11-27', TIMESTAMP'2026-11-27 15:30:00.123456', NULL)";
+        String sql = "INSERT INTO \"SYSDBA\".\"_TMP_LM_PROBE\"(\"ID\", \"NAME\", \"AMT\", \"DT\", \"TS\", \"NOTE\") "
+                + "VALUES(1, 'Alice''s 测试', 123.45, DATE'2026-11-27', TIMESTAMP'2026-11-27 15:30:00.123456', NULL)";
         DamengSqlRedoParser.ParsedDml dml = DamengSqlRedoParser.parseInsert(sql);
 
         assertEquals(new BigDecimal("1"), dml.getAfterValues().get("ID"));
@@ -25,11 +23,10 @@ class DamengSqlRedoParserTest {
 
     @Test
     void testParseUpdateBuildsFullBeforeAndAfterImages() {
-        String sql =
-                "UPDATE \"SYSDBA\".\"_TMP_LM_PROBE\" "
-                        + "SET \"NAME\" = 'Bob', \"AMT\" = 999.99, \"NOTE\" = 'updated' "
-                        + "WHERE \"ID\" = 1 AND \"NAME\" = 'Alice''s 测试' AND \"AMT\" = 123.45 "
-                        + "AND \"DT\" = DATE'2026-11-27' AND \"TS\" = TIMESTAMP'2026-11-27 15:30:00.123456' AND \"NOTE\" IS NULL";
+        String sql = "UPDATE \"SYSDBA\".\"_TMP_LM_PROBE\" "
+                + "SET \"NAME\" = 'Bob', \"AMT\" = 999.99, \"NOTE\" = 'updated' "
+                + "WHERE \"ID\" = 1 AND \"NAME\" = 'Alice''s 测试' AND \"AMT\" = 123.45 "
+                + "AND \"DT\" = DATE'2026-11-27' AND \"TS\" = TIMESTAMP'2026-11-27 15:30:00.123456' AND \"NOTE\" IS NULL";
         DamengSqlRedoParser.ParsedDml dml = DamengSqlRedoParser.parseUpdate(sql);
 
         assertEquals("Alice's 测试", dml.getBeforeValues().get("NAME"));
@@ -45,9 +42,8 @@ class DamengSqlRedoParserTest {
 
     @Test
     void testParseDelete() {
-        String sql =
-                "DELETE FROM \"SYSDBA\".\"_TMP_LM_PROBE\" "
-                        + "WHERE \"ID\" = 1 AND \"NAME\" = 'Bob' AND \"AMT\" = 999.99 AND \"NOTE\" = 'updated'";
+        String sql = "DELETE FROM \"SYSDBA\".\"_TMP_LM_PROBE\" "
+                + "WHERE \"ID\" = 1 AND \"NAME\" = 'Bob' AND \"AMT\" = 999.99 AND \"NOTE\" = 'updated'";
         DamengSqlRedoParser.ParsedDml dml = DamengSqlRedoParser.parseDelete(sql);
 
         assertEquals(new BigDecimal("1"), dml.getBeforeValues().get("ID"));

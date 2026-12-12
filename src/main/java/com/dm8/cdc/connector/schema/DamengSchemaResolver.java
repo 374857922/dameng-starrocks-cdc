@@ -1,16 +1,6 @@
 package com.dm8.cdc.connector.schema;
 
 import com.dm8.cdc.connector.config.DamengSourceConfig;
-import org.apache.flink.cdc.common.event.AddColumnEvent;
-import org.apache.flink.cdc.common.event.AlterColumnTypeEvent;
-import org.apache.flink.cdc.common.event.DropColumnEvent;
-import org.apache.flink.cdc.common.event.SchemaChangeEvent;
-import org.apache.flink.cdc.common.event.TableId;
-import org.apache.flink.cdc.common.schema.Column;
-import org.apache.flink.cdc.common.schema.PhysicalColumn;
-import org.apache.flink.cdc.common.schema.Schema;
-import org.apache.flink.cdc.common.types.DataType;
-
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -24,6 +14,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.apache.flink.cdc.common.event.AddColumnEvent;
+import org.apache.flink.cdc.common.event.AlterColumnTypeEvent;
+import org.apache.flink.cdc.common.event.DropColumnEvent;
+import org.apache.flink.cdc.common.event.SchemaChangeEvent;
+import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.schema.Column;
+import org.apache.flink.cdc.common.schema.PhysicalColumn;
+import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.types.DataType;
 
 /**
  * 达梦 8 表元数据读取与 DDL Schema 差异比对器。
@@ -58,8 +57,7 @@ public class DamengSchemaResolver {
     }
 
     public Connection openConnection() throws SQLException {
-        return DriverManager.getConnection(
-                config.getJdbcUrl(), config.getUsername(), config.getPassword());
+        return DriverManager.getConnection(config.getJdbcUrl(), config.getUsername(), config.getPassword());
     }
 
     public List<String> listSchemas(Connection conn) throws SQLException {
@@ -122,8 +120,8 @@ public class DamengSchemaResolver {
                     Integer dataScale = getNullableInt(rs, "DATA_SCALE");
                     boolean nullable = !"N".equalsIgnoreCase(rs.getString("NULLABLE")) && !pkSet.contains(colName);
 
-                    DataType flinkType = DamengTypeMapper.toFlinkDataType(
-                            dataType, dataLength, dataPrecision, dataScale, nullable);
+                    DataType flinkType =
+                            DamengTypeMapper.toFlinkDataType(dataType, dataLength, dataPrecision, dataScale, nullable);
                     String comment = colComments.get(colName);
                     if (comment != null && !comment.isEmpty()) {
                         builder.physicalColumn(colName, flinkType, comment);
@@ -163,8 +161,7 @@ public class DamengSchemaResolver {
         return types;
     }
 
-    private List<String> loadPrimaryKeys(Connection conn, String owner, String tableName)
-            throws SQLException {
+    private List<String> loadPrimaryKeys(Connection conn, String owner, String tableName) throws SQLException {
         List<String> pks = new ArrayList<>();
         String sql = "SELECT cc.COLUMN_NAME "
                 + "FROM ALL_CONSTRAINTS c "
@@ -233,8 +230,7 @@ public class DamengSchemaResolver {
      * between an old
      * cached schema and a freshly loaded schema after a DDL event.
      */
-    public static List<SchemaChangeEvent> diffSchemas(
-            TableId tableId, Schema oldSchema, Schema newSchema) {
+    public static List<SchemaChangeEvent> diffSchemas(TableId tableId, Schema oldSchema, Schema newSchema) {
         List<SchemaChangeEvent> events = new ArrayList<>();
 
         Map<String, Column> oldCols = new LinkedHashMap<>();
@@ -251,10 +247,7 @@ public class DamengSchemaResolver {
         for (Column newCol : newSchema.getColumns()) {
             if (!oldCols.containsKey(newCol.getName())) {
                 Column colToAdd = PhysicalColumn.physicalColumn(
-                        newCol.getName(),
-                        newCol.getType(),
-                        newCol.getComment(),
-                        newCol.getDefaultValueExpression());
+                        newCol.getName(), newCol.getType(), newCol.getComment(), newCol.getDefaultValueExpression());
                 added.add(AddColumnEvent.last(colToAdd));
             }
         }

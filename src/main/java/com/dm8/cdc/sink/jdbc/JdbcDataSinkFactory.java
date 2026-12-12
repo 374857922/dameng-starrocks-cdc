@@ -1,13 +1,12 @@
 package com.dm8.cdc.sink.jdbc;
 
+import java.util.HashSet;
+import java.util.Set;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.factories.DataSinkFactory;
 import org.apache.flink.cdc.common.factories.FactoryHelper;
 import org.apache.flink.cdc.common.sink.DataSink;
-
-import java.util.HashSet;
-import java.util.Set;
 
 /**
  * 通用多方言关系型数据库 JDBC Pipeline Sink SPI 工厂（YAML 中 {@code sink.type: jdbc}）。
@@ -67,8 +66,12 @@ public class JdbcDataSinkFactory implements DataSinkFactory {
                 cfg.get(JdbcDataSinkOptions.AUTO_CREATE_TABLE),
                 cfg.get(JdbcDataSinkOptions.IGNORE_DROP_COLUMN),
                 cfg.get(JdbcDataSinkOptions.DLQ_ENABLED),
-                cfg.get(JdbcDataSinkOptions.ALLOW_KEYLESS),JdbcFence.parse(cfg.get(JdbcDataSinkOptions.FENCE)),cfg.get(JdbcDataSinkOptions.BATCH_BYTES),cfg.get(JdbcDataSinkOptions.EVENT_BYTES),
-                cfg.get(JdbcDataSinkOptions.DLQ_TASK),cfg.get(JdbcDataSinkOptions.DLQ_PATH));
+                cfg.get(JdbcDataSinkOptions.ALLOW_KEYLESS),
+                JdbcFence.parse(cfg.get(JdbcDataSinkOptions.FENCE)),
+                cfg.get(JdbcDataSinkOptions.BATCH_BYTES),
+                cfg.get(JdbcDataSinkOptions.EVENT_BYTES),
+                cfg.get(JdbcDataSinkOptions.DLQ_TASK),
+                cfg.get(JdbcDataSinkOptions.DLQ_PATH));
         return new JdbcDataSink(sinkConfig);
     }
 }

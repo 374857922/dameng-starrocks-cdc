@@ -1,16 +1,37 @@
 package com.dm8.cdc.connector.debezium;
 
 import com.dm8.cdc.connector.schema.DamengTypeMapper;
+import com.dm8.cdc.util.Utf8TextLimit;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.StringJoiner;
 import org.apache.flink.cdc.common.data.DateData;
 import org.apache.flink.cdc.common.data.DecimalData;
 import org.apache.flink.cdc.common.data.LocalZonedTimestampData;
 import org.apache.flink.cdc.common.data.TimeData;
 import org.apache.flink.cdc.common.data.TimestampData;
-import com.dm8.cdc.util.Utf8TextLimit;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
 import org.apache.flink.cdc.common.event.AddColumnEvent;
 import org.apache.flink.cdc.common.event.AlterColumnTypeEvent;
@@ -33,28 +54,6 @@ import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
 import org.apache.flink.core.memory.DataInputDeserializer;
 import org.apache.flink.core.memory.DataOutputSerializer;
 
-import java.io.IOException;
-import java.math.BigDecimal;
-import java.math.RoundingMode;
-import java.time.DateTimeException;
-import java.time.LocalDateTime;
-import java.time.LocalTime;
-import java.time.OffsetDateTime;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
-import java.util.ArrayList;
-import java.util.Base64;
-import java.util.EnumSet;
-import java.util.HashMap;
-import java.util.HexFormat;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
-import java.util.StringJoiner;
-
 /**
  * Converts Debezium envelopes independently of the destination connector.
  *
@@ -63,18 +62,30 @@ import java.util.StringJoiner;
  * {@link #snapshotState()} carries the schemas through a checkpoint together with the position.
  */
 final class DamengDebeziumProjection {
-    private static final ObjectMapper JSON = new ObjectMapper().enable(
-            DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
-            DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
-            DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
+    private static final ObjectMapper JSON = new ObjectMapper()
+            .enable(
+                    DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
+                    DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DamengDebeziumProjection.class);
     private static final int STATE_VERSION = 1;
     private static final Set<String> SNAPSHOT_MARKERS = Set.of("true", "last");
     private static final Set<DataTypeRoot> SUPPORTED_TYPES = EnumSet.of(
-            DataTypeRoot.BOOLEAN, DataTypeRoot.TINYINT, DataTypeRoot.SMALLINT, DataTypeRoot.INTEGER,
-            DataTypeRoot.BIGINT, DataTypeRoot.DECIMAL, DataTypeRoot.FLOAT, DataTypeRoot.DOUBLE,
-            DataTypeRoot.CHAR, DataTypeRoot.VARCHAR, DataTypeRoot.BINARY, DataTypeRoot.VARBINARY,
-            DataTypeRoot.DATE, DataTypeRoot.TIME_WITHOUT_TIME_ZONE, DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE,
+            DataTypeRoot.BOOLEAN,
+            DataTypeRoot.TINYINT,
+            DataTypeRoot.SMALLINT,
+            DataTypeRoot.INTEGER,
+            DataTypeRoot.BIGINT,
+            DataTypeRoot.DECIMAL,
+            DataTypeRoot.FLOAT,
+            DataTypeRoot.DOUBLE,
+            DataTypeRoot.CHAR,
+            DataTypeRoot.VARCHAR,
+            DataTypeRoot.BINARY,
+            DataTypeRoot.VARBINARY,
+            DataTypeRoot.DATE,
+            DataTypeRoot.TIME_WITHOUT_TIME_ZONE,
+            DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE,
             DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
     private static final long NANOS_PER_DAY = 86_400_000_000_000L;
 
@@ -120,9 +131,11 @@ final class DamengDebeziumProjection {
         }
         return cached;
     }
+
     private final boolean kingbase;
     /** Serialized {@link #snapshotState()}; null after any schema or structure change. */
     private String cachedState;
+
     private final long stringMaxBytes;
     private final boolean truncateOversizedStrings;
     private long truncatedStrings;
@@ -135,8 +148,8 @@ final class DamengDebeziumProjection {
         this(schemas, kingbase, stringMaxBytes, false);
     }
 
-    DamengDebeziumProjection(Map<TableId, Schema> schemas, boolean kingbase, long stringMaxBytes,
-                             boolean truncateOversizedStrings) {
+    DamengDebeziumProjection(
+            Map<TableId, Schema> schemas, boolean kingbase, long stringMaxBytes, boolean truncateOversizedStrings) {
         this(kingbase, stringMaxBytes, truncateOversizedStrings);
         schemas.forEach((id, schema) -> {
             requireSupported(id, schema);
@@ -158,15 +171,16 @@ final class DamengDebeziumProjection {
         }
         for (Column column : schema.getColumns()) {
             if (!SUPPORTED_TYPES.contains(column.getType().getTypeRoot())) {
-                throw new IllegalArgumentException("Debezium 不支持表 " + id + " 的列 " + column.getName()
-                        + "（" + column.getType() + "）");
+                throw new IllegalArgumentException(
+                        "Debezium 不支持表 " + id + " 的列 " + column.getName() + "（" + column.getType() + "）");
             }
         }
     }
 
     List<Event> schemas() {
         return tables.entrySet().stream()
-                .<Event>map(entry -> new CreateTableEvent(entry.getKey(), entry.getValue().schema()))
+                .<Event>map(entry ->
+                        new CreateTableEvent(entry.getKey(), entry.getValue().schema()))
                 .toList();
     }
 
@@ -205,24 +219,28 @@ final class DamengDebeziumProjection {
         return restore(state, kingbase, stringMaxBytes, false);
     }
 
-    static DamengDebeziumProjection restore(String state, boolean kingbase, long stringMaxBytes,
-                                           boolean truncateOversizedStrings) throws IOException {
+    static DamengDebeziumProjection restore(
+            String state, boolean kingbase, long stringMaxBytes, boolean truncateOversizedStrings) throws IOException {
         JsonNode root = JSON.readTree(state);
         if (root == null || root.path("version").asInt() != STATE_VERSION) {
             throw new IOException("Unsupported Debezium projection state version");
         }
         var projection = new DamengDebeziumProjection(kingbase, stringMaxBytes, truncateOversizedStrings);
         for (JsonNode node : root.path("tables")) {
-            String namespace = node.path("namespace").isTextual() ? node.get("namespace").textValue() : null;
-            String schemaName = node.path("schema").isTextual() ? node.get("schema").textValue() : null;
+            String namespace =
+                    node.path("namespace").isTextual() ? node.get("namespace").textValue() : null;
+            String schemaName =
+                    node.path("schema").isTextual() ? node.get("schema").textValue() : null;
             String tableName = node.path("table").asText("");
-            TableId id = namespace != null ? TableId.tableId(namespace, schemaName, tableName)
+            TableId id = namespace != null
+                    ? TableId.tableId(namespace, schemaName, tableName)
                     : schemaName != null ? TableId.tableId(schemaName, tableName) : TableId.tableId(tableName);
             Schema schema = SchemaSerializer.INSTANCE.deserialize(new DataInputDeserializer(
                     Base64.getDecoder().decode(node.path("flinkSchema").asText(""))));
             requireSupported(id, schema);
             Map<String, ColumnShape> structure = node.hasNonNull("structure")
-                    ? JSON.convertValue(node.get("structure"), new TypeReference<LinkedHashMap<String, ColumnShape>>() {})
+                    ? JSON.convertValue(
+                            node.get("structure"), new TypeReference<LinkedHashMap<String, ColumnShape>>() {})
                     : null;
             projection.tables.put(id, new Table(schema, structure));
         }
@@ -252,7 +270,8 @@ final class DamengDebeziumProjection {
         }
         String owner = source.path("schema").asText("");
         String name = source.path("table").asText("");
-        if (owner.isBlank() || name.isBlank()) throw new IOException("Missing Debezium source table in batch " + frame.batch());
+        if (owner.isBlank() || name.isBlank())
+            throw new IOException("Missing Debezium source table in batch " + frame.batch());
         TableId id = TableId.tableId(owner, name);
         Table table = tables.get(id);
         if (table == null) throw new IOException("Unregistered Debezium source table " + id);
@@ -273,7 +292,11 @@ final class DamengDebeziumProjection {
             metadata.validatedTable = table;
             metadata.validatedImage = imageName;
             if (!evolved.isEmpty()) {
-                LOG.info("DM8 schema of {} changed in batch {} (derived from the row schema): {}", id, frame.batch(), evolved);
+                LOG.info(
+                        "DM8 schema of {} changed in batch {} (derived from the row schema): {}",
+                        id,
+                        frame.batch(),
+                        evolved);
             }
         }
         try {
@@ -285,32 +308,47 @@ final class DamengDebeziumProjection {
                     }
                 }
             }
-            List<Event> rows = switch (op) {
-                case "r", "c" -> List.of(DataChangeEvent.insertEvent(id, table.generator().generate(
-                        image(table, value.path("after"), false, true, metadata.afterTypes))));
-                case "d" -> List.of(DataChangeEvent.deleteEvent(id,
-                        table.generator().generate(beforeImage(table, value, metadata.beforeTypes, frame, true))));
-                case "u" -> {
-                    Object[] before = beforeImage(table, value, metadata.beforeTypes, frame,
-                            value.path("dm8LobBeforeUnavailable").asBoolean());
-                    Object[] after = image(table, value.path("after"), false, true, metadata.afterTypes);
-                    if (keyChanged(table, before, after)) {
-                        yield List.of(DataChangeEvent.deleteEvent(id, table.generator().generate(before)),
-                                DataChangeEvent.insertEvent(id, table.generator().generate(after)));
-                    }
-                    yield List.of(DataChangeEvent.updateEvent(id, table.generator().generate(before),
-                            table.generator().generate(after)));
-                }
-                default -> throw new IllegalArgumentException("unsupported row operation '" + op + "'");
-            };
+            List<Event> rows =
+                    switch (op) {
+                        case "r", "c" -> List.of(DataChangeEvent.insertEvent(
+                                id,
+                                table.generator()
+                                        .generate(
+                                                image(table, value.path("after"), false, true, metadata.afterTypes))));
+                        case "d" -> List.of(DataChangeEvent.deleteEvent(
+                                id,
+                                table.generator()
+                                        .generate(beforeImage(table, value, metadata.beforeTypes, frame, true))));
+                        case "u" -> {
+                            Object[] before = beforeImage(
+                                    table,
+                                    value,
+                                    metadata.beforeTypes,
+                                    frame,
+                                    value.path("dm8LobBeforeUnavailable").asBoolean());
+                            Object[] after = image(table, value.path("after"), false, true, metadata.afterTypes);
+                            if (keyChanged(table, before, after)) {
+                                yield List.of(
+                                        DataChangeEvent.deleteEvent(
+                                                id, table.generator().generate(before)),
+                                        DataChangeEvent.insertEvent(
+                                                id, table.generator().generate(after)));
+                            }
+                            yield List.of(DataChangeEvent.updateEvent(
+                                    id,
+                                    table.generator().generate(before),
+                                    table.generator().generate(after)));
+                        }
+                        default -> throw new IllegalArgumentException("unsupported row operation '" + op + "'");
+                    };
             if (evolved.isEmpty()) return rows;
             var events = new ArrayList<Event>(evolved);
             events.addAll(rows);
             return events;
         } catch (IllegalArgumentException | ArithmeticException e) {
             // Messages name columns and representations; they never carry the raw before or after image.
-            throw new IOException("Invalid or unsupported Debezium row for " + id + " in batch " + frame.batch()
-                    + ": " + e.getMessage());
+            throw new IOException("Invalid or unsupported Debezium row for " + id + " in batch " + frame.batch() + ": "
+                    + e.getMessage());
         }
     }
 
@@ -330,8 +368,13 @@ final class DamengDebeziumProjection {
                 envelopes.remove(id);
                 List<SchemaChangeEvent> applied = applyStructure(id, table, change.path("table"), snapshot);
                 // Names only the table and the DDL kind; never row values.
-                LOG.info("DM8 table change {} for {} in batch {} (snapshot={}): {} schema change event(s)",
-                        type, id, batch, snapshot, applied.size());
+                LOG.info(
+                        "DM8 table change {} for {} in batch {} (snapshot={}): {} schema change event(s)",
+                        type,
+                        id,
+                        batch,
+                        snapshot,
+                        applied.size());
                 events.addAll(applied);
             } catch (IllegalArgumentException e) {
                 throw unsupportedDdl(id, batch, e.getMessage(), ddl);
@@ -350,16 +393,23 @@ final class DamengDebeziumProjection {
         }
         var columns = new ArrayList<JsonNode>();
         tableNode.path("columns").forEach(columns::add);
-        columns.sort(java.util.Comparator.comparingInt(column -> column.path("position").asInt()));
+        columns.sort(java.util.Comparator.comparingInt(
+                column -> column.path("position").asInt()));
         Map<String, ColumnShape> structure = new LinkedHashMap<>();
         for (JsonNode column : columns) {
             String name = column.path("name").asText("");
             if (name.isEmpty()) throw new IllegalArgumentException("table change has a column without a name");
-            structure.put(name, new ColumnShape(
-                    column.path("typeName").asText("").trim().toUpperCase(Locale.ROOT),
-                    column.path("length").isIntegralNumber() ? column.get("length").intValue() : null,
-                    column.path("scale").isIntegralNumber() ? column.get("scale").intValue() : null,
-                    !column.has("optional") || column.path("optional").asBoolean()));
+            structure.put(
+                    name,
+                    new ColumnShape(
+                            column.path("typeName").asText("").trim().toUpperCase(Locale.ROOT),
+                            column.path("length").isIntegralNumber()
+                                    ? column.get("length").intValue()
+                                    : null,
+                            column.path("scale").isIntegralNumber()
+                                    ? column.get("scale").intValue()
+                                    : null,
+                            !column.has("optional") || column.path("optional").asBoolean()));
         }
         if (snapshot) {
             if (!structure.equals(table.structure())) {
@@ -381,8 +431,8 @@ final class DamengDebeziumProjection {
      * @param baselineOnlyTypes when true, a type change is reported only against a known previous
      *     structure; the first structure merely becomes the baseline
      */
-    private List<SchemaChangeEvent> diffStructure(TableId id, Table table, Map<String, ColumnShape> structure,
-                                                  List<String> keys, boolean baselineOnlyTypes) {
+    private List<SchemaChangeEvent> diffStructure(
+            TableId id, Table table, Map<String, ColumnShape> structure, List<String> keys, boolean baselineOnlyTypes) {
         Schema current = table.schema();
         if (!keys.isEmpty() && !keys.equals(current.primaryKeys())) {
             throw new IllegalArgumentException("primary key change " + current.primaryKeys() + " -> " + keys);
@@ -396,8 +446,10 @@ final class DamengDebeziumProjection {
             if (current.getColumn(name).isPresent()) continue;
             ColumnShape shape = structure.get(name);
             Column column = Column.physicalColumn(name, flinkType(name, shape, false));
-            added.add(i == names.size() - 1 ? AddColumnEvent.last(column)
-                    : i == 0 ? AddColumnEvent.first(column) : AddColumnEvent.after(column, names.get(i - 1)));
+            added.add(
+                    i == names.size() - 1
+                            ? AddColumnEvent.last(column)
+                            : i == 0 ? AddColumnEvent.first(column) : AddColumnEvent.after(column, names.get(i - 1)));
         }
         if (!added.isEmpty()) events.add(new AddColumnEvent(id, added));
 
@@ -416,10 +468,12 @@ final class DamengDebeziumProjection {
         for (Column column : current.getColumns()) {
             ColumnShape shape = structure.get(column.getName());
             if (shape == null) continue;
-            ColumnShape previous = table.structure() == null ? null : table.structure().get(column.getName());
+            ColumnShape previous =
+                    table.structure() == null ? null : table.structure().get(column.getName());
             if (shape.equals(previous)) continue; // Debezium reports no structural change.
             if (previous == null && baselineOnlyTypes) continue;
-            DataType type = flinkType(column.getName(), shape, current.primaryKeys().contains(column.getName()));
+            DataType type =
+                    flinkType(column.getName(), shape, current.primaryKeys().contains(column.getName()));
             if (!type.equals(column.getType())) {
                 newTypes.put(column.getName(), type);
                 oldTypes.put(column.getName(), column.getType());
@@ -430,7 +484,9 @@ final class DamengDebeziumProjection {
         Schema next = current;
         for (SchemaChangeEvent event : events) next = SchemaUtils.applySchemaChangeEvent(next, event);
         if (!events.isEmpty() || !structure.equals(table.structure())) {
-            tables.put(id, events.isEmpty() ? new Table(current, table.generator(), structure) : new Table(next, structure));
+            tables.put(
+                    id,
+                    events.isEmpty() ? new Table(current, table.generator(), structure) : new Table(next, structure));
             cachedState = null;
         }
         return events;
@@ -454,11 +510,13 @@ final class DamengDebeziumProjection {
             for (JsonNode column : field.path("fields")) {
                 JsonNode parameters = column.path("parameters");
                 if (!parameters.hasNonNull(SOURCE_TYPE)) return null;
-                structure.put(column.path("field").asText(), new ColumnShape(
-                        parameters.path(SOURCE_TYPE).asText().trim().toUpperCase(Locale.ROOT),
-                        integerParameter(parameters, "__debezium.source.column.length"),
-                        integerParameter(parameters, "__debezium.source.column.scale"),
-                        column.path("optional").asBoolean(true)));
+                structure.put(
+                        column.path("field").asText(),
+                        new ColumnShape(
+                                parameters.path(SOURCE_TYPE).asText().trim().toUpperCase(Locale.ROOT),
+                                integerParameter(parameters, "__debezium.source.column.length"),
+                                integerParameter(parameters, "__debezium.source.column.scale"),
+                                column.path("optional").asBoolean(true)));
             }
             return structure.isEmpty() ? null : structure;
         }
@@ -476,10 +534,11 @@ final class DamengDebeziumProjection {
         }
         // Debezium reports numeric precision as length; DDL-parsed temporal precision may also arrive as length.
         Integer scale = shape.scale();
-        boolean temporal = shape.typeName().startsWith("TIME") || shape.typeName().startsWith("DATETIME");
+        boolean temporal =
+                shape.typeName().startsWith("TIME") || shape.typeName().startsWith("DATETIME");
         if (temporal && scale == null && shape.length() != null && shape.length() <= 9) scale = shape.length();
-        DataType type = DamengTypeMapper.toFlinkDataType(shape.typeName(), shape.length(), shape.length(), scale,
-                shape.optional() && !key);
+        DataType type = DamengTypeMapper.toFlinkDataType(
+                shape.typeName(), shape.length(), shape.length(), scale, shape.optional() && !key);
         if (!SUPPORTED_TYPES.contains(type.getTypeRoot())) {
             throw new IllegalArgumentException("column " + column + " maps to unsupported type " + type);
         }
@@ -526,8 +585,13 @@ final class DamengDebeziumProjection {
         return TableId.tableId(parts.get(parts.size() - 2), parts.get(parts.size() - 1));
     }
 
-    private Object[] beforeImage(Table table, JsonNode value, Map<String, String> beforeTypes,
-                                 DirectCaptureProtocol.Change frame, boolean keyOnlyAllowed) throws IOException {
+    private Object[] beforeImage(
+            Table table,
+            JsonNode value,
+            Map<String, String> beforeTypes,
+            DirectCaptureProtocol.Change frame,
+            boolean keyOnlyAllowed)
+            throws IOException {
         JsonNode before = value.path("before");
         if (!kingbase) return image(table, before, keyOnlyAllowed, false, beforeTypes);
 
@@ -538,14 +602,16 @@ final class DamengDebeziumProjection {
             JsonNode field = before.get(key);
             if (field == null || field.isNull()) {
                 if (!parsedKey) {
-                    recordKey = frame.keyJson() != null ? frame.keyJson()
+                    recordKey = frame.keyJson() != null
+                            ? frame.keyJson()
                             : frame.key() == null ? null : JSON.readTree(frame.key());
                     if (recordKey != null && recordKey.has("payload")) recordKey = recordKey.get("payload");
                     parsedKey = true;
                 }
                 field = recordKey == null ? null : recordKey.get(key);
             }
-            if (field == null || field.isNull()) throw new IllegalArgumentException("missing Kingbase primary key " + key);
+            if (field == null || field.isNull())
+                throw new IllegalArgumentException("missing Kingbase primary key " + key);
             keys.set(key, field);
         }
         return image(table, keys, true, false, beforeTypes);
@@ -554,16 +620,19 @@ final class DamengDebeziumProjection {
     private static boolean keyChanged(Table table, Object[] before, Object[] after) {
         for (int i = 0; i < before.length; i++) {
             String name = table.schema().getColumns().get(i).getName();
-            if (table.schema().primaryKeys().contains(name)
-                    && !Objects.deepEquals(before[i], after[i])) {
+            if (table.schema().primaryKeys().contains(name) && !Objects.deepEquals(before[i], after[i])) {
                 return true;
             }
         }
         return false;
     }
 
-    private Object[] image(Table table, JsonNode node, boolean keyOnlyAllowed, boolean limitStrings,
-                           Map<String, String> logicalTypes) {
+    private Object[] image(
+            Table table,
+            JsonNode node,
+            boolean keyOnlyAllowed,
+            boolean limitStrings,
+            Map<String, String> logicalTypes) {
         if (!node.isObject()) throw new IllegalArgumentException("missing row image");
         var unknown = new ArrayList<String>();
         node.fieldNames().forEachRemaining(name -> {
@@ -585,8 +654,8 @@ final class DamengDebeziumProjection {
                 if (key) throw new IllegalArgumentException("missing primary key column " + column.getName());
                 if (value == null && keyOnlyAllowed) continue;
                 if (!column.getType().isNullable()) {
-                    throw new IllegalArgumentException((value == null ? "missing" : "null")
-                            + " value for NOT NULL column " + column.getName());
+                    throw new IllegalArgumentException(
+                            (value == null ? "missing" : "null") + " value for NOT NULL column " + column.getName());
                 }
                 continue; // Absent nullable column, e.g. added after this row was written.
             }
@@ -595,17 +664,25 @@ final class DamengDebeziumProjection {
             } catch (IllegalArgumentException | ArithmeticException e) {
                 throw new IllegalArgumentException("column " + column.getName() + ": " + e.getMessage());
             }
-            if (limitStrings && stringMaxBytes > 0 && oversized == null && value.isTextual()
+            if (limitStrings
+                    && stringMaxBytes > 0
+                    && oversized == null
+                    && value.isTextual()
                     && (column.getType().getTypeRoot() == DataTypeRoot.CHAR
-                    || column.getType().getTypeRoot() == DataTypeRoot.VARCHAR)) {
+                            || column.getType().getTypeRoot() == DataTypeRoot.VARCHAR)) {
                 long bytes = utf8Length(value.textValue(), stringMaxBytes);
                 if (bytes > stringMaxBytes) {
                     if (truncateOversizedStrings && !key) {
-                        row[i] = BinaryStringData.fromString(Utf8TextLimit.prefix(value.textValue(), stringMaxBytes).text());
+                        row[i] = BinaryStringData.fromString(Utf8TextLimit.prefix(value.textValue(), stringMaxBytes)
+                                .text());
                         long count = ++truncatedStrings;
                         if (count == 1 || count % 10_000 == 0) {
-                            LOG.warn("Truncated oversized Debezium text: column={}, originalBytes={}, byteLimit={}, count={}",
-                                    column.getName(), bytes, stringMaxBytes, count);
+                            LOG.warn(
+                                    "Truncated oversized Debezium text: column={}, originalBytes={}, byteLimit={}, count={}",
+                                    column.getName(),
+                                    bytes,
+                                    stringMaxBytes,
+                                    count);
                         }
                     } else {
                         oversized = column.getName();
@@ -644,7 +721,8 @@ final class DamengDebeziumProjection {
                 bytes++;
             } else if (c < 0x800) {
                 bytes += 2;
-            } else if (Character.isHighSurrogate(c) && i + 1 < text.length()
+            } else if (Character.isHighSurrogate(c)
+                    && i + 1 < text.length()
                     && Character.isLowSurrogate(text.charAt(i + 1))) {
                 bytes += 4;
                 i++;
@@ -676,8 +754,10 @@ final class DamengDebeziumProjection {
             case BIGINT -> number(value).longValueExact();
             case DECIMAL -> {
                 var type = (DecimalType) column.getType();
-                var result = DecimalData.fromBigDecimal(number(value).setScale(type.getScale(), RoundingMode.UNNECESSARY),
-                        type.getPrecision(), type.getScale());
+                var result = DecimalData.fromBigDecimal(
+                        number(value).setScale(type.getScale(), RoundingMode.UNNECESSARY),
+                        type.getPrecision(),
+                        type.getScale());
                 if (result == null) throw new IllegalArgumentException("decimal overflow");
                 yield result;
             }
@@ -686,10 +766,12 @@ final class DamengDebeziumProjection {
                 yield BinaryStringData.fromString(value.textValue());
             }
             case DATE -> switch (representation) {
-                case "io.debezium.time.Date", "org.apache.kafka.connect.data.Date" ->
-                        DateData.fromEpochDay(number(value).intValueExact());
-                case "io.debezium.time.Timestamp", "org.apache.kafka.connect.data.Timestamp",
-                        "io.debezium.time.MicroTimestamp", "io.debezium.time.NanoTimestamp" -> {
+                case "io.debezium.time.Date", "org.apache.kafka.connect.data.Date" -> DateData.fromEpochDay(
+                        number(value).intValueExact());
+                case "io.debezium.time.Timestamp",
+                        "org.apache.kafka.connect.data.Timestamp",
+                        "io.debezium.time.MicroTimestamp",
+                        "io.debezium.time.NanoTimestamp" -> {
                     LocalDateTime timestamp = epochTimestamp(value, representation);
                     if (!timestamp.toLocalTime().equals(LocalTime.MIDNIGHT)) {
                         throw new IllegalArgumentException("DATE value carries a time of day");
@@ -699,13 +781,15 @@ final class DamengDebeziumProjection {
                 default -> throw unknownRepresentation("DATE", representation);
             };
             case TIME_WITHOUT_TIME_ZONE -> {
-                long nanos = switch (representation) {
-                    case "io.debezium.time.Time", "org.apache.kafka.connect.data.Time" ->
-                            Math.multiplyExact(number(value).longValueExact(), 1_000_000L);
-                    case "io.debezium.time.MicroTime" -> Math.multiplyExact(number(value).longValueExact(), 1_000L);
-                    case "io.debezium.time.NanoTime" -> number(value).longValueExact();
-                    default -> throw unknownRepresentation("TIME", representation);
-                };
+                long nanos =
+                        switch (representation) {
+                            case "io.debezium.time.Time", "org.apache.kafka.connect.data.Time" -> Math.multiplyExact(
+                                    number(value).longValueExact(), 1_000_000L);
+                            case "io.debezium.time.MicroTime" -> Math.multiplyExact(
+                                    number(value).longValueExact(), 1_000L);
+                            case "io.debezium.time.NanoTime" -> number(value).longValueExact();
+                            default -> throw unknownRepresentation("TIME", representation);
+                        };
                 if (nanos < 0 || nanos >= NANOS_PER_DAY) throw new IllegalArgumentException("TIME value out of range");
                 yield TimeData.fromNanoOfDay(nanos);
             }
@@ -724,9 +808,11 @@ final class DamengDebeziumProjection {
                 yield Base64.getDecoder().decode(value.textValue());
             }
             case TIMESTAMP_WITHOUT_TIME_ZONE -> switch (representation) {
-                case "io.debezium.time.Timestamp", "org.apache.kafka.connect.data.Timestamp",
-                        "io.debezium.time.MicroTimestamp", "io.debezium.time.NanoTimestamp" ->
-                        TimestampData.fromLocalDateTime(epochTimestamp(value, representation));
+                case "io.debezium.time.Timestamp",
+                        "org.apache.kafka.connect.data.Timestamp",
+                        "io.debezium.time.MicroTimestamp",
+                        "io.debezium.time.NanoTimestamp" -> TimestampData.fromLocalDateTime(
+                        epochTimestamp(value, representation));
                 default -> throw unknownRepresentation("TIMESTAMP", representation);
             };
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> {
@@ -736,7 +822,8 @@ final class DamengDebeziumProjection {
                 if (!value.isTextual()) throw new IllegalArgumentException("expected ISO-8601 timestamp text");
                 try {
                     yield LocalZonedTimestampData.fromInstant(
-                            OffsetDateTime.parse(value.textValue(), DateTimeFormatter.ISO_OFFSET_DATE_TIME).toInstant());
+                            OffsetDateTime.parse(value.textValue(), DateTimeFormatter.ISO_OFFSET_DATE_TIME)
+                                    .toInstant());
                 } catch (DateTimeException e) {
                     throw new IllegalArgumentException("invalid io.debezium.time.ZonedTimestamp text");
                 }
@@ -751,16 +838,19 @@ final class DamengDebeziumProjection {
 
     /** Debezium local timestamps are ticks since the epoch of the wall-clock value read as UTC. */
     private static LocalDateTime epochTimestamp(JsonNode value, String representation) {
-        long units = switch (representation) {
-            case "io.debezium.time.Timestamp", "org.apache.kafka.connect.data.Timestamp" -> 1_000L;
-            case "io.debezium.time.MicroTimestamp" -> 1_000_000L;
-            case "io.debezium.time.NanoTimestamp" -> 1_000_000_000L;
-            default -> throw new IllegalStateException(representation);
-        };
+        long units =
+                switch (representation) {
+                    case "io.debezium.time.Timestamp", "org.apache.kafka.connect.data.Timestamp" -> 1_000L;
+                    case "io.debezium.time.MicroTimestamp" -> 1_000_000L;
+                    case "io.debezium.time.NanoTimestamp" -> 1_000_000_000L;
+                    default -> throw new IllegalStateException(representation);
+                };
         long ticks = number(value).longValueExact();
         try {
-            return LocalDateTime.ofEpochSecond(Math.floorDiv(ticks, units),
-                    (int) (Math.floorMod(ticks, units) * (1_000_000_000L / units)), ZoneOffset.UTC);
+            return LocalDateTime.ofEpochSecond(
+                    Math.floorDiv(ticks, units),
+                    (int) (Math.floorMod(ticks, units) * (1_000_000_000L / units)),
+                    ZoneOffset.UTC);
         } catch (DateTimeException e) {
             throw new IllegalArgumentException("timestamp out of range");
         }

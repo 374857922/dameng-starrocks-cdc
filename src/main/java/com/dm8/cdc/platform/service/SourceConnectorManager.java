@@ -4,7 +4,6 @@ import com.dm8.cdc.connector.debezium.DamengDebeziumSourceFactory;
 import com.dm8.cdc.connector.debezium.KingbaseDebeziumSourceFactory;
 import com.dm8.cdc.connector.factory.DamengDataSourceFactory;
 import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
-
 import java.util.Set;
 
 final class SourceConnectorManager {

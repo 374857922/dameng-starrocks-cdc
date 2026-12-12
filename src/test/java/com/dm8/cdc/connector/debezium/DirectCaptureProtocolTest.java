@@ -1,9 +1,6 @@
 package com.dm8.cdc.connector.debezium;
 
-import org.apache.flink.api.connector.source.SourceReaderContext;
-import org.apache.flink.metrics.groups.SourceReaderMetricGroup;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
+import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -16,11 +13,14 @@ import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.util.Map;
-
-import static org.junit.jupiter.api.Assertions.*;
+import org.apache.flink.api.connector.source.SourceReaderContext;
+import org.apache.flink.metrics.groups.SourceReaderMetricGroup;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class DirectCaptureProtocolTest {
-    private static final String EVENTS = """
+    private static final String EVENTS =
+            """
             {"type":"event","batch":1,"destination":"dm.APP.ORDERS","key":null,"value":"{}"}
             {"type":"batch-end","batch":1,"sourcePartition":{"server":"dm"},"sourceOffset":{"scn":9223372036854775808},"schemaHistory":"history-record"}
             """;
@@ -54,8 +54,10 @@ class DirectCaptureProtocolTest {
     }
 
     private static String batch(long id, long scn, boolean withEvent, String history) {
-        String event = withEvent ? "{\"type\":\"event\",\"batch\":" + id
-                + ",\"destination\":\"dm.APP.ORDERS\",\"key\":null,\"value\":\"{}\"}\n" : "";
+        String event = withEvent
+                ? "{\"type\":\"event\",\"batch\":" + id
+                        + ",\"destination\":\"dm.APP.ORDERS\",\"key\":null,\"value\":\"{}\"}\n"
+                : "";
         return event + "{\"type\":\"batch-end\",\"batch\":" + id
                 + ",\"sourcePartition\":{\"server\":\"dm\"},\"sourceOffset\":{\"scn\":" + scn + "}"
                 + (history == null ? "" : ",\"schemaHistory\":\"" + history + "\"") + "}\n";
@@ -72,7 +74,8 @@ class DirectCaptureProtocolTest {
     @Test
     void splitRoundTripsOffsetHistoryAndProjectionTogether() throws IOException {
         var source = new DirectDamengSource(java.util.Map.of("name", "test"), java.util.Map.of(), null);
-        var split = new DirectDamengSource.Split("identity",
+        var split = new DirectDamengSource.Split(
+                "identity",
                 new DirectCaptureProtocol.Position("{\"server\":\"test\"}", "{\"scn\":123}", "schema history\n"),
                 "{\"version\":1}");
         var serializer = source.getSplitSerializer();
@@ -85,11 +88,14 @@ class DirectCaptureProtocolTest {
     @Test
     void legacyPositionedCheckpointRestoresSplitProjectionAndAssignedEnumerator() throws IOException {
         var source = new DirectDamengSource(Map.of("snapshot.mode", "schema_only"), Map.of(), null);
-        var bytes = """
+        var bytes =
+                """
                 {"splitId":"identity","position":{"partitionJson":"{\\"server\\":\\"test\\"}",
                   "offsetJson":"{\\"scn\\":123}","schemaHistory":"schema history"},"projection":"projection state"}
-                """.getBytes(StandardCharsets.UTF_8);
-        var split = new DirectDamengSource.Split("identity",
+                """
+                        .getBytes(StandardCharsets.UTF_8);
+        var split = new DirectDamengSource.Split(
+                "identity",
                 new DirectCaptureProtocol.Position("{\"server\":\"test\"}", "{\"scn\":123}", "schema history"),
                 "projection state");
         assertEquals(split, source.getSplitSerializer().deserialize(2, bytes));
@@ -102,16 +108,21 @@ class DirectCaptureProtocolTest {
     void legacyOffsetlessCheckpointRestoresOnlyForInitialMode() throws IOException {
         var bytes = """
                 {"splitId":"identity","position":null,"projection":null}
-                """.getBytes(StandardCharsets.UTF_8);
+                """
+                .getBytes(StandardCharsets.UTF_8);
         var initial = new DirectDamengSource(Map.of("snapshot.mode", "initial"), Map.of(), null);
         var latest = new DirectDamengSource(Map.of("snapshot.mode", "schema_only"), Map.of(), null);
         var split = new DirectDamengSource.Split("identity", null, null);
         assertEquals(split, initial.getSplitSerializer().deserialize(2, bytes));
-        assertEquals(new DirectDamengSource.Assignment(split),
+        assertEquals(
+                new DirectDamengSource.Assignment(split),
                 initial.getEnumeratorCheckpointSerializer().deserialize(2, bytes));
-        assertTrue(assertThrows(IOException.class, () -> latest.getSplitSerializer().deserialize(2, bytes))
-                .getMessage().contains("no source position"));
-        assertThrows(IOException.class, () -> latest.getEnumeratorCheckpointSerializer().deserialize(2, bytes));
+        assertTrue(assertThrows(
+                        IOException.class, () -> latest.getSplitSerializer().deserialize(2, bytes))
+                .getMessage()
+                .contains("no source position"));
+        assertThrows(IOException.class, () -> latest.getEnumeratorCheckpointSerializer()
+                .deserialize(2, bytes));
     }
 
     @Test
@@ -125,7 +136,8 @@ class DirectCaptureProtocolTest {
         var assignments = latest.getEnumeratorCheckpointSerializer();
         byte[] bytes = assignments.serialize(enumerator.snapshotState(1));
         assertTrue(assertThrows(IOException.class, () -> assignments.deserialize(assignments.getVersion(), bytes))
-                .getMessage().contains("no source position"));
+                .getMessage()
+                .contains("no source position"));
         var initial = new DirectDamengSource(Map.of("snapshot.mode", "initial"), Map.of(), null);
         var initialAssignments = initial.getEnumeratorCheckpointSerializer();
         assertThrows(IOException.class, () -> initialAssignments.deserialize(assignments.getVersion(), bytes));
@@ -134,14 +146,16 @@ class DirectCaptureProtocolTest {
     @Test
     void latestOffsetReaderCheckpointWithoutConnectorPositionCannotRestore() throws Exception {
         var source = new DirectDamengSource(Map.of("snapshot.mode", "schema_only"), Map.of(), null);
-        var metrics = (SourceReaderMetricGroup) Proxy.newProxyInstance(getClass().getClassLoader(),
-                new Class<?>[]{SourceReaderMetricGroup.class}, (proxy, method, args) -> switch (method.getName()) {
+        var metrics = (SourceReaderMetricGroup) Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[] {SourceReaderMetricGroup.class},
+                (proxy, method, args) -> switch (method.getName()) {
                     case "getAllVariables" -> Map.of();
                     case "gauge" -> args[1];
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
-        var context = (SourceReaderContext) Proxy.newProxyInstance(getClass().getClassLoader(),
-                new Class<?>[]{SourceReaderContext.class}, (proxy, method, args) -> {
+        var context = (SourceReaderContext) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[] {SourceReaderContext.class}, (proxy, method, args) -> {
                     if (method.getName().equals("metricGroup")) return metrics;
                     throw new UnsupportedOperationException(method.getName());
                 });
@@ -168,17 +182,24 @@ class DirectCaptureProtocolTest {
 
     @Test
     void rawJsonFramesPreserveExactDecimalsUnicodeAndRejectMissingOrDuplicateFields() throws IOException {
-        String input = """
+        String input =
+                """
                 {"type":"event-json","batch":1,"destination":"kb.public.t","key":{"payload":{"id":1}},"value":{"payload":{"n":1234567890.123456789,"s":"中文"}}}
                 """;
         var p = protocol(input, new StringWriter(), true);
-        var c = assertInstanceOf(DirectCaptureProtocol.Change.class,p.read());
+        var c = assertInstanceOf(DirectCaptureProtocol.Change.class, p.read());
         assertNull(c.value());
-        assertEquals(1,c.keyJson().path("payload").path("id").asInt());
-        assertEquals(new java.math.BigDecimal("1234567890.123456789"),c.valueJson().path("payload").path("n").decimalValue());
-        assertEquals("中文",c.valueJson().path("payload").path("s").asText());
-        assertThrows(IOException.class,()->protocol(input.replace(",\"key\":{\"payload\":{\"id\":1}}",""),new StringWriter(),true).read());
-        assertThrows(IOException.class,()->protocol(input.replace("\"id\":1","\"id\":1,\"id\":2"),new StringWriter(),true).read());
+        assertEquals(1, c.keyJson().path("payload").path("id").asInt());
+        assertEquals(
+                new java.math.BigDecimal("1234567890.123456789"),
+                c.valueJson().path("payload").path("n").decimalValue());
+        assertEquals("中文", c.valueJson().path("payload").path("s").asText());
+        assertThrows(IOException.class, () -> protocol(
+                        input.replace(",\"key\":{\"payload\":{\"id\":1}}", ""), new StringWriter(), true)
+                .read());
+        assertThrows(IOException.class, () -> protocol(
+                        input.replace("\"id\":1", "\"id\":1,\"id\":2"), new StringWriter(), true)
+                .read());
         p.markDelivered(c);
         assertNull(p.snapshot(1));
     }
@@ -194,8 +215,10 @@ class DirectCaptureProtocolTest {
         assertEquals("中😀".repeat(5000), ((DirectCaptureProtocol.Change) wire.frame()).value());
         assertInstanceOf(DirectCaptureProtocol.BatchEnd.class, p.read());
         assertThrows(IOException.class, p::read);
-        assertThrows(IOException.class, () -> protocol(big + "\n", new StringWriter(), false).read(big.length() - 1));
-        assertThrows(IOException.class, () -> protocol(big, new StringWriter(), false).read(big.length()));
+        assertThrows(IOException.class, () -> protocol(big + "\n", new StringWriter(), false)
+                .read(big.length() - 1));
+        assertThrows(IOException.class, () -> protocol(big, new StringWriter(), false)
+                .read(big.length()));
     }
 
     @Test
@@ -223,11 +246,12 @@ class DirectCaptureProtocolTest {
     @Test
     void kingbasePipelinesBatchesAndAcknowledgesOnlyTheCheckpointPrefix() throws IOException {
         var replies = new StringWriter();
-        var p = protocol(batch(1, 10, true, "h") + batch(2, 20, true, null)
-                + batch(3, 30, true, null), replies, true);
-        p.markDelivered(p.read()); p.markDelivered(p.read());
+        var p = protocol(batch(1, 10, true, "h") + batch(2, 20, true, null) + batch(3, 30, true, null), replies, true);
+        p.markDelivered(p.read());
+        p.markDelivered(p.read());
         p.snapshot(7);
-        p.markDelivered(p.read()); p.markDelivered(p.read());
+        p.markDelivered(p.read());
+        p.markDelivered(p.read());
         p.snapshot(8);
         p.markDelivered(p.read()); // batch 3 still open
         p.snapshot(9);
@@ -238,7 +262,8 @@ class DirectCaptureProtocolTest {
         assertEquals("checkpoint 1\ncheckpoint 2\n", replies.toString());
         assertFalse(p.notifyCompleted(8));
         p.markDelivered(p.read());
-        p.snapshot(10); p.snapshot(11);
+        p.snapshot(10);
+        p.snapshot(11);
         assertTrue(p.notifyCompleted(11));
         assertFalse(p.notifyCompleted(10));
         assertEquals("checkpoint 1\ncheckpoint 2\ncheckpoint 3\n", replies.toString());
@@ -247,29 +272,50 @@ class DirectCaptureProtocolTest {
     @Test
     void kingbaseSnapshotBatchesFlowFreelyAndStreamingUsesCumulativeAck() throws IOException {
         var replies = new StringWriter();
-        var p = protocol(snapshotBatch(1, 10, "h1") + snapshotBatch(2, 20, null)
-                + batch(3, 30, true, null) + batch(4, 40, true, null), replies, true);
-        p.markDelivered(p.read()); p.markDelivered(p.read()); p.snapshot(1);
-        p.markDelivered(p.read()); p.markDelivered(p.read()); p.snapshot(2);
-        assertTrue(p.notifyCompleted(2)); assertEquals("", replies.toString());
-        p.markDelivered(p.read()); p.markDelivered(p.read()); p.snapshot(3);
-        p.markDelivered(p.read()); p.markDelivered(p.read()); p.snapshot(4);
+        var p = protocol(
+                snapshotBatch(1, 10, "h1")
+                        + snapshotBatch(2, 20, null)
+                        + batch(3, 30, true, null)
+                        + batch(4, 40, true, null),
+                replies,
+                true);
+        p.markDelivered(p.read());
+        p.markDelivered(p.read());
+        p.snapshot(1);
+        p.markDelivered(p.read());
+        p.markDelivered(p.read());
+        p.snapshot(2);
+        assertTrue(p.notifyCompleted(2));
+        assertEquals("", replies.toString());
+        p.markDelivered(p.read());
+        p.markDelivered(p.read());
+        p.snapshot(3);
+        p.markDelivered(p.read());
+        p.markDelivered(p.read());
+        p.snapshot(4);
         assertTrue(p.notifyCompleted(4));
         assertEquals("checkpoint 4\n", replies.toString());
     }
 
     @Test
-    void producerAckFlagIsAuthoritativeAndLegacyStringDoesNotBypassGate()throws IOException{
-        var replies=new StringWriter();
-        String old=snapshotBatch(1,10,"h").replace("\"snapshot\":true","\"snapshot\":\"true\"");
-        var p=protocol(old,replies,true);
-        p.markDelivered(p.read());p.markDelivered(p.read());p.snapshot(1);
-        assertTrue(p.notifyCompleted(1));assertEquals("checkpoint 1\n",replies.toString());
-        var out=new StringWriter();
-        String explicit=snapshotBatch(1,10,"h").replace("\"snapshot\":true}","\"snapshot\":true},\"requiresCheckpointAck\":true");
-        var q=protocol(explicit,out,true);
-        q.markDelivered(q.read());q.markDelivered(q.read());q.snapshot(1);
-        assertTrue(q.notifyCompleted(1));assertEquals("checkpoint 1\n",out.toString());
+    void producerAckFlagIsAuthoritativeAndLegacyStringDoesNotBypassGate() throws IOException {
+        var replies = new StringWriter();
+        String old = snapshotBatch(1, 10, "h").replace("\"snapshot\":true", "\"snapshot\":\"true\"");
+        var p = protocol(old, replies, true);
+        p.markDelivered(p.read());
+        p.markDelivered(p.read());
+        p.snapshot(1);
+        assertTrue(p.notifyCompleted(1));
+        assertEquals("checkpoint 1\n", replies.toString());
+        var out = new StringWriter();
+        String explicit = snapshotBatch(1, 10, "h")
+                .replace("\"snapshot\":true}", "\"snapshot\":true},\"requiresCheckpointAck\":true");
+        var q = protocol(explicit, out, true);
+        q.markDelivered(q.read());
+        q.markDelivered(q.read());
+        q.snapshot(1);
+        assertTrue(q.notifyCompleted(1));
+        assertEquals("checkpoint 1\n", out.toString());
     }
 
     @Test
@@ -282,7 +328,8 @@ class DirectCaptureProtocolTest {
         protocol.markDelivered(protocol.read());
         assertNull(protocol.snapshot(1));
         protocol.markDelivered(protocol.read());
-        assertEquals(new DirectCaptureProtocol.Position("{\"server\":\"dm\"}", "{\"scn\":10}", "h1"), protocol.snapshot(2));
+        assertEquals(
+                new DirectCaptureProtocol.Position("{\"server\":\"dm\"}", "{\"scn\":10}", "h1"), protocol.snapshot(2));
 
         var skipped = protocol.read();
         assertInstanceOf(DirectCaptureProtocol.BatchEnd.class, skipped);
@@ -313,8 +360,11 @@ class DirectCaptureProtocolTest {
         var old = replayed.read();
         assertThrows(IOException.class, () -> replayed.markDelivered(old));
 
-        var interleaved = protocol(batch(1, 10, true, "h").replace("\n{\"type\":\"batch-end\",\"batch\":1",
-                "\n{\"type\":\"batch-end\",\"batch\":2"), new StringWriter(), false);
+        var interleaved = protocol(
+                batch(1, 10, true, "h")
+                        .replace("\n{\"type\":\"batch-end\",\"batch\":1", "\n{\"type\":\"batch-end\",\"batch\":2"),
+                new StringWriter(),
+                false);
         interleaved.markDelivered(interleaved.read());
         var foreign = interleaved.read();
         assertThrows(IOException.class, () -> interleaved.markDelivered(foreign));
@@ -330,10 +380,13 @@ class DirectCaptureProtocolTest {
     @Test
     void phaseFramesDoNotAdvanceOffsetsOrInterfereWithCheckpointAcknowledgements() throws IOException {
         var replies = new StringWriter();
-        var input = EVENTS.replace("{\"type\":\"batch-end\"", """
+        var input = EVENTS.replace(
+                "{\"type\":\"batch-end\"",
+                """
                 {"type":"phase","phase":"STREAMING"}
                 {"type":"batch-end"
-                """.stripTrailing());
+                """
+                        .stripTrailing());
         var protocol = protocol(input, replies, true);
         protocol.markDelivered(protocol.read());
         var phase = assertInstanceOf(DirectCaptureProtocol.Phase.class, protocol.read());
@@ -357,7 +410,9 @@ class DirectCaptureProtocolTest {
             oldReader.checkpoint(5);
             newReader.started();
             oldReader.closed();
-            assertEquals(CaptureProgress.Phase.CONNECTING, CaptureProgress.forJob("job").phase());
+            assertEquals(
+                    CaptureProgress.Phase.CONNECTING,
+                    CaptureProgress.forJob("job").phase());
             assertNull(CaptureProgress.forJob("job").lastCheckpointId());
         } finally {
             oldReader.closed();
@@ -380,14 +435,16 @@ class DirectCaptureProtocolTest {
 
     @Test
     void removesOnlyStaleScratchDirectoriesOfDeadOwners(@TempDir Path root) throws IOException {
-        var old = FileTime.from(Instant.now().minus(DirectDamengSource.STALE_SCRATCH_AGE).minusSeconds(60));
+        var old = FileTime.from(
+                Instant.now().minus(DirectDamengSource.STALE_SCRATCH_AGE).minusSeconds(60));
         Path legacy = Files.createDirectory(root.resolve("dm8-capture-123456789"));
         Files.writeString(legacy.resolve("connector.properties"), "database.password=secret");
         Files.setLastModifiedTime(legacy, old);
         long deadPid = ProcessHandle.current().pid() + 1_000_000_000L;
         Path dead = Files.createDirectory(root.resolve("dm8-capture-" + deadPid + "-42"));
         Files.setLastModifiedTime(dead, old);
-        Path live = Files.createDirectory(root.resolve("dm8-capture-" + ProcessHandle.current().pid() + "-42"));
+        Path live = Files.createDirectory(
+                root.resolve("dm8-capture-" + ProcessHandle.current().pid() + "-42"));
         Files.setLastModifiedTime(live, old);
         Path recent = Files.createDirectory(root.resolve("dm8-capture-987654321"));
         Path unrelated = Files.createDirectory(root.resolve("other-dir"));

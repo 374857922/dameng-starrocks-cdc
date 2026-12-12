@@ -2,11 +2,6 @@ package com.dm8.cdc.worker;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import org.apache.kafka.connect.data.Struct;
-import org.apache.kafka.connect.source.SourceRecord;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DriverManager;
@@ -17,6 +12,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.source.SourceRecord;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Resolves DM LogMiner placeholders without changing instance-wide settings.
@@ -32,13 +31,20 @@ final class DamengLobLookup implements AutoCloseable {
     /** Debezium's placeholder for an unchanged LOB column omitted from LogMiner (non-LOB-only UPDATE). */
     private static final String UNAVAILABLE = "__debezium_unavailable_value";
     /** The same placeholder on a binary column, as encoded by the JSON converter. */
-    private static final String UNAVAILABLE_BYTES = java.util.Base64.getEncoder()
-            .encodeToString(UNAVAILABLE.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-    private static final java.util.Set<String> MARKERS = java.util.Set.of("OUT_CLOB", "OUT_BLOB", UNAVAILABLE, UNAVAILABLE_BYTES);
-    enum Policy { STRICT, SCN_LOOKUP, LATEST_LOOKUP }
+    private static final String UNAVAILABLE_BYTES =
+            java.util.Base64.getEncoder().encodeToString(UNAVAILABLE.getBytes(java.nio.charset.StandardCharsets.UTF_8));
 
-    private final Policy policy = policy(System.getenv("CDC_DM_DEBEZIUM_LOB_POLICY"),
-            System.getenv("CDC_DM_DEBEZIUM_LOB_LOOKUP"));
+    private static final java.util.Set<String> MARKERS =
+            java.util.Set.of("OUT_CLOB", "OUT_BLOB", UNAVAILABLE, UNAVAILABLE_BYTES);
+
+    enum Policy {
+        STRICT,
+        SCN_LOOKUP,
+        LATEST_LOOKUP
+    }
+
+    private final Policy policy =
+            policy(System.getenv("CDC_DM_DEBEZIUM_LOB_POLICY"), System.getenv("CDC_DM_DEBEZIUM_LOB_LOOKUP"));
 
     static Policy policy(String configured, String legacy) {
         if (configured == null || configured.isBlank()) {
@@ -47,7 +53,8 @@ final class DamengLobLookup implements AutoCloseable {
         try {
             return Policy.valueOf(configured.trim().toUpperCase(java.util.Locale.ROOT));
         } catch (IllegalArgumentException e) {
-            throw new IllegalArgumentException("CDC_DM_DEBEZIUM_LOB_POLICY must be STRICT, SCN_LOOKUP or LATEST_LOOKUP");
+            throw new IllegalArgumentException(
+                    "CDC_DM_DEBEZIUM_LOB_POLICY must be STRICT, SCN_LOOKUP or LATEST_LOOKUP");
         }
     }
 
@@ -70,8 +77,7 @@ final class DamengLobLookup implements AutoCloseable {
         }
     }
 
-    static String lookupSql(String owner, String table, List<String> keys, List<String> columns,
-                            String commitScn) {
+    static String lookupSql(String owner, String table, List<String> keys, List<String> columns, String commitScn) {
         // The SCN literal is canonicalized as a positive signed long, never arbitrary SQL.
         String flashback = "";
         if (commitScn != null) {
@@ -81,10 +87,13 @@ final class DamengLobLookup implements AutoCloseable {
             }
             flashback = " AS OF SCN " + scn;
         }
-        String selection = String.join(", ", columns.stream().map(DamengLobLookup::quote).toList());
-        String predicate = String.join(" AND ", keys.stream().map(key -> quote(key) + " = ?").toList());
+        String selection =
+                String.join(", ", columns.stream().map(DamengLobLookup::quote).toList());
+        String predicate = String.join(
+                " AND ", keys.stream().map(key -> quote(key) + " = ?").toList());
         return "SELECT " + selection + " FROM " + quote(owner) + "." + quote(table) + flashback + " WHERE " + predicate;
     }
+
     private final Properties properties;
     private final ObjectMapper json;
     private Connection connection;
@@ -111,14 +120,17 @@ final class DamengLobLookup implements AutoCloseable {
         if (owner.isBlank() || table.isBlank()) throw new IOException("Missing DM8 LOB source table");
         try {
             if (connection == null) {
-                connection = DriverManager.getConnection(properties.getProperty("database.url"),
-                        properties.getProperty("database.user"), properties.getProperty("database.password"));
+                connection = DriverManager.getConnection(
+                        properties.getProperty("database.url"),
+                        properties.getProperty("database.user"),
+                        properties.getProperty("database.password"));
             }
             // Identify types before treating a marker-like VARCHAR literal as unavailable.
             Map<String, Integer> types = new HashMap<>();
             try (var columns = connection.getMetaData().getColumns(null, owner, table, null)) {
                 while (columns.next()) {
-                    if (owner.equals(columns.getString("TABLE_SCHEM")) && table.equals(columns.getString("TABLE_NAME"))) {
+                    if (owner.equals(columns.getString("TABLE_SCHEM"))
+                            && table.equals(columns.getString("TABLE_NAME"))) {
                         types.put(columns.getString("COLUMN_NAME"), columns.getInt("DATA_TYPE"));
                     }
                 }
@@ -140,7 +152,8 @@ final class DamengLobLookup implements AutoCloseable {
             if (keys.stream().anyMatch(column -> before.containsKey(column) || after.containsKey(column))) {
                 throw new IOException("DM8 LOB recovery does not support a placeholder in a primary key");
             }
-            if (after.values().stream().anyMatch(marker -> "OUT_BLOB".equals(marker) || UNAVAILABLE_BYTES.equals(marker))) {
+            if (after.values().stream()
+                    .anyMatch(marker -> "OUT_BLOB".equals(marker) || UNAVAILABLE_BYTES.equals(marker))) {
                 throw new IOException("DM8 binary LOB recovery is unsupported");
             }
             if (!after.isEmpty()) {
@@ -149,15 +162,22 @@ final class DamengLobLookup implements AutoCloseable {
                 String scn = policy == Policy.SCN_LOOKUP ? commitScn(source) : null;
                 if (!readAfter(owner, table, keys, row, afterImage, new ArrayList<>(after.keySet()), scn)) {
                     if (policy == Policy.SCN_LOOKUP) {
-                        throw new IOException("DM8 LOB flashback row not visible at commit SCN; refusing to advance offset");
+                        throw new IOException(
+                                "DM8 LOB flashback row not visible at commit SCN; refusing to advance offset");
                     }
                     if ("c".equals(operation)) {
-                        LOG.warn("DM8 LOB lookup found no row for {}.{} key {}; skipping the insert, a later delete removes it",
-                                owner, table, key);
+                        LOG.warn(
+                                "DM8 LOB lookup found no row for {}.{} key {}; skipping the insert, a later delete removes it",
+                                owner,
+                                table,
+                                key);
                         return null;
                     }
-                    LOG.warn("DM8 LOB lookup found no row for {}.{} key {}; applying the update as a delete of its before image",
-                            owner, table, key);
+                    LOG.warn(
+                            "DM8 LOB lookup found no row for {}.{} key {}; applying the update as a delete of its before image",
+                            owner,
+                            table,
+                            key);
                     if (!(payload.get("before") instanceof ObjectNode)) {
                         // No before image: the key from the after image is the best identity available.
                         ObjectNode keyOnly = payload.putObject("before");
@@ -174,14 +194,21 @@ final class DamengLobLookup implements AutoCloseable {
             return json.writeValueAsString(envelope);
         } catch (SQLException e) {
             // Avoid including driver messages that can contain SQL values or connection details.
-            throw new IOException("DM8 LOB lookup failed for " + owner + "." + table
-                    + " (SQLState " + e.getSQLState() + ", error " + e.getErrorCode() + ")");
+            throw new IOException("DM8 LOB lookup failed for " + owner + "." + table + " (SQLState " + e.getSQLState()
+                    + ", error " + e.getErrorCode() + ")");
         }
     }
 
     /** Fills the after image from the requested view; false when the row is not visible. */
-    private boolean readAfter(String owner, String table, List<String> keys, Struct row,
-                              ObjectNode after, List<String> columns, String scn) throws IOException, SQLException {
+    private boolean readAfter(
+            String owner,
+            String table,
+            List<String> keys,
+            Struct row,
+            ObjectNode after,
+            List<String> columns,
+            String scn)
+            throws IOException, SQLException {
         String sql = lookupSql(owner, table, keys, columns, scn);
         try (var statement = connection.prepareStatement(sql)) {
             statement.setQueryTimeout(30);
@@ -204,7 +231,8 @@ final class DamengLobLookup implements AutoCloseable {
                         int count;
                         while ((count = reader.read(buffer)) != -1) {
                             remaining -= count;
-                            if (remaining < 0) throw new IOException("DM8 LOB lookup exceeded the per-event character limit");
+                            if (remaining < 0)
+                                throw new IOException("DM8 LOB lookup exceeded the per-event character limit");
                             text.append(buffer, 0, count);
                         }
                         after.put(columns.get(i), text.toString());
@@ -228,7 +256,8 @@ final class DamengLobLookup implements AutoCloseable {
     }
 
     private static boolean isLob(int type, String marker) {
-        boolean text = type == Types.CLOB || type == Types.NCLOB || type == Types.LONGVARCHAR || type == Types.LONGNVARCHAR;
+        boolean text =
+                type == Types.CLOB || type == Types.NCLOB || type == Types.LONGVARCHAR || type == Types.LONGNVARCHAR;
         boolean binary = type == Types.BLOB || type == Types.LONGVARBINARY;
         return "OUT_CLOB".equals(marker) || UNAVAILABLE.equals(marker) ? text : binary;
     }

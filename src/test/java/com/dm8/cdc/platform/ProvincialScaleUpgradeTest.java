@@ -1,5 +1,11 @@
 package com.dm8.cdc.platform;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import com.dm8.cdc.connector.config.DamengSourceConfig;
 import com.dm8.cdc.connector.source.DamengSplit;
 import com.dm8.cdc.connector.source.DamengSplitSerializer;
@@ -7,6 +13,14 @@ import com.dm8.cdc.platform.model.PlatformModels;
 import com.dm8.cdc.platform.service.DiagnosticService;
 import com.dm8.cdc.platform.service.PipelineYamlBuilder;
 import com.dm8.cdc.sink.jdbc.JdbcDialect;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import org.apache.flink.cdc.cli.parser.YamlPipelineDefinitionParser;
 import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.schema.Schema;
@@ -16,21 +30,6 @@ import org.apache.flink.cdc.composer.definition.TransformDef;
 import org.apache.flink.core.fs.Path;
 import org.junit.jupiter.api.Test;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Set;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 /** 省级大规模（13 地市 × 100 表 × 百万级大表）升级特性的单元测试。 */
 class ProvincialScaleUpgradeTest {
 
@@ -38,8 +37,8 @@ class ProvincialScaleUpgradeTest {
     void testDamengSplitSerializerV2RoundTripAndV1Compat() throws Exception {
         DamengSplitSerializer ser = new DamengSplitSerializer();
         Set<String> completed = new LinkedHashSet<>(List.of("CDC_USER.T1", "CDC_USER.T2"));
-        DamengSplit original = new DamengSplit(
-                "dm8-split-0", false, 1435000L, completed, "CDC_USER.BIG_ORDER", "950000");
+        DamengSplit original =
+                new DamengSplit("dm8-split-0", false, 1435000L, completed, "CDC_USER.BIG_ORDER", "950000");
 
         byte[] bytes = ser.serialize(original);
         DamengSplit restored = ser.deserialize(ser.getVersion(), bytes);
@@ -151,9 +150,7 @@ class ProvincialScaleUpgradeTest {
         task.cityTagColumn = "CITY_CODE; DROP TABLE X";
         task.cityTagValue = "440100";
 
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> PipelineYamlBuilder.buildYaml(src, sink, task, true));
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(src, sink, task, true));
     }
 
     @Test
@@ -172,15 +169,39 @@ class ProvincialScaleUpgradeTest {
         assertTrue(DiagnosticService.buildJdbcUrl(pg).contains("reWriteBatchedInserts=true"));
 
         DamengSourceConfig exactCfg = new DamengSourceConfig(
-                "127.0.0.1", 5236, "u", "p", "DAMENG",
-                List.of("CDC_USER.T1", "CDC_USER.T2"), List.of(),
-                DamengSourceConfig.StartupMode.INITIAL, -1L, 1000L, 50000L, 2048, 100000, true, "Asia/Shanghai");
+                "127.0.0.1",
+                5236,
+                "u",
+                "p",
+                "DAMENG",
+                List.of("CDC_USER.T1", "CDC_USER.T2"),
+                List.of(),
+                DamengSourceConfig.StartupMode.INITIAL,
+                -1L,
+                1000L,
+                50000L,
+                2048,
+                100000,
+                true,
+                "Asia/Shanghai");
         assertTrue(exactCfg.hasOnlyExactTablePatterns());
 
         DamengSourceConfig regexCfg = new DamengSourceConfig(
-                "127.0.0.1", 5236, "u", "p", "DAMENG",
-                List.of("CDC_USER\\..*"), List.of(),
-                DamengSourceConfig.StartupMode.INITIAL, -1L, 1000L, 50000L, 2048, 100000, true, "Asia/Shanghai");
+                "127.0.0.1",
+                5236,
+                "u",
+                "p",
+                "DAMENG",
+                List.of("CDC_USER\\..*"),
+                List.of(),
+                DamengSourceConfig.StartupMode.INITIAL,
+                -1L,
+                1000L,
+                50000L,
+                2048,
+                100000,
+                true,
+                "Asia/Shanghai");
         assertFalse(regexCfg.hasOnlyExactTablePatterns());
 
         // 验证无界 STRING 列（来自 Flink CDC transform 常量注入）在联合主键中映射为可索引的 VARCHAR(255)/NVARCHAR(255)
@@ -193,7 +214,8 @@ class ProvincialScaleUpgradeTest {
         String dmBody = ((JdbcDialect.AbstractDialect) JdbcDialect.of("dameng")).buildCreateTableBody(compositeSchema);
         assertTrue(dmBody.contains("\"CITY_CODE\" VARCHAR(255) NOT NULL"), dmBody);
         assertTrue(dmBody.contains("\"REMARK\" TEXT"), dmBody);
-        String mssqlBody = ((JdbcDialect.AbstractDialect) JdbcDialect.of("sqlserver")).buildCreateTableBody(compositeSchema);
+        String mssqlBody =
+                ((JdbcDialect.AbstractDialect) JdbcDialect.of("sqlserver")).buildCreateTableBody(compositeSchema);
         assertTrue(mssqlBody.contains("[CITY_CODE] NVARCHAR(255) NOT NULL"), mssqlBody);
 
         // 验证省厅达梦防打爆护航参数（限速休眠、批量大小、关闭自动建表、拦截 DROP COLUMN）正确生成至 YAML

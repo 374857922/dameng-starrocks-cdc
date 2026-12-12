@@ -1,0 +1,38 @@
+# DataSyncPilot 多控制器主备高可用 Nginx 转发配置示例（政务内网）
+# 备节点在写接口与 /api/ready 上返回 HTTP 503，Nginx 自动将请求切换到当前 LEADER 节点。
+
+upstream dsp_controllers {
+    server controller-a:18080 max_fails=2 fail_timeout=5s;
+    server controller-b:18080 max_fails=2 fail_timeout=5s;
+}
+
+server {
+    listen 8080;
+    server_name _;
+
+    client_max_body_size 16m;
+
+    # 内网健康与主备就绪探针（可供 Keepalived / SLB 探测）
+    location = /api/ready {
+        proxy_pass http://dsp_controllers;
+        proxy_next_upstream error timeout http_503;
+        proxy_next_upstream_tries 2;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 5s;
+    }
+
+    location / {
+        proxy_pass http://dsp_controllers;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # 备节点返回 503 时自动重试到主节点（涵盖 POST/PUT/DELETE）
+        proxy_next_upstream error timeout http_503 non_idempotent;
+        proxy_next_upstream_tries 2;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 120s;
+    }
+}

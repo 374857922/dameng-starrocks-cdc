@@ -1,11 +1,10 @@
 package com.dm8.cdc.connector.source;
 
-import org.apache.flink.api.connector.source.SourceSplit;
-
 import java.io.Serializable;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import org.apache.flink.api.connector.source.SourceSplit;
 
 /**
  * 达梦 8 FLIP-27 分片状态对象，支持全量快照「表级 + 大表主键分片级」Checkpoint 断点续传及增量 SCN 位点恢复。
@@ -81,9 +80,7 @@ public class DamengSplit implements SourceSplit, Serializable {
                 + lastCommittedScn
                 + ", completedTables="
                 + completedSnapshotTables.size()
-                + (inProgressTable != null
-                        ? ", inProgress=" + inProgressTable + "@" + lastChunkPkValue
-                        : "")
+                + (inProgressTable != null ? ", inProgress=" + inProgressTable + "@" + lastChunkPkValue : "")
                 + '}';
     }
 }

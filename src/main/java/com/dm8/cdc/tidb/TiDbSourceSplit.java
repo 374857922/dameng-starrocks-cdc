@@ -1,8 +1,5 @@
 package com.dm8.cdc.tidb;
 
-import org.apache.flink.api.connector.source.SourceSplit;
-import org.apache.flink.core.io.SimpleVersionedSerializer;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -12,6 +9,8 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Objects;
+import org.apache.flink.api.connector.source.SourceSplit;
+import org.apache.flink.core.io.SimpleVersionedSerializer;
 
 /** State of the single Kafka partition, bound to the immutable handoff identity. */
 record TiDbSourceSplit(String handoffId, TiDbReadProgress.Snapshot progress) implements SourceSplit {

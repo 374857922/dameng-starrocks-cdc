@@ -3,7 +3,6 @@ package com.dm8.cdc.tidb;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
@@ -16,7 +15,8 @@ import java.util.Map;
 /** Decodes an entire Kafka record before making any of its events available to callers. */
 public final class TiCdcOpenProtocol {
     private static final ObjectMapper JSON = new ObjectMapper()
-            .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
+            .enable(
+                    DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS,
                     DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
                     DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
 
@@ -26,12 +26,25 @@ public final class TiCdcOpenProtocol {
         BigInteger tso();
     }
 
-    public enum Operation { INSERT, UPDATE, DELETE }
+    public enum Operation {
+        INSERT,
+        UPDATE,
+        DELETE
+    }
 
     public record Column(int type, boolean handle, BigInteger flags, JsonNode value) {}
-    public record Row(BigInteger tso, String schema, String table, Operation operation,
-                      Map<String, Column> before, Map<String, Column> after) implements Event {}
+
+    public record Row(
+            BigInteger tso,
+            String schema,
+            String table,
+            Operation operation,
+            Map<String, Column> before,
+            Map<String, Column> after)
+            implements Event {}
+
     public record Ddl(BigInteger tso, String schema, String table, String statement) implements Event {}
+
     public record Resolved(BigInteger tso) implements Event {}
 
     public static List<Event> decode(byte[] key, byte[] value) throws IOException {
@@ -47,7 +60,8 @@ public final class TiCdcOpenProtocol {
         while (keys.hasRemaining()) {
             JsonNode header = object(frame(keys), "event key");
             JsonNode tsoNode = header.path("ts");
-            if (!tsoNode.isIntegralNumber() || tsoNode.bigIntegerValue().signum() <= 0
+            if (!tsoNode.isIntegralNumber()
+                    || tsoNode.bigIntegerValue().signum() <= 0
                     || tsoNode.bigIntegerValue().bitLength() > 64) {
                 throw invalid("invalid transaction timestamp");
             }
@@ -78,8 +92,13 @@ public final class TiCdcOpenProtocol {
             return new Row(tso, schema, table, Operation.DELETE, columns(payload.get("d")), Map.of());
         }
         if (!deleted && current) {
-            return new Row(tso, schema, table, previous ? Operation.UPDATE : Operation.INSERT,
-                    previous ? columns(payload.get("p")) : Map.of(), columns(payload.get("u")));
+            return new Row(
+                    tso,
+                    schema,
+                    table,
+                    previous ? Operation.UPDATE : Operation.INSERT,
+                    previous ? columns(payload.get("p")) : Map.of(),
+                    columns(payload.get("u")));
         }
         throw invalid("unsupported row image");
     }
@@ -93,13 +112,22 @@ public final class TiCdcOpenProtocol {
             var column = field.getValue();
             var handle = column.path("h");
             var flags = column.path("f");
-            if (!column.isObject() || !column.has("v") || (!handle.isMissingNode() && !handle.isBoolean())
-                    || (!flags.isMissingNode() && (!flags.isIntegralNumber() || flags.bigIntegerValue().signum() < 0
-                    || flags.bigIntegerValue().bitLength() > 64))) {
+            if (!column.isObject()
+                    || !column.has("v")
+                    || (!handle.isMissingNode() && !handle.isBoolean())
+                    || (!flags.isMissingNode()
+                            && (!flags.isIntegralNumber()
+                                    || flags.bigIntegerValue().signum() < 0
+                                    || flags.bigIntegerValue().bitLength() > 64))) {
                 throw invalid("invalid column metadata");
             }
-            columns.put(field.getKey(), new Column(integer(column, "t"), handle.asBoolean(),
-                    flags.isMissingNode() ? BigInteger.ZERO : flags.bigIntegerValue(), column.get("v")));
+            columns.put(
+                    field.getKey(),
+                    new Column(
+                            integer(column, "t"),
+                            handle.asBoolean(),
+                            flags.isMissingNode() ? BigInteger.ZERO : flags.bigIntegerValue(),
+                            column.get("v")));
         }
         return Collections.unmodifiableMap(columns);
     }

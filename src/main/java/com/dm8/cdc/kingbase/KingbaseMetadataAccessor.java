@@ -2,12 +2,6 @@ package com.dm8.cdc.kingbase;
 
 import com.dm8.cdc.connector.config.DamengSourceConfig;
 import com.dm8.cdc.connector.schema.DamengTypeMapper;
-import org.apache.flink.cdc.common.configuration.ConfigOption;
-import org.apache.flink.cdc.common.configuration.Configuration;
-import org.apache.flink.cdc.common.event.TableId;
-import org.apache.flink.cdc.common.schema.Schema;
-import org.apache.flink.cdc.common.source.MetadataAccessor;
-
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.PreparedStatement;
@@ -19,6 +13,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
+import org.apache.flink.cdc.common.configuration.ConfigOption;
+import org.apache.flink.cdc.common.configuration.Configuration;
+import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.source.MetadataAccessor;
 
 /**
  * 人大金仓 KingbaseES (V8/V9) 表清单与表结构读取，供 {@code kingbase-debezium} 数据源使用。
@@ -34,27 +33,38 @@ public final class KingbaseMetadataAccessor implements MetadataAccessor {
 
     public KingbaseMetadataAccessor(Configuration config) {
         this.databaseName = config.get(KingbaseDataSourceOptions.DATABASE_NAME);
-        this.jdbcUrl = String.format("jdbc:kingbase8://%s:%d/%s",
-                config.get(KingbaseDataSourceOptions.HOSTNAME), config.get(KingbaseDataSourceOptions.PORT),
+        this.jdbcUrl = String.format(
+                "jdbc:kingbase8://%s:%d/%s",
+                config.get(KingbaseDataSourceOptions.HOSTNAME),
+                config.get(KingbaseDataSourceOptions.PORT),
                 databaseName);
         this.username = config.get(KingbaseDataSourceOptions.USERNAME);
         this.password = config.get(KingbaseDataSourceOptions.PASSWORD);
         this.includes = compileAll(DamengSourceConfig.splitPatterns(config.get(KingbaseDataSourceOptions.TABLES)));
-        this.excludes = compileAll(DamengSourceConfig.splitPatterns(
-                config.get(KingbaseDataSourceOptions.TABLES_EXCLUDE)));
+        this.excludes =
+                compileAll(DamengSourceConfig.splitPatterns(config.get(KingbaseDataSourceOptions.TABLES_EXCLUDE)));
     }
 
     public static Set<ConfigOption<?>> requiredOptions() {
-        return Set.of(KingbaseDataSourceOptions.HOSTNAME, KingbaseDataSourceOptions.USERNAME,
-                KingbaseDataSourceOptions.PASSWORD, KingbaseDataSourceOptions.TABLES);
+        return Set.of(
+                KingbaseDataSourceOptions.HOSTNAME,
+                KingbaseDataSourceOptions.USERNAME,
+                KingbaseDataSourceOptions.PASSWORD,
+                KingbaseDataSourceOptions.TABLES);
     }
 
     public static Set<ConfigOption<?>> optionalOptions() {
-        return Set.of(KingbaseDataSourceOptions.PORT, KingbaseDataSourceOptions.DATABASE_NAME,
-                KingbaseDataSourceOptions.TABLES_EXCLUDE, KingbaseDataSourceOptions.SLOT_NAME,
-                KingbaseDataSourceOptions.DECODING_PLUGIN_NAME, KingbaseDataSourceOptions.SCAN_STARTUP_MODE,
-                KingbaseDataSourceOptions.POLL_INTERVAL_MS, KingbaseDataSourceOptions.SNAPSHOT_FETCH_SIZE,
-                KingbaseDataSourceOptions.SCHEMA_CHANGE_ENABLED, KingbaseDataSourceOptions.SERVER_TIME_ZONE);
+        return Set.of(
+                KingbaseDataSourceOptions.PORT,
+                KingbaseDataSourceOptions.DATABASE_NAME,
+                KingbaseDataSourceOptions.TABLES_EXCLUDE,
+                KingbaseDataSourceOptions.SLOT_NAME,
+                KingbaseDataSourceOptions.DECODING_PLUGIN_NAME,
+                KingbaseDataSourceOptions.SCAN_STARTUP_MODE,
+                KingbaseDataSourceOptions.POLL_INTERVAL_MS,
+                KingbaseDataSourceOptions.SNAPSHOT_FETCH_SIZE,
+                KingbaseDataSourceOptions.SCHEMA_CHANGE_ENABLED,
+                KingbaseDataSourceOptions.SERVER_TIME_ZONE);
     }
 
     @Override
@@ -72,7 +82,9 @@ public final class KingbaseMetadataAccessor implements MetadataAccessor {
         try (Connection conn = openConnection()) {
             List<TableId> all = listMatchedTables(conn);
             if (schemaName == null || schemaName.isBlank()) return all;
-            return all.stream().filter(t -> schemaName.equals(t.getSchemaName())).toList();
+            return all.stream()
+                    .filter(t -> schemaName.equals(t.getSchemaName()))
+                    .toList();
         } catch (SQLException e) {
             throw new RuntimeException("Failed to list KingbaseES tables", e);
         }
@@ -120,9 +132,12 @@ public final class KingbaseMetadataAccessor implements MetadataAccessor {
         String full = schema + "." + table;
         String fullWithDb = databaseName + "." + schema + "." + table;
         boolean included = includes.stream()
-                .anyMatch(p -> p.matcher(full).matches() || p.matcher(fullWithDb).matches());
-        return included && excludes.stream()
-                .noneMatch(p -> p.matcher(full).matches() || p.matcher(fullWithDb).matches());
+                .anyMatch(
+                        p -> p.matcher(full).matches() || p.matcher(fullWithDb).matches());
+        return included
+                && excludes.stream()
+                        .noneMatch(p -> p.matcher(full).matches()
+                                || p.matcher(fullWithDb).matches());
     }
 
     private static List<Pattern> compileAll(List<String> rawList) {
@@ -155,17 +170,17 @@ public final class KingbaseMetadataAccessor implements MetadataAccessor {
             ps.setString(1, schemaName);
             ps.setString(2, tableName);
             try (ResultSet rs = ps.executeQuery()) {
-                while (rs.next())
-                    pks.add(rs.getString(1));
+                while (rs.next()) pks.add(rs.getString(1));
             }
         }
         Set<String> pkSet = new HashSet<>(pks);
 
         Schema.Builder builder = Schema.newBuilder();
-        String colSql = "SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable "
-                + "FROM information_schema.columns "
-                + "WHERE table_schema = ? AND table_name = ? "
-                + "ORDER BY ordinal_position";
+        String colSql =
+                "SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable "
+                        + "FROM information_schema.columns "
+                        + "WHERE table_schema = ? AND table_name = ? "
+                        + "ORDER BY ordinal_position";
         try (PreparedStatement ps = conn.prepareStatement(colSql)) {
             ps.setString(1, schemaName);
             ps.setString(2, tableName);
@@ -177,7 +192,8 @@ public final class KingbaseMetadataAccessor implements MetadataAccessor {
                     Integer prec = getNullableInt(rs, "numeric_precision");
                     Integer scale = getNullableInt(rs, "numeric_scale");
                     boolean nullable = !"NO".equalsIgnoreCase(rs.getString("is_nullable")) && !pkSet.contains(colName);
-                    builder.physicalColumn(colName, DamengTypeMapper.toFlinkDataType(rawType, len, prec, scale, nullable));
+                    builder.physicalColumn(
+                            colName, DamengTypeMapper.toFlinkDataType(rawType, len, prec, scale, nullable));
                 }
             }
         }
@@ -188,25 +204,16 @@ public final class KingbaseMetadataAccessor implements MetadataAccessor {
     }
 
     private static String mapKingbaseTypeName(String pgType) {
-        if (pgType == null)
-            return "VARCHAR";
+        if (pgType == null) return "VARCHAR";
         String lower = pgType.toLowerCase();
-        if (lower.contains("character varying") || lower.equals("varchar"))
-            return "VARCHAR";
-        if (lower.equals("character") || lower.equals("bpchar"))
-            return "CHAR";
-        if (lower.startsWith("timestamp"))
-            return "TIMESTAMP";
-        if (lower.startsWith("time"))
-            return "TIME";
-        if (lower.equals("bytea"))
-            return "VARBINARY";
-        if (lower.equals("double precision"))
-            return "DOUBLE";
-        if (lower.equals("real"))
-            return "FLOAT";
-        if (lower.equals("numeric"))
-            return "DECIMAL";
+        if (lower.contains("character varying") || lower.equals("varchar")) return "VARCHAR";
+        if (lower.equals("character") || lower.equals("bpchar")) return "CHAR";
+        if (lower.startsWith("timestamp")) return "TIMESTAMP";
+        if (lower.startsWith("time")) return "TIME";
+        if (lower.equals("bytea")) return "VARBINARY";
+        if (lower.equals("double precision")) return "DOUBLE";
+        if (lower.equals("real")) return "FLOAT";
+        if (lower.equals("numeric")) return "DECIMAL";
         return pgType.toUpperCase();
     }
 

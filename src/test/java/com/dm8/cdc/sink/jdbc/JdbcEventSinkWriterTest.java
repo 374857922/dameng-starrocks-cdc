@@ -1,19 +1,6 @@
 package com.dm8.cdc.sink.jdbc;
 
-import org.apache.flink.cdc.common.data.RecordData;
-import org.apache.flink.cdc.common.data.binary.BinaryStringData;
-import org.apache.flink.cdc.common.event.CreateTableEvent;
-import org.apache.flink.cdc.common.event.DataChangeEvent;
-import org.apache.flink.cdc.common.event.DropColumnEvent;
-import org.apache.flink.cdc.common.event.TableId;
-import org.apache.flink.cdc.common.exceptions.SchemaEvolveException;
-import org.apache.flink.cdc.common.schema.Schema;
-import org.apache.flink.cdc.common.types.DataType;
-import org.apache.flink.cdc.common.types.DataTypes;
-import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
-import org.junit.jupiter.api.AfterEach;
-import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
 
 import java.lang.reflect.Proxy;
 import java.sql.Connection;
@@ -32,8 +19,20 @@ import java.util.List;
 import java.util.Properties;
 import java.util.TreeMap;
 import java.util.logging.Logger;
-
-import static org.junit.jupiter.api.Assertions.*;
+import org.apache.flink.cdc.common.data.RecordData;
+import org.apache.flink.cdc.common.data.binary.BinaryStringData;
+import org.apache.flink.cdc.common.event.CreateTableEvent;
+import org.apache.flink.cdc.common.event.DataChangeEvent;
+import org.apache.flink.cdc.common.event.DropColumnEvent;
+import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.exceptions.SchemaEvolveException;
+import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.types.DataType;
+import org.apache.flink.cdc.common.types.DataTypes;
+import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 
 /** Drives the writer against a recording JDBC driver: every executed statement is logged with its parameters. */
 class JdbcEventSinkWriterTest {
@@ -60,30 +59,36 @@ class JdbcEventSinkWriterTest {
                 .physicalColumn("id", DataTypes.INT())
                 .physicalColumn("name", DataTypes.STRING())
                 .build();
-        try (var writer = new JdbcEventSinkWriter(new JdbcSinkConfig(
-                "mysql", URL, "u", "p", 100, 60_000L, false, false, false, true))) {
+        try (var writer = new JdbcEventSinkWriter(
+                new JdbcSinkConfig("mysql", URL, "u", "p", 100, 60_000L, false, false, false, true))) {
             writer.write(new CreateTableEvent(TABLE, schema), null);
             writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "a")), null);
             writer.write(DataChangeEvent.updateEvent(TABLE, row(schema, 1, "a"), row(schema, 1, "b")), null);
             writer.write(DataChangeEvent.updateEvent(TABLE, row(schema, 2, null), row(schema, 2, "c")), null);
             writer.flush(false);
         }
-        assertEquals(List.of(
-                "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [1, a]",
-                "DELETE FROM `ods`.`t` WHERE `id` = ? AND `name` = ? [1, a]",
-                "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [1, b]",
-                "DELETE FROM `ods`.`t` WHERE `id` = ? AND `name` IS NULL [2]",
-                "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [2, c]",
-                "COMMIT"), executed);
+        assertEquals(
+                List.of(
+                        "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [1, a]",
+                        "DELETE FROM `ods`.`t` WHERE `id` = ? AND `name` = ? [1, a]",
+                        "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [1, b]",
+                        "DELETE FROM `ods`.`t` WHERE `id` = ? AND `name` IS NULL [2]",
+                        "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) [2, c]",
+                        "COMMIT"),
+                executed);
     }
 
     @Test
-    void deadLetterStopsLaterEventsAndCloseDoesNotRetry(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
-        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT().notNull())
-                .physicalColumn("name", DataTypes.STRING()).primaryKey("id").build();
+    void deadLetterStopsLaterEventsAndCloseDoesNotRetry(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir)
+            throws Exception {
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING())
+                .primaryKey("id")
+                .build();
         driver.rejectBad = true;
-        try (var writer = new JdbcEventSinkWriter(new JdbcSinkConfig(
-                "mysql", URL, "u", "p", 100, 60_000L, false, false, true), null, dir)) {
+        try (var writer = new JdbcEventSinkWriter(
+                new JdbcSinkConfig("mysql", URL, "u", "p", 100, 60_000L, false, false, true), null, dir)) {
             writer.write(new CreateTableEvent(TABLE, schema), null);
             writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "ok")), null);
             writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 2, "bad")), null);
@@ -97,18 +102,37 @@ class JdbcEventSinkWriterTest {
         try (var files = java.nio.file.Files.list(dir)) {
             var incidents = files.toList();
             assertEquals(1, incidents.size());
-            assertEquals("FIX_AND_RESUME_CHECKPOINT", JdbcDeadLetterReplay.inspect(incidents.get(0)).get("recoveryPolicy"));
+            assertEquals(
+                    "FIX_AND_RESUME_CHECKPOINT",
+                    JdbcDeadLetterReplay.inspect(incidents.get(0)).get("recoveryPolicy"));
         }
     }
 
     @Test
     void managedIncidentExposesRedactedSummaryAndDurableOperatorVerification(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
-        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT().notNull())
-                .physicalColumn("name", DataTypes.STRING()).primaryKey("id").build();
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING())
+                .primaryKey("id")
+                .build();
         driver.rejectBad = true;
-        var config = new JdbcSinkConfig("mysql", URL, "u", "p", 100, 60_000, false, false, true, false,
-                null, JdbcSinkConfig.DEFAULT_BATCH_BYTES, JdbcSinkConfig.DEFAULT_EVENT_BYTES, "task-a", dir.toString());
+        var config = new JdbcSinkConfig(
+                "mysql",
+                URL,
+                "u",
+                "p",
+                100,
+                60_000,
+                false,
+                false,
+                true,
+                false,
+                null,
+                JdbcSinkConfig.DEFAULT_BATCH_BYTES,
+                JdbcSinkConfig.DEFAULT_EVENT_BYTES,
+                "task-a",
+                dir.toString());
         try (var writer = new JdbcEventSinkWriter(config)) {
             writer.bindJob("job-a");
             JdbcSinkObservations.opened("job-a", writer);
@@ -129,103 +153,127 @@ class JdbcEventSinkWriterTest {
         assertEquals("job-a", entry.incident().jobId());
         assertEquals("••••", entry.incident().keys().get("id"));
         assertEquals(1, entry.incident().keys().size());
-        var summary = new com.fasterxml.jackson.databind.ObjectMapper().readTree(
-                dir.resolve("task-a").resolve(entry.incident().id() + ".summary.json").toFile());
+        var summary = new com.fasterxml.jackson.databind.ObjectMapper()
+                .readTree(dir.resolve("task-a")
+                        .resolve(entry.incident().id() + ".summary.json")
+                        .toFile());
         assertFalse(summary.has("before"));
         assertFalse(summary.has("after"));
         assertFalse(summary.path("keys").has("name"));
         assertEquals(java.util.Map.of("id", "2"), store.replayKeys("task-a", entry.incident()));
         assertThrows(java.io.IOException.class, () -> store.replayKeys("task-b", entry.incident()));
         assertTrue(store.list("task-b").entries().isEmpty());
-        assertThrows(IllegalArgumentException.class, () -> store.markVerified("task-b", entry.incident().id(), "operator"));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> store.markVerified("task-b", entry.incident().id(), "operator"));
         var handling = store.markVerified("task-a", entry.incident().id(), "operator");
-        assertEquals(handling, new JdbcIncidentStore(dir).list("task-a").entries().get(0).handling());
+        assertEquals(
+                handling,
+                new JdbcIncidentStore(dir).list("task-a").entries().get(0).handling());
     }
 
     @Test
-    void postgresDisconnectedBatchAssertionRetriesOnlyBeforeCommit()throws Exception{
-        Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
-                .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
-        driver.postgresDisconnect=true;
-        try(var w=new JdbcEventSinkWriter(new JdbcSinkConfig("postgres",URL,"u","p",100,60000,false))){
-            w.write(new CreateTableEvent(TABLE,schema),null);
-            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,1,"value")),null);
+    void postgresDisconnectedBatchAssertionRetriesOnlyBeforeCommit() throws Exception {
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING())
+                .primaryKey("id")
+                .build();
+        driver.postgresDisconnect = true;
+        try (var w = new JdbcEventSinkWriter(new JdbcSinkConfig("postgres", URL, "u", "p", 100, 60000, false))) {
+            w.write(new CreateTableEvent(TABLE, schema), null);
+            w.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "value")), null);
             w.flush(false);
-            assertEquals(1,w.statistics().retries());
-            assertEquals(1,w.statistics().committedEvents());
-            assertEquals(0,w.statistics().bufferedEvents());
+            assertEquals(1, w.statistics().retries());
+            assertEquals(1, w.statistics().committedEvents());
+            assertEquals(0, w.statistics().bufferedEvents());
         }
-        assertEquals(2,driver.connections);
-        assertEquals(1,executed.stream().filter("COMMIT"::equals).count());
-        assertEquals(1,executed.stream().filter(v->v.endsWith("[1, value]")).count());
+        assertEquals(2, driver.connections);
+        assertEquals(1, executed.stream().filter("COMMIT"::equals).count());
+        assertEquals(1, executed.stream().filter(v -> v.endsWith("[1, value]")).count());
     }
 
     @Test
-    void unrelatedDriverAssertionFailsClosedAndDoesNotRetry()throws Exception{
-        Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
-                .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
-        driver.unexpectedAssertion=true;
-        try(var w=new JdbcEventSinkWriter(new JdbcSinkConfig("postgres",URL,"u","p",100,60000,false))){
-            w.write(new CreateTableEvent(TABLE,schema),null);
-            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,1,"value")),null);
-            assertThrows(AssertionError.class,()->w.flush(false));
-            assertThrows(java.io.IOException.class,()->w.flush(false));
-            assertEquals(0,w.statistics().retries());
-            assertEquals(0,w.statistics().bufferedEvents());
+    void unrelatedDriverAssertionFailsClosedAndDoesNotRetry() throws Exception {
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING())
+                .primaryKey("id")
+                .build();
+        driver.unexpectedAssertion = true;
+        try (var w = new JdbcEventSinkWriter(new JdbcSinkConfig("postgres", URL, "u", "p", 100, 60000, false))) {
+            w.write(new CreateTableEvent(TABLE, schema), null);
+            w.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "value")), null);
+            assertThrows(AssertionError.class, () -> w.flush(false));
+            assertThrows(java.io.IOException.class, () -> w.flush(false));
+            assertEquals(0, w.statistics().retries());
+            assertEquals(0, w.statistics().bufferedEvents());
         }
-        assertEquals(1,driver.connections);
+        assertEquals(1, driver.connections);
         assertFalse(executed.contains("COMMIT"));
     }
 
     @Test
-    void failedTransactionSetupDoesNotPublishAutocommitConnection()throws Exception{
-        driver.failSetup=true;
-        assertThrows(java.io.IOException.class,()->new JdbcEventSinkWriter(new JdbcSinkConfig("postgres",URL,"u","p",100,60000,false)));
-        assertEquals(1,driver.closedConnections);
+    void failedTransactionSetupDoesNotPublishAutocommitConnection() throws Exception {
+        driver.failSetup = true;
+        assertThrows(
+                java.io.IOException.class,
+                () -> new JdbcEventSinkWriter(new JdbcSinkConfig("postgres", URL, "u", "p", 100, 60000, false)));
+        assertEquals(1, driver.closedConnections);
         assertFalse(executed.contains("COMMIT"));
     }
 
     @Test
-    void ambiguousCommitNeverRetriesWithinWriter()throws Exception{
-        Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
-                .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
-        driver.failCommit=true;
-        try(var w=writer()){
-            w.write(new CreateTableEvent(TABLE,schema),null);
-            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,1,"value")),null);
-            assertThrows(java.io.IOException.class,()->w.flush(false));
-            assertEquals(0,w.statistics().retries());
-            assertEquals(0,w.statistics().committedEvents());
-            assertThrows(java.io.IOException.class,()->w.flush(false));
+    void ambiguousCommitNeverRetriesWithinWriter() throws Exception {
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING())
+                .primaryKey("id")
+                .build();
+        driver.failCommit = true;
+        try (var w = writer()) {
+            w.write(new CreateTableEvent(TABLE, schema), null);
+            w.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, "value")), null);
+            assertThrows(java.io.IOException.class, () -> w.flush(false));
+            assertEquals(0, w.statistics().retries());
+            assertEquals(0, w.statistics().committedEvents());
+            assertThrows(java.io.IOException.class, () -> w.flush(false));
         }
-        assertEquals(1,executed.stream().filter("COMMIT"::equals).count());
-        assertEquals(1,executed.stream().filter(v->v.endsWith("[1, value]")).count());
+        assertEquals(1, executed.stream().filter("COMMIT"::equals).count());
+        assertEquals(1, executed.stream().filter(v -> v.endsWith("[1, value]")).count());
     }
 
     @Test
     void byteBudgetFlushesBeforeOverflowAndRejectsOversizedEvent() throws Exception {
-        Schema schema=Schema.newBuilder().physicalColumn("id",DataTypes.INT().notNull())
-                .physicalColumn("name",DataTypes.STRING()).primaryKey("id").build();
-        var cfg=new JdbcSinkConfig("mysql",URL,"u","p",100,60000,false,false,false,false,null,65536,262144);
-        try(var w=new JdbcEventSinkWriter(cfg)){
-            w.write(new CreateTableEvent(TABLE,schema),null);
-            String payload="x".repeat(40000);
-            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,1,payload)),null);
-            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,2,payload)),null);
-            assertEquals(1,w.statistics().committedEvents());
-            assertEquals(1,w.statistics().bufferedEvents());
-            assertTrue(w.statistics().peakBufferedBytes()<=65536);
-            w.write(DataChangeEvent.insertEvent(TABLE,row(schema,3,"x".repeat(100000))),null);
-            assertEquals(3,w.statistics().committedEvents());
-            assertEquals(0,w.statistics().bufferedBytes());
-            assertThrows(java.io.IOException.class,()->w.write(DataChangeEvent.insertEvent(TABLE,row(schema,4,"x".repeat(300000))),null));
-            assertThrows(java.io.IOException.class,()->w.flush(false));
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING())
+                .primaryKey("id")
+                .build();
+        var cfg =
+                new JdbcSinkConfig("mysql", URL, "u", "p", 100, 60000, false, false, false, false, null, 65536, 262144);
+        try (var w = new JdbcEventSinkWriter(cfg)) {
+            w.write(new CreateTableEvent(TABLE, schema), null);
+            String payload = "x".repeat(40000);
+            w.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1, payload)), null);
+            w.write(DataChangeEvent.insertEvent(TABLE, row(schema, 2, payload)), null);
+            assertEquals(1, w.statistics().committedEvents());
+            assertEquals(1, w.statistics().bufferedEvents());
+            assertTrue(w.statistics().peakBufferedBytes() <= 65536);
+            w.write(DataChangeEvent.insertEvent(TABLE, row(schema, 3, "x".repeat(100000))), null);
+            assertEquals(3, w.statistics().committedEvents());
+            assertEquals(0, w.statistics().bufferedBytes());
+            assertThrows(
+                    java.io.IOException.class,
+                    () -> w.write(DataChangeEvent.insertEvent(TABLE, row(schema, 4, "x".repeat(300000))), null));
+            assertThrows(java.io.IOException.class, () -> w.flush(false));
         }
     }
 
     @Test
     void keylessSchemaRejectedByDefaultBeforeAnyWrite() throws Exception {
-        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT()).build();
+        Schema schema =
+                Schema.newBuilder().physicalColumn("id", DataTypes.INT()).build();
         try (var writer = writer()) {
             assertThrows(IllegalArgumentException.class, () -> writer.write(new CreateTableEvent(TABLE, schema), null));
         }
@@ -239,25 +287,27 @@ class JdbcEventSinkWriterTest {
                 .physicalColumn("name", DataTypes.STRING())
                 .primaryKey("id")
                 .build();
-        String upsert = "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)";
+        String upsert =
+                "INSERT INTO `ods`.`t` (`id`, `name`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)";
         try (var writer = writer()) {
             writer.write(new CreateTableEvent(TABLE, schema), null);
             writer.write(DataChangeEvent.updateEvent(TABLE, row(schema, 1, "a"), row(schema, 1, "b")), null);
             writer.write(DataChangeEvent.updateEvent(TABLE, row(schema, 1, "b"), row(schema, 2, "b")), null);
             writer.flush(false);
         }
-        assertEquals(List.of(
-                upsert + " [1, b]",
-                "DELETE FROM `ods`.`t` WHERE `id` = ? [1]",
-                upsert + " [2, b]",
-                "COMMIT"), executed);
+        assertEquals(
+                List.of(upsert + " [1, b]", "DELETE FROM `ods`.`t` WHERE `id` = ? [1]", upsert + " [2, b]", "COMMIT"),
+                executed);
     }
 
     @Test
     void restoredTableWithSecondaryUniqueIndexCannotWrite() throws Exception {
         driver.secondaryUnique = true;
-        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT().notNull())
-                .physicalColumn("name", DataTypes.STRING()).primaryKey("id").build();
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT().notNull())
+                .physicalColumn("name", DataTypes.STRING())
+                .primaryKey("id")
+                .build();
         try (var writer = writer()) {
             // Flink gives the writer a restored schema without invoking the metadata applier.
             writer.write(new CreateTableEvent(TABLE, schema), null);
@@ -271,7 +321,10 @@ class JdbcEventSinkWriterTest {
     @Test
     void restoredWriterFailsClosedWhenUniqueIndexMetadataIsUnavailable() throws Exception {
         driver.indexMetadataUnavailable = true;
-        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.INT().notNull()).primaryKey("id").build();
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.INT().notNull())
+                .primaryKey("id")
+                .build();
         try (var writer = new JdbcEventSinkWriter(new JdbcSinkConfig("postgres", URL, "u", "p", 100, 60_000L, false))) {
             writer.write(new CreateTableEvent(TABLE, schema), null);
             writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, 1)), null);
@@ -284,7 +337,10 @@ class JdbcEventSinkWriterTest {
     @Test
     void restoredWriterRejectsMySqlPrefixPrimaryKey() throws Exception {
         driver.primaryKeyPrefix = "3";
-        Schema schema = Schema.newBuilder().physicalColumn("id", DataTypes.STRING().notNull()).primaryKey("id").build();
+        Schema schema = Schema.newBuilder()
+                .physicalColumn("id", DataTypes.STRING().notNull())
+                .primaryKey("id")
+                .build();
         try (var writer = writer()) {
             writer.write(new CreateTableEvent(TABLE, schema), null);
             writer.write(DataChangeEvent.insertEvent(TABLE, row(schema, "abc123")), null);
@@ -303,7 +359,8 @@ class JdbcEventSinkWriterTest {
         driver.retainedColumnNullable = true;
         ignore.applySchemaChange(event);
         assertTrue(assertThrows(SchemaEvolveException.class, () -> reject.applySchemaChange(event))
-                .getMessage().contains("Automatic DROP COLUMN is disabled"));
+                .getMessage()
+                .contains("Automatic DROP COLUMN is disabled"));
         assertEquals(1, driver.connections);
         assertTrue(executed.isEmpty(), executed.toString());
     }
@@ -340,13 +397,13 @@ class JdbcEventSinkWriterTest {
 
     private static final class RecordingDriver implements Driver {
         private final List<String> executed;
-        private boolean rejectBad,failCommit,postgresDisconnect,unexpectedAssertion,failSetup;
+        private boolean rejectBad, failCommit, postgresDisconnect, unexpectedAssertion, failSetup;
         private boolean secondaryUnique;
         private boolean indexMetadataUnavailable;
         private String primaryKeyPrefix;
         private boolean retainedColumnVisible, retainedColumnNullable;
         private String retainedColumnDefault;
-        private int connections,closedConnections;
+        private int connections, closedConnections;
 
         RecordingDriver(List<String> executed) {
             this.executed = executed;
@@ -358,18 +415,28 @@ class JdbcEventSinkWriterTest {
                 return null;
             }
             connections++;
-            boolean[] closed={false};
-            return (Connection) Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] {Connection.class},
+            boolean[] closed = {false};
+            return (Connection) Proxy.newProxyInstance(
+                    getClass().getClassLoader(),
+                    new Class<?>[] {Connection.class},
                     (proxy, method, args) -> switch (method.getName()) {
                         case "getMetaData" -> metadata();
                         case "createStatement" -> guardStatement();
-                        case "prepareStatement" -> statement((String) args[0],closed);
-                        case "setAutoCommit" -> {if(failSetup)throw new java.sql.SQLException("setup failed","08006");yield null;}
+                        case "prepareStatement" -> statement((String) args[0], closed);
+                        case "setAutoCommit" -> {
+                            if (failSetup) throw new java.sql.SQLException("setup failed", "08006");
+                            yield null;
+                        }
                         case "getAutoCommit" -> false;
-                        case "close" -> {closed[0]=true;closedConnections++;yield null;}
+                        case "close" -> {
+                            closed[0] = true;
+                            closedConnections++;
+                            yield null;
+                        }
                         case "commit" -> {
                             executed.add("COMMIT");
-                            if(failCommit)throw new java.sql.SQLException("connection lost after commit request","08006");
+                            if (failCommit)
+                                throw new java.sql.SQLException("connection lost after commit request", "08006");
                             yield null;
                         }
                         case "rollback" -> {
@@ -385,7 +452,9 @@ class JdbcEventSinkWriterTest {
             return proxy(DatabaseMetaData.class, (proxy, method, args) -> switch (method.getName()) {
                 case "getColumns" -> columnRows((String) args[0], (String) args[1]);
                 case "getPrimaryKeys" -> keyRows((String) args[0], (String) args[1], false);
-                case "getIndexInfo" -> indexMetadataUnavailable ? null : keyRows((String) args[0], (String) args[1], true);
+                case "getIndexInfo" -> indexMetadataUnavailable
+                        ? null
+                        : keyRows((String) args[0], (String) args[1], true);
                 default -> null;
             });
         }
@@ -394,7 +463,9 @@ class JdbcEventSinkWriterTest {
             int[] row = {0};
             return proxy(ResultSet.class, (proxy, method, args) -> switch (method.getName()) {
                 case "next" -> ++row[0] <= (retainedColumnVisible ? 2 : 1);
-                case "getInt" -> retainedColumnNullable ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls;
+                case "getInt" -> retainedColumnNullable
+                        ? DatabaseMetaData.columnNullable
+                        : DatabaseMetaData.columnNoNulls;
                 case "getString" -> switch ((String) args[0]) {
                     case "TABLE_CAT" -> catalog;
                     case "TABLE_SCHEM" -> schema;
@@ -450,28 +521,34 @@ class JdbcEventSinkWriterTest {
                     default -> null;
                 });
             }
-            return proxy(ResultSet.class, (r, method, args) -> method.getName().equals("getMetaData")
-                    ? proxy(ResultSetMetaData.class, (md, accessor, column) -> switch (accessor.getName()) {
-                        case "getColumnCount" -> retainedColumnVisible ? 2 : 1;
-                        case "getColumnName" -> (int) column[0] == 1 ? "id" : "name";
-                        case "getTableName" -> "t";
-                        case "getCatalogName" -> sql.contains("`ods`") ? "ods" : null;
-                        case "getSchemaName" -> sql.contains("\"ods\"") ? "ods" : null;
-                        default -> null;
-                    }) : null);
+            return proxy(
+                    ResultSet.class,
+                    (r, method, args) -> method.getName().equals("getMetaData")
+                            ? proxy(ResultSetMetaData.class, (md, accessor, column) -> switch (accessor.getName()) {
+                                case "getColumnCount" -> retainedColumnVisible ? 2 : 1;
+                                case "getColumnName" -> (int) column[0] == 1 ? "id" : "name";
+                                case "getTableName" -> "t";
+                                case "getCatalogName" -> sql.contains("`ods`") ? "ods" : null;
+                                case "getSchemaName" -> sql.contains("\"ods\"") ? "ods" : null;
+                                default -> null;
+                            })
+                            : null);
         }
 
         private static <T> T proxy(Class<T> type, java.lang.reflect.InvocationHandler handler) {
-            return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
+            return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, handler));
         }
 
-        private PreparedStatement statement(String sql,boolean[] closed) {
+        private PreparedStatement statement(String sql, boolean[] closed) {
             var params = new TreeMap<Integer, Object>();
             var batch = new ArrayList<String>();
-            return (PreparedStatement) Proxy.newProxyInstance(getClass().getClassLoader(),
-                    new Class<?>[] {PreparedStatement.class}, (proxy, method, args) -> {
+            return (PreparedStatement) Proxy.newProxyInstance(
+                    getClass().getClassLoader(), new Class<?>[] {PreparedStatement.class}, (proxy, method, args) -> {
                         String name = method.getName();
-                        if (name.startsWith("set") && args != null && args.length == 2 && args[0] instanceof Integer i) {
+                        if (name.startsWith("set")
+                                && args != null
+                                && args.length == 2
+                                && args[0] instanceof Integer i) {
                             params.put(i, name.equals("setNull") ? null : args[1]);
                             return null;
                         }
@@ -482,11 +559,19 @@ class JdbcEventSinkWriterTest {
                                 yield null;
                             }
                             case "executeBatch" -> {
-                                if(unexpectedAssertion)throw new AssertionError("unrelated driver failure");
-                                if(postgresDisconnect){
-                                    postgresDisconnect=false;closed[0]=true;
-                                    var failure=new AssertionError("pgStatement.getConnection().getAutoCommit() should not throw");
-                                    failure.setStackTrace(new StackTraceElement[]{new StackTraceElement("org.postgresql.jdbc.BatchResultHandler","isAutoCommit","BatchResultHandler.java",115)});
+                                if (unexpectedAssertion) throw new AssertionError("unrelated driver failure");
+                                if (postgresDisconnect) {
+                                    postgresDisconnect = false;
+                                    closed[0] = true;
+                                    var failure = new AssertionError(
+                                            "pgStatement.getConnection().getAutoCommit() should not throw");
+                                    failure.setStackTrace(new StackTraceElement[] {
+                                        new StackTraceElement(
+                                                "org.postgresql.jdbc.BatchResultHandler",
+                                                "isAutoCommit",
+                                                "BatchResultHandler.java",
+                                                115)
+                                    });
                                     throw failure;
                                 }
                                 if (rejectBad && batch.stream().anyMatch(s -> s.endsWith("[2, bad]"))) {
@@ -498,7 +583,10 @@ class JdbcEventSinkWriterTest {
                                 yield counts;
                             }
                             case "executeUpdate" -> {
-                                executed.add(sql + " " + params.values().stream().filter(v -> v != null).toList());
+                                executed.add(sql + " "
+                                        + params.values().stream()
+                                                .filter(v -> v != null)
+                                                .toList());
                                 params.clear();
                                 yield 1;
                             }

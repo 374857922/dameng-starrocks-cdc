@@ -1,20 +1,19 @@
 package com.dm8.cdc.mongodb;
 
-import org.apache.flink.cdc.common.event.CreateTableEvent;
-import org.apache.flink.cdc.common.event.DataChangeEvent;
-import org.apache.flink.cdc.common.event.Event;
-import org.apache.flink.cdc.common.event.OperationType;
-import org.apache.flink.util.Collector;
-import org.apache.flink.cdc.connectors.shaded.org.apache.kafka.connect.data.Struct;
-import org.apache.flink.cdc.connectors.shaded.org.apache.kafka.connect.source.SourceRecord;
-import org.junit.jupiter.api.Test;
+import static org.apache.flink.cdc.connectors.mongodb.internal.MongoDBEnvelope.SOURCE_RECORD_VALUE_SCHEMA;
+import static org.junit.jupiter.api.Assertions.*;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-
-import static org.apache.flink.cdc.connectors.mongodb.internal.MongoDBEnvelope.SOURCE_RECORD_VALUE_SCHEMA;
-import static org.junit.jupiter.api.Assertions.*;
+import org.apache.flink.cdc.common.event.CreateTableEvent;
+import org.apache.flink.cdc.common.event.DataChangeEvent;
+import org.apache.flink.cdc.common.event.Event;
+import org.apache.flink.cdc.common.event.OperationType;
+import org.apache.flink.cdc.connectors.shaded.org.apache.kafka.connect.data.Struct;
+import org.apache.flink.cdc.connectors.shaded.org.apache.kafka.connect.source.SourceRecord;
+import org.apache.flink.util.Collector;
+import org.junit.jupiter.api.Test;
 
 class MongoPipelineDeserializerTest {
     @Test
@@ -55,7 +54,10 @@ class MongoPipelineDeserializerTest {
 
     private static Collector<Event> collector(List<Event> events) {
         return new Collector<>() {
-            public void collect(Event event) { events.add(event); }
+            public void collect(Event event) {
+                events.add(event);
+            }
+
             public void close() {}
         };
     }
@@ -63,8 +65,11 @@ class MongoPipelineDeserializerTest {
     private static SourceRecord record(String operation, String document) {
         var schema = SOURCE_RECORD_VALUE_SCHEMA;
         var namespace = new Struct(schema.field("ns").schema()).put("db", "app").put("coll", "items");
-        var payload = new Struct(schema).put("ns", namespace).put("operationType", operation)
-                .put("fullDocument", document).put("documentKey", "{\"_id\":\"row\"}");
+        var payload = new Struct(schema)
+                .put("ns", namespace)
+                .put("operationType", operation)
+                .put("fullDocument", document)
+                .put("documentKey", "{\"_id\":\"row\"}");
         return new SourceRecord(Map.of(), Map.of(), "app.items", schema, payload);
     }
 }

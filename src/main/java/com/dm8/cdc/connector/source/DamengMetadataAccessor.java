@@ -2,15 +2,14 @@ package com.dm8.cdc.connector.source;
 
 import com.dm8.cdc.connector.config.DamengSourceConfig;
 import com.dm8.cdc.connector.schema.DamengSchemaResolver;
-import org.apache.flink.cdc.common.event.TableId;
-import org.apache.flink.cdc.common.schema.Schema;
-import org.apache.flink.cdc.common.source.MetadataAccessor;
-
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
+import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.source.MetadataAccessor;
 
 /** {@link MetadataAccessor} implementation backed by Dameng 8 system catalog views. */
 public class DamengMetadataAccessor implements MetadataAccessor {

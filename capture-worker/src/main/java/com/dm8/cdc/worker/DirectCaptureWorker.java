@@ -1,45 +1,44 @@
 package com.dm8.cdc.worker;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import io.debezium.engine.RecordChangeEvent;
-import io.debezium.embedded.Connect;
 import io.debezium.config.Configuration;
 import io.debezium.document.DocumentReader;
 import io.debezium.document.DocumentWriter;
+import io.debezium.embedded.Connect;
+import io.debezium.engine.DebeziumEngine;
+import io.debezium.engine.RecordChangeEvent;
+import io.debezium.engine.format.ChangeEventFormat;
 import io.debezium.relational.history.AbstractDatabaseHistory;
 import io.debezium.relational.history.DatabaseHistoryException;
 import io.debezium.relational.history.DatabaseHistoryListener;
 import io.debezium.relational.history.HistoryRecord;
 import io.debezium.relational.history.HistoryRecordComparator;
-import io.debezium.engine.format.ChangeEventFormat;
-import org.apache.kafka.connect.json.JsonConverter;
-import org.apache.kafka.connect.source.SourceRecord;
-import io.debezium.engine.DebeziumEngine;
-
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintStream;
-import java.nio.charset.StandardCharsets;
 import java.lang.management.ManagementFactory;
-import javax.management.JMException;
-import javax.management.ObjectName;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.nio.ByteBuffer;
-import java.security.MessageDigest;
-import java.util.HexFormat;
-import org.apache.kafka.connect.storage.MemoryOffsetBackingStore;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import javax.management.JMException;
+import javax.management.ObjectName;
+import org.apache.kafka.connect.json.JsonConverter;
+import org.apache.kafka.connect.source.SourceRecord;
+import org.apache.kafka.connect.storage.MemoryOffsetBackingStore;
 
 /**
  * Brokerless Debezium worker. stdout is reserved for the batch protocol; stdin is the control pipe.
@@ -80,13 +79,15 @@ public class DirectCaptureWorker {
         require(properties, "capture.connector.jar");
         Path connectorJar = Path.of((String) properties.remove("capture.connector.jar"));
         String connector = properties.getProperty("capture.connector", "dameng");
-        boolean dameng = switch (connector) {
-            case "dameng" -> true;
-            case "kingbase" -> false;
-            default -> throw new IllegalArgumentException("Unsupported direct Debezium connector");
-        };
-        properties.setProperty("connector.class", dameng
-                ? "io.debezium.connector.dm.DMConnector" : "io.debezium.connector.kingbase.KBConnector");
+        boolean dameng =
+                switch (connector) {
+                    case "dameng" -> true;
+                    case "kingbase" -> false;
+                    default -> throw new IllegalArgumentException("Unsupported direct Debezium connector");
+                };
+        properties.setProperty(
+                "connector.class",
+                dameng ? "io.debezium.connector.dm.DMConnector" : "io.debezium.connector.kingbase.KBConnector");
         if (dameng) properties.setProperty("database.connection.adapter", "logminer");
         SeededOffsetStore.initialize(properties);
         properties.setProperty("offset.storage", SeededOffsetStore.class.getName());
@@ -113,26 +114,43 @@ public class DirectCaptureWorker {
         properties.setProperty("column.propagate.source.type", ".*");
 
         // The RestCloud connector loads child-first from its own JAR with the task patched in memory.
-        var connectorLoader = RestCloudConnectorLoader.open(connectorJar, connector, DirectCaptureWorker.class.getClassLoader());
+        var connectorLoader =
+                RestCloudConnectorLoader.open(connectorJar, connector, DirectCaptureWorker.class.getClassLoader());
         Thread.currentThread().setContextClassLoader(connectorLoader);
-        PrintStream protocol = new PrintStream(new java.io.BufferedOutputStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), 64 * 1024), false, StandardCharsets.UTF_8);
+        PrintStream protocol = new PrintStream(
+                new java.io.BufferedOutputStream(new java.io.FileOutputStream(java.io.FileDescriptor.out), 64 * 1024),
+                false,
+                StandardCharsets.UTF_8);
         System.setOut(System.err);
         // Only Kingbase receives cumulative ACKs. The engine thread alone marks offsets processed.
         BlockingQueue<String> replies = dameng ? null : new ArrayBlockingQueue<>(64);
-        int maxBatches = dameng ? 16 : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_BATCHES"),16,1,128,"CDC_KB_ACK_MAX_BATCHES");
-        int maxRecords = dameng ? 32768 : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_RECORDS"),32768,4096,131072,"CDC_KB_ACK_MAX_RECORDS");
-        int maxMiB = dameng ? 128 : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_MIB"),128,16,512,"CDC_KB_ACK_MAX_MIB");
-        var window = new CheckpointWindow<RecordChangeEvent<SourceRecord>>(maxBatches,maxRecords,maxMiB*1024L*1024);
+        int maxBatches = dameng
+                ? 16
+                : CheckpointWindow.setting(
+                        System.getenv("CDC_KB_ACK_MAX_BATCHES"), 16, 1, 128, "CDC_KB_ACK_MAX_BATCHES");
+        int maxRecords = dameng
+                ? 32768
+                : CheckpointWindow.setting(
+                        System.getenv("CDC_KB_ACK_MAX_RECORDS"), 32768, 4096, 131072, "CDC_KB_ACK_MAX_RECORDS");
+        int maxMiB = dameng
+                ? 128
+                : CheckpointWindow.setting(System.getenv("CDC_KB_ACK_MAX_MIB"), 128, 16, 512, "CDC_KB_ACK_MAX_MIB");
+        var window =
+                new CheckpointWindow<RecordChangeEvent<SourceRecord>>(maxBatches, maxRecords, maxMiB * 1024L * 1024);
         // Kingbase uses nested JSON instead of JSON-escaped JSON strings; DM keeps its LOB path.
         boolean rawJson = !dameng && !"false".equalsIgnoreCase(System.getenv("CDC_KB_RAW_JSON"));
         var windowStats = new WindowStats();
-        if (!dameng) System.err.println("Kingbase window config batches="+maxBatches+" records="+maxRecords
-                +" estimatedMiB="+maxMiB+" rawJson="+rawJson);
-        var peer = new Thread(() -> {
-            String reason = drainControl(new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)), replies);
-            System.err.println("Direct Debezium capture worker stopping: " + reason);
-            Runtime.getRuntime().halt(PEER_GONE);
-        }, "capture-peer");
+        if (!dameng)
+            System.err.println("Kingbase window config batches=" + maxBatches + " records=" + maxRecords
+                    + " estimatedMiB=" + maxMiB + " rawJson=" + rawJson);
+        var peer = new Thread(
+                () -> {
+                    String reason = drainControl(
+                            new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)), replies);
+                    System.err.println("Direct Debezium capture worker stopping: " + reason);
+                    Runtime.getRuntime().halt(PEER_GONE);
+                },
+                "capture-peer");
         peer.setDaemon(true);
         peer.start();
 
@@ -199,14 +217,19 @@ public class DirectCaptureWorker {
             return thread;
         });
         var lastPhase = new AtomicReference<>("CONNECTING");
-        try (lob; connectorLoader; var engine = DebeziumEngine.create(ChangeEventFormat.of(Connect.class)).using(properties)
-                .using(connectorLoader)
-                .notifying(capture)
-                .using((success, message, error) -> {
-                    if (!success) failure.compareAndSet(null,
-                            error == null ? new IllegalStateException(message) : error);
-                }).build()) {
-            metricsPoller.scheduleWithFixedDelay(() -> publishPhase(protocol, lastPhase), 0, 500, TimeUnit.MILLISECONDS);
+        try (lob;
+                connectorLoader;
+                var engine = DebeziumEngine.create(ChangeEventFormat.of(Connect.class))
+                        .using(properties)
+                        .using(connectorLoader)
+                        .notifying(capture)
+                        .using((success, message, error) -> {
+                            if (!success)
+                                failure.compareAndSet(null, error == null ? new IllegalStateException(message) : error);
+                        })
+                        .build()) {
+            metricsPoller.scheduleWithFixedDelay(
+                    () -> publishPhase(protocol, lastPhase), 0, 500, TimeUnit.MILLISECONDS);
             engine.run();
         } finally {
             metricsPoller.shutdownNow();
@@ -216,7 +239,8 @@ public class DirectCaptureWorker {
 
     static boolean isHeartbeat(SourceRecord record) {
         return record.valueSchema() != null
-                && "io.debezium.connector.common.Heartbeat".equals(record.valueSchema().name());
+                && "io.debezium.connector.common.Heartbeat"
+                        .equals(record.valueSchema().name());
     }
 
     static List<RecordChangeEvent<SourceRecord>> kingbaseDataEvents(List<RecordChangeEvent<SourceRecord>> events) {
@@ -246,8 +270,9 @@ public class DirectCaptureWorker {
         long total = 64;
         if (value instanceof org.apache.kafka.connect.data.Struct struct) {
             for (var field : struct.schema().fields()) total += estimateValue(struct.get(field), depth + 1);
-        } else if (value instanceof Map<?,?> map) {
-            for (var entry : map.entrySet()) total += estimateValue(entry.getKey(), depth + 1) + estimateValue(entry.getValue(), depth + 1);
+        } else if (value instanceof Map<?, ?> map) {
+            for (var entry : map.entrySet())
+                total += estimateValue(entry.getKey(), depth + 1) + estimateValue(entry.getValue(), depth + 1);
         } else if (value instanceof Iterable<?> values) {
             for (var item : values) total += estimateValue(item, depth + 1);
         }
@@ -257,33 +282,39 @@ public class DirectCaptureWorker {
     /** Engine-thread-only window counters. Never expose row values or credentials. */
     private static final class WindowStats {
         long waits, waitNanos, peakRecords, peakBytes, peakBatches, lastLog;
+
         void observe(CheckpointWindow<?> window) {
-            peakRecords = Math.max(peakRecords,window.records());
-            peakBytes = Math.max(peakBytes,window.bytes());
-            peakBatches = Math.max(peakBatches,window.batches());
+            peakRecords = Math.max(peakRecords, window.records());
+            peakBytes = Math.max(peakBytes, window.bytes());
+            peakBatches = Math.max(peakBatches, window.batches());
         }
+
         void report() {
             long now = System.nanoTime();
-            if (lastLog != 0 && now-lastLog < TimeUnit.SECONDS.toNanos(5)) return;
+            if (lastLog != 0 && now - lastLog < TimeUnit.SECONDS.toNanos(5)) return;
             lastLog = now;
-            System.err.println("KINGBASE_WINDOW waits="+waits+" waitMs="+TimeUnit.NANOSECONDS.toMillis(waitNanos)
-                    +" peakBatches="+peakBatches+" peakRecords="+peakRecords+" peakEstimatedBytes="+peakBytes);
+            System.err.println("KINGBASE_WINDOW waits=" + waits + " waitMs=" + TimeUnit.NANOSECONDS.toMillis(waitNanos)
+                    + " peakBatches=" + peakBatches + " peakRecords=" + peakRecords + " peakEstimatedBytes="
+                    + peakBytes);
         }
     }
 
-    private static void awaitWindowAck(BlockingQueue<String> replies,
+    private static void awaitWindowAck(
+            BlockingQueue<String> replies,
             CheckpointWindow<RecordChangeEvent<SourceRecord>> window,
-            DebeziumEngine.RecordCommitter<RecordChangeEvent<SourceRecord>> committer, WindowStats stats)
+            DebeziumEngine.RecordCommitter<RecordChangeEvent<SourceRecord>> committer,
+            WindowStats stats)
             throws IOException, InterruptedException {
         long start = System.nanoTime();
         String reply = replies.take();
         stats.waits++;
-        stats.waitNanos += System.nanoTime()-start;
-        commitAcknowledgement(reply,window,committer);
+        stats.waitNanos += System.nanoTime() - start;
+        commitAcknowledgement(reply, window, committer);
         stats.report();
     }
 
-    private static void drainAcknowledgements(BlockingQueue<String> replies,
+    private static void drainAcknowledgements(
+            BlockingQueue<String> replies,
             CheckpointWindow<RecordChangeEvent<SourceRecord>> window,
             DebeziumEngine.RecordCommitter<RecordChangeEvent<SourceRecord>> committer)
             throws IOException, InterruptedException {
@@ -291,7 +322,9 @@ public class DirectCaptureWorker {
         while ((reply = replies.poll()) != null) commitAcknowledgement(reply, window, committer);
     }
 
-    private static void commitAcknowledgement(String reply, CheckpointWindow<RecordChangeEvent<SourceRecord>> window,
+    private static void commitAcknowledgement(
+            String reply,
+            CheckpointWindow<RecordChangeEvent<SourceRecord>> window,
             DebeziumEngine.RecordCommitter<RecordChangeEvent<SourceRecord>> committer)
             throws IOException, InterruptedException {
         var batches = window.acknowledge(reply);
@@ -303,8 +336,8 @@ public class DirectCaptureWorker {
         // Upstream 1.9.7 calls SourceTask.commit only after offset flush. No unacknowledged
         // record is marked processed, including on the engine's final flush during shutdown.
         committer.markBatchFinished();
-        System.err.println("Kingbase checkpoint ACK batch=" + batches.get(batches.size()-1).id()
-                + " batches=" + batches.size() + " records=" + records);
+        System.err.println("Kingbase checkpoint ACK batch="
+                + batches.get(batches.size() - 1).id() + " batches=" + batches.size() + " records=" + records);
     }
 
     /**
@@ -326,14 +359,16 @@ public class DirectCaptureWorker {
 
     /** System.exit can block on vendor shutdown hooks; the watchdog guarantees the process ends. */
     private static void exit(int status) {
-        var watchdog = new Thread(() -> {
-            try {
-                Thread.sleep(10_000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            Runtime.getRuntime().halt(status);
-        }, "capture-exit-watchdog");
+        var watchdog = new Thread(
+                () -> {
+                    try {
+                        Thread.sleep(10_000);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    Runtime.getRuntime().halt(status);
+                },
+                "capture-exit-watchdog");
         watchdog.setDaemon(true);
         watchdog.start();
         System.exit(status);
@@ -372,12 +407,22 @@ public class DirectCaptureWorker {
      * may end without events; its BatchEnd still advances the position. The schema history is included only
      * when it differs from the one last sent, and the consumer reuses the previous copy otherwise.
      */
-    private static void writeBatch(PrintStream stream, ObjectMapper json, JsonConverter converter,
-                                   DamengLobLookup lob, long id, List<RecordChangeEvent<SourceRecord>> events,
-                                   AtomicReference<String> sentHistory, boolean requiresAck, boolean rawJson) throws IOException {
+    private static void writeBatch(
+            PrintStream stream,
+            ObjectMapper json,
+            JsonConverter converter,
+            DamengLobLookup lob,
+            long id,
+            List<RecordChangeEvent<SourceRecord>> events,
+            AtomicReference<String> sentHistory,
+            boolean requiresAck,
+            boolean rawJson)
+            throws IOException {
         SourceRecord last = events.get(events.size() - 1).record();
-        if (last.sourcePartition() == null || last.sourcePartition().isEmpty()
-                || last.sourceOffset() == null || last.sourceOffset().isEmpty()) {
+        if (last.sourcePartition() == null
+                || last.sourcePartition().isEmpty()
+                || last.sourceOffset() == null
+                || last.sourceOffset().isEmpty()) {
             throw new IOException("DM8 capture batch has no recoverable offset");
         }
         for (var event : events) {
@@ -400,7 +445,9 @@ public class DirectCaptureWorker {
             // JsonConverter generates compact, valid JSON. RawValue embeds it without an extra
             // escaping pass; user strings remain escaped by JsonConverter.
             row.put("key", rawJson && key != null ? new com.fasterxml.jackson.databind.util.RawValue(key) : key);
-            row.put("value", rawJson && value != null ? new com.fasterxml.jackson.databind.util.RawValue(value) : value);
+            row.put(
+                    "value",
+                    rawJson && value != null ? new com.fasterxml.jackson.databind.util.RawValue(value) : value);
             stream.println(json.writeValueAsString(row));
         }
         String history = lob == null ? "no-schema-history" : CheckpointHistory.snapshot(last);
@@ -416,8 +463,8 @@ public class DirectCaptureWorker {
         sentHistory.set(history);
     }
 
-    private static String asJson(JsonConverter converter, String topic,
-                                 org.apache.kafka.connect.data.Schema schema, Object value) {
+    private static String asJson(
+            JsonConverter converter, String topic, org.apache.kafka.connect.data.Schema schema, Object value) {
         if (value == null) return null;
         return new String(converter.fromConnectData(topic, schema, value), StandardCharsets.UTF_8);
     }
@@ -438,8 +485,11 @@ public class DirectCaptureWorker {
         private record Stored(HistoryRecord record, SchemaHistoryState.Entry entry) {}
 
         @Override
-        public void configure(Configuration configuration, HistoryRecordComparator comparator,
-                              DatabaseHistoryListener listener, boolean useCatalogBeforeSchema) {
+        public void configure(
+                Configuration configuration,
+                HistoryRecordComparator comparator,
+                DatabaseHistoryListener listener,
+                boolean useCatalogBeforeSchema) {
             super.configure(configuration, comparator, listener, useCatalogBeforeSchema);
             ordering = comparator;
             limit = SchemaHistoryState.limit(System.getenv(SchemaHistoryState.LIMIT_ENV));
@@ -448,7 +498,8 @@ public class DirectCaptureWorker {
                 try (var input = Files.newBufferedReader(path)) {
                     String line;
                     while ((line = input.readLine()) != null) {
-                        var record = new HistoryRecord(DocumentReader.defaultReader().read(line));
+                        var record =
+                                new HistoryRecord(DocumentReader.defaultReader().read(line));
                         if (!record.isValid()) throw new IOException("Invalid DM8 schema history entry");
                         records.add(new Stored(record, SchemaHistoryState.entry(JSON, line)));
                     }
@@ -487,8 +538,8 @@ public class DirectCaptureWorker {
         static String snapshot(SourceRecord offset) throws IOException {
             CheckpointHistory history = active;
             if (history == null) throw new IOException("DM8 schema history has not initialized");
-            return history.snapshotAt(new HistoryRecord(offset.sourcePartition(), offset.sourceOffset(),
-                    null, null, null, null));
+            return history.snapshotAt(
+                    new HistoryRecord(offset.sourcePartition(), offset.sourceOffset(), null, null, null, null));
         }
 
         synchronized String snapshotAt(HistoryRecord boundary) throws IOException {
@@ -538,9 +589,12 @@ public class DirectCaptureWorker {
             var position = json.readTree(Files.readString(restoreFile));
             Files.delete(restoreFile);
             String name = properties.getProperty("name");
-            if (position == null || !name.equals(position.path("name").asText())
-                    || !position.path("sourcePartition").isObject() || position.path("sourcePartition").isEmpty()
-                    || !position.path("sourceOffset").isObject() || position.path("sourceOffset").isEmpty()
+            if (position == null
+                    || !name.equals(position.path("name").asText())
+                    || !position.path("sourcePartition").isObject()
+                    || position.path("sourcePartition").isEmpty()
+                    || !position.path("sourceOffset").isObject()
+                    || position.path("sourceOffset").isEmpty()
                     || !Files.isRegularFile(history)) {
                 throw new IOException("Invalid DM8 checkpoint restore bundle");
             }
@@ -548,15 +602,17 @@ public class DirectCaptureWorker {
             try (var input = new java.security.DigestInputStream(Files.newInputStream(history), digest)) {
                 input.transferTo(java.io.OutputStream.nullOutputStream());
             }
-            if (!HexFormat.of().formatHex(digest.digest()).equals(position.path("historySha256").asText())) {
+            if (!HexFormat.of()
+                    .formatHex(digest.digest())
+                    .equals(position.path("historySha256").asText())) {
                 throw new IOException("DM8 checkpoint schema history digest mismatch");
             }
             var converter = new JsonConverter();
             converter.configure(Map.of("schemas.enable", false), false);
-            byte[] key = converter.fromConnectData(name, null,
-                    List.of(name, json.convertValue(position.get("sourcePartition"), Map.class)));
-            byte[] value = converter.fromConnectData(name, null,
-                    json.convertValue(position.get("sourceOffset"), Map.class));
+            byte[] key = converter.fromConnectData(
+                    name, null, List.of(name, json.convertValue(position.get("sourcePartition"), Map.class)));
+            byte[] value =
+                    converter.fromConnectData(name, null, json.convertValue(position.get("sourceOffset"), Map.class));
             bootstrap = Map.of(ByteBuffer.wrap(key), ByteBuffer.wrap(value));
         }
 
@@ -567,7 +623,8 @@ public class DirectCaptureWorker {
         }
     }
 
-    static void requireCheckpointReply(BlockingQueue<String> replies, long id) throws IOException, InterruptedException {
+    static void requireCheckpointReply(BlockingQueue<String> replies, long id)
+            throws IOException, InterruptedException {
         String reply = replies.take();
         if (!("checkpoint " + id).equals(reply)) throw new IOException("Invalid checkpoint acknowledgement");
     }

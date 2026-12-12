@@ -1,5 +1,14 @@
 package com.dm8.cdc.tidb;
 
+import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import org.apache.flink.cdc.common.data.DecimalData;
 import org.apache.flink.cdc.common.data.RecordData;
 import org.apache.flink.cdc.common.data.binary.BinaryStringData;
@@ -13,27 +22,20 @@ import org.apache.flink.cdc.common.types.DecimalType;
 import org.apache.flink.cdc.common.types.RowType;
 import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
 
-import java.math.BigDecimal;
-import java.nio.ByteBuffer;
-import java.nio.charset.CharacterCodingException;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Base64;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-
 /** Projects Open Protocol row images into the fixed schemas captured at handoff. */
 final class TiDbRowProjection implements TiDbKafkaReader.Projection {
     private static final int TINY_BLOB = 249;
     private static final int BLOB = 252;
     private static final int BINARY_FLAG_BIT = 0;
+
     private record Table(Schema schema, BinaryRecordDataGenerator rows) {}
+
     private final Map<TableId, Table> tables = new LinkedHashMap<>();
 
     TiDbRowProjection(Map<TableId, Schema> schemas) {
         schemas.forEach((id, schema) -> {
-            if (schema.primaryKeys().isEmpty()) throw new IllegalArgumentException("TiDB table has no primary key: " + id);
+            if (schema.primaryKeys().isEmpty())
+                throw new IllegalArgumentException("TiDB table has no primary key: " + id);
             tables.put(id, new Table(schema, new BinaryRecordDataGenerator((RowType) schema.toRowDataType())));
         });
     }
@@ -41,7 +43,8 @@ final class TiDbRowProjection implements TiDbKafkaReader.Projection {
     @Override
     public List<Event> schemas() {
         return tables.entrySet().stream()
-                .<Event>map(entry -> new CreateTableEvent(entry.getKey(), entry.getValue().schema()))
+                .<Event>map(entry ->
+                        new CreateTableEvent(entry.getKey(), entry.getValue().schema()))
                 .toList();
     }
 
@@ -70,7 +73,8 @@ final class TiDbRowProjection implements TiDbKafkaReader.Projection {
                 var old = before(row);
                 var after = record(table, row.after(), false);
                 if (!key(table.schema(), old).equals(key(table.schema(), row.after()))) {
-                    yield List.of(DataChangeEvent.deleteEvent(id, record(table, old, true)),
+                    yield List.of(
+                            DataChangeEvent.deleteEvent(id, record(table, old, true)),
                             DataChangeEvent.insertEvent(id, after));
                 }
                 yield List.of(DataChangeEvent.updateEvent(id, record(table, old, false), after));
@@ -101,11 +105,14 @@ final class TiDbRowProjection implements TiDbKafkaReader.Projection {
                 throw new IllegalArgumentException("Missing TiDB primary key column " + name);
             }
             DataType type = schema.getColumn(name).orElseThrow().getType();
-            String value = switch (type.getTypeRoot()) {
-                case CHAR, VARCHAR -> string(column);
-                case TINYINT, SMALLINT, INTEGER, BIGINT, DECIMAL -> number(column).stripTrailingZeros().toPlainString();
-                default -> throw new IllegalArgumentException("Unsupported TiDB primary key type " + type);
-            };
+            String value =
+                    switch (type.getTypeRoot()) {
+                        case CHAR, VARCHAR -> string(column);
+                        case TINYINT, SMALLINT, INTEGER, BIGINT, DECIMAL -> number(column)
+                                .stripTrailingZeros()
+                                .toPlainString();
+                        default -> throw new IllegalArgumentException("Unsupported TiDB primary key type " + type);
+                    };
             key.append(value.length()).append(':').append(value);
         }
         return key.toString();
@@ -127,7 +134,8 @@ final class TiDbRowProjection implements TiDbKafkaReader.Projection {
                 throw new IllegalArgumentException("Missing TiDB column " + column.getName());
             }
             if (value.value().isNull()) {
-                if (!column.getType().isNullable() || table.schema().primaryKeys().contains(column.getName())) {
+                if (!column.getType().isNullable()
+                        || table.schema().primaryKeys().contains(column.getName())) {
                     throw new IllegalArgumentException("NULL in required TiDB column " + column.getName());
                 }
                 continue;
@@ -174,9 +182,11 @@ final class TiDbRowProjection implements TiDbKafkaReader.Projection {
     private static String string(TiCdcOpenProtocol.Column column) {
         if (!column.value().isTextual()) throw new IllegalArgumentException("Expected a string");
         if (column.flags().testBit(BINARY_FLAG_BIT)) {
-            throw new IllegalArgumentException("Binary TiDB column (type " + column.type() + ") cannot be read as text");
+            throw new IllegalArgumentException(
+                    "Binary TiDB column (type " + column.type() + ") cannot be read as text");
         }
-        if (column.type() < TINY_BLOB || column.type() > BLOB) return column.value().textValue();
+        if (column.type() < TINY_BLOB || column.type() > BLOB)
+            return column.value().textValue();
         byte[] bytes;
         try {
             bytes = Base64.getDecoder().decode(column.value().textValue());
@@ -184,7 +194,10 @@ final class TiDbRowProjection implements TiDbKafkaReader.Projection {
             throw new IllegalArgumentException("Invalid Base64 in TiDB TEXT value", e);
         }
         try {
-            return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+            return StandardCharsets.UTF_8
+                    .newDecoder()
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString();
         } catch (CharacterCodingException e) {
             throw new IllegalArgumentException("Invalid UTF-8 in TiDB TEXT value", e);
         }

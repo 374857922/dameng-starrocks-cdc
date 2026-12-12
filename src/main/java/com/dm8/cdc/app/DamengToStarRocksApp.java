@@ -3,17 +3,15 @@ package com.dm8.cdc.app;
 import com.dm8.cdc.platform.service.DiagnosticService;
 import com.dm8.cdc.platform.service.FlinkRecovery;
 import com.dm8.cdc.platform.web.CdcWebServer;
+import java.io.File;
+import java.util.Collections;
 import org.apache.flink.cdc.cli.parser.YamlPipelineDefinitionParser;
-import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.composer.PipelineExecution;
 import org.apache.flink.cdc.composer.definition.PipelineDef;
 import org.apache.flink.cdc.composer.flink.FlinkPipelineComposer;
 import org.apache.flink.core.fs.Path;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
-import java.io.File;
-import java.util.Collections;
 
 /**
  * Flink CDC 3.7.0 多源异构实时同步平台统一启动入口。
@@ -35,10 +33,10 @@ public class DamengToStarRocksApp {
     private static final Logger LOG = LoggerFactory.getLogger(DamengToStarRocksApp.class);
 
     public static void main(String[] args) throws Exception {
-        if(hasFlag(args,"--worker")){
-            int port=Integer.parseInt(getArgValue(args,"--port","18081"));
-            var worker=new com.dm8.cdc.platform.service.WorkerServer(
-                    java.nio.file.Path.of(getArgValue(args,"--data-dir","worker-data")),port);
+        if (hasFlag(args, "--worker")) {
+            int port = Integer.parseInt(getArgValue(args, "--port", "18081"));
+            var worker = new com.dm8.cdc.platform.service.WorkerServer(
+                    java.nio.file.Path.of(getArgValue(args, "--data-dir", "worker-data")), port);
             worker.start();
             return;
         }
@@ -51,14 +49,16 @@ public class DamengToStarRocksApp {
         }
 
         if (hasFlag(args, "--replay-dlq")) {
-            throw new IllegalStateException("Unsafe historical replay disabled; use --inspect-dlq and fix/resume or reconcile from source");
+            throw new IllegalStateException(
+                    "Unsafe historical replay disabled; use --inspect-dlq and fix/resume or reconcile from source");
         }
         if (hasFlag(args, "--inspect-dlq")) {
             String file = getArgValue(args, "--inspect-dlq", null);
             if (file == null) throw new IllegalArgumentException("Usage: --inspect-dlq incident.json");
             var report = com.dm8.cdc.sink.jdbc.JdbcDeadLetterReplay.inspect(java.nio.file.Path.of(file));
             System.out.println(new com.fasterxml.jackson.databind.ObjectMapper()
-                    .writerWithDefaultPrettyPrinter().writeValueAsString(report));
+                    .writerWithDefaultPrettyPrinter()
+                    .writeValueAsString(report));
             return;
         }
 
@@ -80,8 +80,7 @@ public class DamengToStarRocksApp {
         }
         boolean remote = remoteCluster != null && !remoteCluster.isBlank();
         if (remote && checkpointDir != null) {
-            throw new IllegalArgumentException(
-                    "--checkpoint-dir 只用于内置 MiniCluster；远程集群的检查点与恢复请在该集群上配置");
+            throw new IllegalArgumentException("--checkpoint-dir 只用于内置 MiniCluster；远程集群的检查点与恢复请在该集群上配置");
         }
         LOG.info("Loading Flink CDC 3.7.0 Pipeline YAML: {}", f.getAbsolutePath());
 
@@ -101,10 +100,12 @@ public class DamengToStarRocksApp {
         } else {
             if (checkpointDir != null) {
                 java.nio.file.Path dir = java.nio.file.Path.of(checkpointDir);
-                FlinkRecovery.enableRetainedCheckpoints(flinkCfg, dir).ifPresentOrElse(
-                        c -> LOG.info("Resuming from retained checkpoint #{} at {}", c.id(), c.directory()),
-                        () -> LOG.info("No complete checkpoint under {}; starting with the YAML startup mode",
-                                dir.toAbsolutePath()));
+                FlinkRecovery.enableRetainedCheckpoints(flinkCfg, dir)
+                        .ifPresentOrElse(
+                                c -> LOG.info("Resuming from retained checkpoint #{} at {}", c.id(), c.directory()),
+                                () -> LOG.info(
+                                        "No complete checkpoint under {}; starting with the YAML startup mode",
+                                        dir.toAbsolutePath()));
             }
             composer = FlinkPipelineComposer.ofMiniCluster(flinkCfg, Collections.emptyList());
             LOG.info("Starting Flink CDC 3.7.0 Pipeline on local MiniCluster...");
@@ -145,8 +146,7 @@ public class DamengToStarRocksApp {
 
     private static boolean hasFlag(String[] args, String flag) {
         for (String a : args) {
-            if (flag.equals(a))
-                return true;
+            if (flag.equals(a)) return true;
         }
         return false;
     }

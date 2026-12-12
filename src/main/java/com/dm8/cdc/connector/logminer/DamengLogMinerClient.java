@@ -1,10 +1,6 @@
 package com.dm8.cdc.connector.logminer;
 
 import com.dm8.cdc.connector.config.DamengSourceConfig;
-import org.apache.flink.cdc.common.event.TableId;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
@@ -19,6 +15,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.apache.flink.cdc.common.event.TableId;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * 达梦 8 (DM8) 实时 LogMiner 日志挖掘客户端，底层基于 {@code DBMS_LOGMNR} 系统包与
@@ -49,6 +48,7 @@ public class DamengLogMinerClient {
 
     /** V$LOGMNR_CONTENTS.OPERATION_CODE 枚举常量（兼容 Oracle LogMiner 协议） */
     public static final int OP_INSERT = 1;
+
     public static final int OP_DELETE = 2;
     public static final int OP_UPDATE = 3;
     public static final int OP_DDL = 5;
@@ -115,8 +115,7 @@ public class DamengLogMinerClient {
         public final long scannedEndScn;
         public final long safeCheckpointScn;
 
-        public PollResult(
-                List<LogEntry> committedEntries, long scannedEndScn, long safeCheckpointScn) {
+        public PollResult(List<LogEntry> committedEntries, long scannedEndScn, long safeCheckpointScn) {
             this.committedEntries = committedEntries;
             this.scannedEndScn = scannedEndScn;
             this.safeCheckpointScn = safeCheckpointScn;
@@ -147,13 +146,11 @@ public class DamengLogMinerClient {
      * 挖掘 {@code (lastScannedScn, endScn]} 区间内已提交事务变更，并将监控表的 {@code SEG_OWNER}/{@code TABLE_NAME}
      * 过滤条件直接下推至 {@code V$LOGMNR_CONTENTS} SQL 的 {@code WHERE} 子句，大幅降低高并发全库归档场景下的网络传输与解析开销。
      */
-    public PollResult pollNextBatch(
-            Connection conn, long lastScannedScn, Collection<TableId> trackedTables)
+    public PollResult pollNextBatch(Connection conn, long lastScannedScn, Collection<TableId> trackedTables)
             throws SQLException {
         long currentScn = getCurrentScn(conn);
         if (currentScn <= lastScannedScn) {
-            return new PollResult(
-                    List.of(), lastScannedScn, computeSafeCheckpointScn(lastScannedScn));
+            return new PollResult(List.of(), lastScannedScn, computeSafeCheckpointScn(lastScannedScn));
         }
 
         long requestedEndScn = Math.min(currentScn, lastScannedScn + config.getLogMinerScnBatchSize());
@@ -163,8 +160,7 @@ public class DamengLogMinerClient {
                     "No archive log covers SCN window ({}, {}], waiting for DM8 archive flush.",
                     lastScannedScn,
                     requestedEndScn);
-            return new PollResult(
-                    List.of(), lastScannedScn, computeSafeCheckpointScn(lastScannedScn));
+            return new PollResult(List.of(), lastScannedScn, computeSafeCheckpointScn(lastScannedScn));
         }
         // 将实际挖掘终点钳位到已落盘归档日志的最大 NEXT_CHANGE#，防止高并发瞬间跳过尚未归档的 SCN 区间
         long targetEndScn = Math.min(requestedEndScn, archiveWindow.maxCoveredScn);
@@ -183,8 +179,8 @@ public class DamengLogMinerClient {
             }
 
             // Start LogMiner over the target SCN range
-            try (CallableStatement cs = conn.prepareCall(
-                    "{call DBMS_LOGMNR.START_LOGMNR(STARTSCN => ?, ENDSCN => ?, OPTIONS => ?)}")) {
+            try (CallableStatement cs =
+                    conn.prepareCall("{call DBMS_LOGMNR.START_LOGMNR(STARTSCN => ?, ENDSCN => ?, OPTIONS => ?)}")) {
                 cs.setLong(1, lastScannedScn + 1);
                 cs.setLong(2, targetEndScn);
                 cs.setInt(3, DM_LOGMNR_OPTIONS);
@@ -206,17 +202,18 @@ public class DamengLogMinerClient {
                     }
                 }
             }
-            boolean pushSchemas = !pushdownSchemas.isEmpty() && pushdownSchemas.size() <= 100
-                    && config.hasOnlyExactTablePatterns();
+            boolean pushSchemas =
+                    !pushdownSchemas.isEmpty() && pushdownSchemas.size() <= 100 && config.hasOnlyExactTablePatterns();
             boolean pushTables = pushSchemas && !pushdownTables.isEmpty() && pushdownTables.size() <= 500;
 
-            StringBuilder queryBuilder = new StringBuilder(
-                    "SELECT SCN, OPERATION, OPERATION_CODE, ROLL_BACK, SEG_OWNER, TABLE_NAME, "
+            StringBuilder queryBuilder =
+                    new StringBuilder("SELECT SCN, OPERATION, OPERATION_CODE, ROLL_BACK, SEG_OWNER, TABLE_NAME, "
                             + "XID, CSF, TIMESTAMP, SQL_REDO "
                             + "FROM V$LOGMNR_CONTENTS "
                             + "WHERE SCN > ? AND SCN <= ? ");
             if (pushSchemas) {
-                queryBuilder.append("AND (OPERATION_CODE IN (6, 7, 36) OR (OPERATION_CODE IN (1, 2, 3, 5) AND SEG_OWNER IN (");
+                queryBuilder.append(
+                        "AND (OPERATION_CODE IN (6, 7, 36) OR (OPERATION_CODE IN (1, 2, 3, 5) AND SEG_OWNER IN (");
                 appendPlaceholders(queryBuilder, pushdownSchemas.size());
                 queryBuilder.append(")");
                 if (pushTables) {
@@ -308,20 +305,14 @@ public class DamengLogMinerClient {
                                 java.sql.Timestamp ts = rs.getTimestamp("TIMESTAMP");
                                 long tsMs = ts != null ? ts.getTime() : System.currentTimeMillis();
                                 LogEntry entry = new LogEntry(
-                                        scn,
-                                        opCode,
-                                        rs.getString("OPERATION"),
-                                        owner,
-                                        table,
-                                        xid,
-                                        fullSql,
-                                        tsMs);
+                                        scn, opCode, rs.getString("OPERATION"), owner, table, xid, fullSql, tsMs);
                                 if (xid == null || xid.isBlank()) {
                                     // Auto-committed / standalone entry
                                     committed.add(entry);
                                 } else {
                                     openTransactions
-                                            .computeIfAbsent(xid, k -> new TxBuffer(scn)).entries
+                                            .computeIfAbsent(xid, k -> new TxBuffer(scn))
+                                            .entries
                                             .add(entry);
                                 }
                                 break;
@@ -342,7 +333,8 @@ public class DamengLogMinerClient {
         }
 
         // Prune empty stale open transactions to avoid unbounded checkpoint lag
-        openTransactions.entrySet()
+        openTransactions
+                .entrySet()
                 .removeIf(e -> e.getValue().entries.isEmpty() && targetEndScn - e.getValue().startScn > 10000);
 
         return new PollResult(committed, targetEndScn, computeSafeCheckpointScn(targetEndScn));
@@ -377,8 +369,7 @@ public class DamengLogMinerClient {
         }
     }
 
-    private ArchiveWindow findArchiveLogs(Connection conn, long fromScn, long toScn)
-            throws SQLException {
+    private ArchiveWindow findArchiveLogs(Connection conn, long fromScn, long toScn) throws SQLException {
         List<String> paths = new ArrayList<>();
         long maxNextChange = -1L;
         String sql = "SELECT NAME, NEXT_CHANGE# FROM V$ARCHIVED_LOG "

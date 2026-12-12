@@ -47,3 +47,41 @@ GET /api/workers returns cached observations (requires normal login). PUT /api/w
 Static trusted registry, no unauthenticated registration, no multi-controller consensus, no storage-level fencing. Shared checkpoint relocation (MinIO/HDFS) and automatic failover require actual state-compatibility and sink fencing tests; do not edit assignment files or start duplicates on another node. Docker deployment templates require real source/target integration validation. See DEPLOYMENT.md for non-container modes.
 
 Linux CI builds the runtime image, launches standalone and a controller with two TLS Worker sidecars, probes the authenticated worker APIs and checks volume persistence/restart. The smoke test uses ephemeral secrets and certificates and removes its own isolated project volumes. This is deployment verification, not real CDC workload validation.
+
+
+## Multi-Controller HA (Active / Standby) & Air-Gapped Intranet Deployment
+
+For government intranet production deployments requiring active/standby controller failover with zero external network dependencies, use `deploy/compose.ha.yaml` together with `deploy/ha-nginx.conf.example` and `deploy/postgres-platform-store.sql`.
+
+### 1. Metadata, Lease & Shared Session Schema (PostgreSQL)
+Initialize `deploy/postgres-platform-store.sql` once in the metadata PostgreSQL database. It creates:
+- `public.datasyncpilot_platform_state`: shared AES-256-GCM encrypted platform configuration with optimistic CAS `version`.
+- `public.datasyncpilot_task_lease`: DB-clock (`clock_timestamp()`) monotonic epoch lease table shared by controller leader election and StarRocks/PostgreSQL task fencing.
+- `public.datasyncpilot_sessions`: SHA-256 hashed Bearer session table (no plaintext tokens stored) so administrators stay logged in seamlessly across active/standby failover.
+
+### 2. Key Environment Variables
+| Variable | Purpose | Default |
+| :--- | :--- | :--- |
+| `CDC_META_DB_URL` / `USER` / `PASSWORD` | Enable PostgreSQL shared metadata, HA leases, StarRocks fencing, and shared sessions | Unset (local JSON file) |
+| `CDC_HA_ENABLED` | Enable active/standby controller leader election (`true`/`false`) | `false` |
+| `CDC_CONTROLLER_ID` | Unique node identifier reported in `/api/health` and `/api/ready` | Auto-generated |
+| `CDC_HA_LEASE_TTL_SECONDS` | Leader lease TTL in seconds (5–180); failover occurs after TTL expiry | `20` |
+| `CDC_TRUSTED_PROXIES` | Comma-separated IP/CIDR whitelist for trusted intranet Nginx/SLB `X-Forwarded-For` parsing | Unset (direct peer IP only) |
+| `CDC_MASTER_KEY` / `CDC_MASTER_KEY_PREVIOUS` | AES-256-GCM master key and optional previous key for zero-downtime transparent re-encryption | Auto-generated `.master.key` |
+| `CDC_INBOX_ROOT` | Container mount path for scheduled CSV/XLSX directory watch auto-import | `/opt/datasyncpilot/inbox` |
+| `CDC_JDBC_BATCH_WORKERS` | Bounded concurrent worker threads for no-binlog JDBC batch sync (1–8) | `2` |
+
+### 3. Probes, Intranet Metrics & Offline Transfer
+- **Liveness**: `GET /api/health` (HTTP `200`, includes `haEnabled`, `controllerRole`, `controllerNodeId`, `controllerEpoch`).
+- **Readiness / HA Routing**: `GET /api/ready` (HTTP `200` on active `LEADER`, HTTP `503` on `STANDBY`; standby nodes reject mutating requests with HTTP `503`).
+- **Intranet Prometheus Metrics**: `GET /metrics` (Prometheus 0.0.4 text format, zero external dependencies).
+- **Offline Image Export/Import**:
+  ```bash
+  python3 deploy/package-runtime.py
+  unzip -q target/dist/datasyncpilot-runtime.zip -d /tmp/dsp-ctx
+  docker build -t datasyncpilot:v1.0 -f deploy/Dockerfile /tmp/dsp-ctx/datasyncpilot
+  docker save datasyncpilot:v1.0 | gzip > datasyncpilot-v1.0.tar.gz
+  # On air-gapped intranet host:
+  docker load -i datasyncpilot-v1.0.tar.gz
+  docker compose -f deploy/compose.ha.yaml up -d
+  ```

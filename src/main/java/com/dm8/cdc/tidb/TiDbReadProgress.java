@@ -11,7 +11,9 @@ import java.util.function.Function;
 /** Reader-thread state. Persist only the result of snapshot(), after output delivery. */
 final class TiDbReadProgress {
     record Table(String schema, String name) {}
+
     record RowKey(Table table, String canonicalPrimaryKey) {}
+
     record Snapshot(long nextOffset, BigInteger resolved, Map<RowKey, BigInteger> latest) {
         Snapshot {
             latest = Map.copyOf(latest);
@@ -37,15 +39,14 @@ final class TiDbReadProgress {
         return new Snapshot(nextOffset, resolved, latest);
     }
 
-    record Batch(long nextOffset, BigInteger resolved, Map<RowKey, BigInteger> updates,
-                 List<TiCdcOpenProtocol.Row> rows) {}
+    record Batch(
+            long nextOffset, BigInteger resolved, Map<RowKey, BigInteger> updates, List<TiCdcOpenProtocol.Row> rows) {}
 
     /**
      * Validate and stage a whole Kafka record. The key resolver must return all identities
      * touched by each row, including both old and new keys for a primary key change.
      */
-    Batch stage(long offset, List<TiCdcOpenProtocol.Event> events,
-                Function<TiCdcOpenProtocol.Row, List<RowKey>> keys) {
+    Batch stage(long offset, List<TiCdcOpenProtocol.Event> events, Function<TiCdcOpenProtocol.Row, List<RowKey>> keys) {
         if (pending != null || offset < nextOffset) {
             throw new IllegalStateException("Unexpected TiDB record offset " + offset);
         }
@@ -59,16 +60,18 @@ final class TiDbReadProgress {
             }
             if (event.tso().compareTo(snapshotTso) <= 0) continue;
             if (event instanceof TiCdcOpenProtocol.Ddl ddl) {
-                boolean affectsSelection = tables.stream().anyMatch(table ->
-                        (ddl.schema().isEmpty() || ddl.schema().equals(table.schema()))
-                                && (ddl.table().isEmpty() || ddl.table().equals(table.name())));
+                boolean affectsSelection = tables.stream()
+                        .anyMatch(
+                                table -> (ddl.schema().isEmpty() || ddl.schema().equals(table.schema()))
+                                        && (ddl.table().isEmpty() || ddl.table().equals(table.name())));
                 if (affectsSelection) {
                     throw new IllegalStateException("Unsupported TiDB DDL at offset " + offset);
                 }
                 continue;
             }
             var row = (TiCdcOpenProtocol.Row) event;
-            if (!tables.contains(new Table(row.schema(), row.table())) || row.tso().compareTo(watermark) < 0) {
+            if (!tables.contains(new Table(row.schema(), row.table()))
+                    || row.tso().compareTo(watermark) < 0) {
                 continue;
             }
             List<RowKey> identities = keys.apply(row).stream().distinct().toList();
@@ -76,10 +79,12 @@ final class TiDbReadProgress {
             // One transaction shares one commit TSO and may touch a key several times (DELETE a +
             // INSERT a, split PK swaps). Only strictly older events are superseded; a same-TSO replay
             // re-emits the whole transaction, which is idempotent for upsert targets.
-            long alreadyDelivered = identities.stream().filter(key -> {
-                BigInteger previous = updates.getOrDefault(key, latest.get(key));
-                return previous != null && row.tso().compareTo(previous) < 0;
-            }).count();
+            long alreadyDelivered = identities.stream()
+                    .filter(key -> {
+                        BigInteger previous = updates.getOrDefault(key, latest.get(key));
+                        return previous != null && row.tso().compareTo(previous) < 0;
+                    })
+                    .count();
             if (alreadyDelivered == identities.size()) continue;
             if (alreadyDelivered != 0) {
                 throw new IllegalStateException("Partially superseded TiDB primary key change at offset " + offset);

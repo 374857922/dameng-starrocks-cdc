@@ -52,6 +52,7 @@ public final class PlatformModels {
         public boolean dlqEnabled;
         public Boolean truncateOversizedStarRocksText; // null uses the route default
         public boolean postgresFencing; // opt-in managed PostgreSQL lease, fixed schema only
+        public boolean starRocksFencing; // opt-in StarRocks epoch-scoped lease fencing via coordination PostgreSQL
         public boolean allowKeyless; // explicit opt-in; duplicates and broad deletes are possible
         public String startupMode = "initial"; // initial, latest-offset, specific-offset
         public long specificScn = -1L;
@@ -65,9 +66,11 @@ public final class PlatformModels {
         public int snapshotChunkSize = 100000;
         /** 达梦 8 全量快照每片之间的柔和休眠限速（毫秒，0=不限速；白天补跑建议 200~500 防打爆省厅库） */
         public long snapshotChunkSleepMs = 0L;
+
         public long snapshotBatchDelayMs; // direct Debezium snapshot only
         /** 通用 JDBC 目标库每批提交条数（默认 1000，省厅大并发建议 1000~2000 减少 COMMIT 刷盘） */
         public int sinkBatchSize = 1000;
+
         public int sinkBatchMaxMiB = 8;
         public int sinkEventMaxMiB = 32;
         /** 通用 JDBC 目标库是否自动建表（省厅已提前建好 LIST 分区表时建议关闭） */
@@ -90,12 +93,14 @@ public final class PlatformModels {
         public String rowFilter = "";
         /** 选表时采集的源表主键映射（SCHEMA.TABLE -> 主键列清单），用于自动生成联合主键 */
         public Map<String, List<String>> tablePrimaryKeys = new LinkedHashMap<>();
+
         public String remoteFlinkCluster = ""; // blank = built-in MiniCluster
         public String workerNode = ""; // blank = local/direct remote; AUTO or configured worker ID
         /** 是否开启开机/服务重启自动恢复（仅对内置模式且曾处于运行状态的任务生效，优先从最近 Checkpoint 断点续传） */
         public boolean autoResumeOnBoot;
         /** 平台持久化维护的期望运行态：用户点击启动置 true，手动停止/重置位点置 false，异常宕机重启时保持 true */
         public boolean desiredRunning;
+
         public com.dm8.cdc.tidb.TiDbHandoff.State tiDbHandoff;
         public String groupParentId; // managed by the store
         public boolean groupContainer; // original task retained for history, never executable

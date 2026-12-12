@@ -1,6 +1,5 @@
 package com.dm8.cdc.sink.jdbc;
 
-import org.apache.flink.cdc.common.event.TableId;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.ResultSet;
@@ -9,14 +8,15 @@ import java.sql.SQLException;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.apache.flink.cdc.common.event.TableId;
 
 /** A logical key in a CDC schema is not proof of a physical uniqueness constraint in the target. */
 final class JdbcPrimaryKeyGuard {
     private JdbcPrimaryKeyGuard() {}
 
-    static void verify(Connection conn, JdbcDialect dialect, TableId table, List<String> keys)
-            throws SQLException {
-        String columns = String.join(", ", keys.stream().map(dialect::quoteIdentifier).toList());
+    static void verify(Connection conn, JdbcDialect dialect, TableId table, List<String> keys) throws SQLException {
+        String columns =
+                String.join(", ", keys.stream().map(dialect::quoteIdentifier).toList());
         String sql = "SELECT " + columns + " FROM " + dialect.qualifyTable(table) + " WHERE 1=0";
         try (var statement = conn.createStatement()) {
             statement.setQueryTimeout(30);
@@ -32,11 +32,13 @@ final class JdbcPrimaryKeyGuard {
                 Set<String> physical = new HashSet<>();
                 String primaryIndex = null;
                 try (var rows = metadata.getPrimaryKeys(catalog, schema, name)) {
-                    if (rows == null) throw new SQLException("Target primary-key metadata is unavailable for " + table.identifier());
+                    if (rows == null)
+                        throw new SQLException("Target primary-key metadata is unavailable for " + table.identifier());
                     while (rows.next()) {
                         requireTable(rows, catalog, schema, name, table);
                         String pkName = rows.getString("PK_NAME");
-                        if (blank(pkName) || (primaryIndex != null && !primaryIndex.equals(pkName))
+                        if (blank(pkName)
+                                || (primaryIndex != null && !primaryIndex.equals(pkName))
                                 || !physical.add(rows.getString("COLUMN_NAME"))) {
                             throw new SQLException("Ambiguous target primary-key metadata for " + table.identifier());
                         }
@@ -84,8 +86,11 @@ final class JdbcPrimaryKeyGuard {
     }
 
     static void requireMatch(Set<String> expected, Set<String> physical, int keyCount) throws SQLException {
-        if (expected.size() != keyCount || expected.stream().anyMatch(java.util.Objects::isNull) || !expected.equals(physical)) {
-            throw new SQLException("Target physical primary key does not match CDC schema; refusing unsafe JDBC writes");
+        if (expected.size() != keyCount
+                || expected.stream().anyMatch(java.util.Objects::isNull)
+                || !expected.equals(physical)) {
+            throw new SQLException(
+                    "Target physical primary key does not match CDC schema; refusing unsafe JDBC writes");
         }
     }
 
@@ -99,10 +104,18 @@ final class JdbcPrimaryKeyGuard {
         }
     }
 
-    static void requireUniqueIndexesSafe(ResultSet rows, String catalog, String schema, String name, TableId table,
-                                         String primaryIndex, Set<String> physical) throws SQLException {
+    static void requireUniqueIndexesSafe(
+            ResultSet rows,
+            String catalog,
+            String schema,
+            String name,
+            TableId table,
+            String primaryIndex,
+            Set<String> physical)
+            throws SQLException {
         Set<String> indexColumns = new HashSet<>();
-        if (rows == null) throw new SQLException("Target unique-index metadata is unavailable for " + table.identifier());
+        if (rows == null)
+            throw new SQLException("Target unique-index metadata is unavailable for " + table.identifier());
         while (rows.next()) {
             short type = rows.getShort("TYPE");
             if (rows.wasNull()) throw new SQLException("Unverified target index type for " + table.identifier());
@@ -128,13 +141,14 @@ final class JdbcPrimaryKeyGuard {
                 + index + "); JDBC upsert recovery requires the primary key as the sole uniqueness constraint");
     }
 
-    private static void requireMySqlUniqueIndex(Connection conn, JdbcDialect dialect, TableId table, Set<String> physical)
-            throws SQLException {
+    private static void requireMySqlUniqueIndex(
+            Connection conn, JdbcDialect dialect, TableId table, Set<String> physical) throws SQLException {
         // JDBC metadata omits Sub_part; native SHOW also exposes functional indexes with NULL column names.
         Set<String> columns = new HashSet<>();
         try (var statement = conn.createStatement()) {
             statement.setQueryTimeout(30);
-            try (var rows = statement.executeQuery("SHOW INDEX FROM " + dialect.qualifyTable(table) + " WHERE Non_unique = 0")) {
+            try (var rows = statement.executeQuery(
+                    "SHOW INDEX FROM " + dialect.qualifyTable(table) + " WHERE Non_unique = 0")) {
                 while (rows.next()) {
                     String index = rows.getString("Key_name");
                     if (!"PRIMARY".equals(index)) throw secondaryIndex(table, index);
@@ -156,7 +170,8 @@ final class JdbcPrimaryKeyGuard {
             throws SQLException {
         // DM JDBC getIndexInfo joins indexes to table columns and can omit expression-only indexes.
         // PK_NAME may also name the constraint rather than its backing index.
-        String sql = """
+        String sql =
+                """
                 SELECT idx.NAME, CASE WHEN pk.INDEXID IS NULL THEN 0 ELSE 1 END
                 FROM SYS.SYSOBJECTS tab
                 JOIN SYS.SYSOBJECTS sch ON sch.ID = tab.SCHID
@@ -175,7 +190,8 @@ final class JdbcPrimaryKeyGuard {
                     if (rows.getInt(2) != 1 || primary) throw secondaryIndex(table, rows.getString(1));
                     primary = true;
                 }
-                if (!primary) throw new SQLException("Target primary-index metadata is unavailable for " + table.identifier());
+                if (!primary)
+                    throw new SQLException("Target primary-index metadata is unavailable for " + table.identifier());
             }
         }
     }

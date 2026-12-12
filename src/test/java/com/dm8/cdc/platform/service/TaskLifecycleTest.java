@@ -1,8 +1,22 @@
 package com.dm8.cdc.platform.service;
 
+import static org.junit.jupiter.api.Assertions.*;
+
 import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
 import com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig;
 import com.dm8.cdc.platform.store.PlatformStore;
+import java.io.File;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Proxy;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.apache.flink.cdc.cli.parser.YamlPipelineDefinitionParser;
 import org.apache.flink.cdc.common.pipeline.PipelineOptions;
 import org.apache.flink.configuration.CheckpointingOptions;
@@ -12,21 +26,6 @@ import org.apache.flink.configuration.RestartStrategyOptions;
 import org.apache.flink.configuration.StateRecoveryOptions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-
-import java.io.File;
-import java.lang.reflect.InvocationHandler;
-import java.lang.reflect.Proxy;
-import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.Map;
-import java.util.List;
-import java.util.Set;
-
-import static org.junit.jupiter.api.Assertions.*;
 
 class TaskLifecycleTest {
     private static final String JOB_A = "0123456789abcdef0123456789abcdef";
@@ -39,17 +38,24 @@ class TaskLifecycleTest {
     void startupTargetNamespaceChecksUseOnlyUnfilteredNamespaceQueries() throws Exception {
         var starRocks = namespaceConnection("SHOW DATABASES", List.of("analytics"));
         DiagnosticService.requireTargetNamespaces(starRocks, "starrocks", Set.of("analytics"));
-        assertTrue(assertThrows(IllegalStateException.class, () ->
-                DiagnosticService.requireTargetNamespaces(starRocks, "starrocks", Set.of("analytics", "other")))
-                .getMessage().endsWith("other"));
+        assertTrue(assertThrows(
+                        IllegalStateException.class,
+                        () -> DiagnosticService.requireTargetNamespaces(
+                                starRocks, "starrocks", Set.of("analytics", "other")))
+                .getMessage()
+                .endsWith("other"));
 
         var postgres = namespaceConnection("SELECT schema_name FROM information_schema.schemata", List.of("pgdata"));
         DiagnosticService.requireTargetNamespaces(postgres, "postgres", Set.of("pgdata"));
 
         var denied = new SQLException("permission denied", "42501");
         var inaccessible = namespaceConnection("SHOW DATABASES", null, denied);
-        assertSame(denied, assertThrows(SQLException.class, () ->
-                DiagnosticService.requireTargetNamespaces(inaccessible, "starrocks", Set.of("analytics"))));
+        assertSame(
+                denied,
+                assertThrows(
+                        SQLException.class,
+                        () -> DiagnosticService.requireTargetNamespaces(
+                                inaccessible, "starrocks", Set.of("analytics"))));
     }
 
     private static Connection namespaceConnection(String query, List<String> namespaces) {
@@ -68,12 +74,13 @@ class TaskLifecycleTest {
                 default -> null;
             });
         });
-        return jdbcProxy(Connection.class, (proxy, method, args) ->
-                "createStatement".equals(method.getName()) ? statement : null);
+        return jdbcProxy(
+                Connection.class,
+                (proxy, method, args) -> "createStatement".equals(method.getName()) ? statement : null);
     }
 
     private static <T> T jdbcProxy(Class<T> type, InvocationHandler handler) {
-        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
+        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, handler));
     }
 
     @Test
@@ -126,7 +133,8 @@ class TaskLifecycleTest {
                 assertThrows(IllegalStateException.class, () -> runner.startTask("task-dm8-sr-demo"));
                 assertThrows(IllegalStateException.class, () -> runner.requireNoRepair(alias));
                 var invalid = assertThrows(IllegalArgumentException.class, () -> runner.startTask(otherTaskId));
-                assertTrue(invalid.getMessage().contains("请选择") || invalid.getMessage().contains("选择一张"));
+                assertTrue(invalid.getMessage().contains("请选择")
+                        || invalid.getMessage().contains("选择一张"));
                 assertEquals("STOPPED", runner.stopTask(otherTaskId).get("status"));
             });
             check.get(5, java.util.concurrent.TimeUnit.SECONDS);
@@ -163,7 +171,8 @@ class TaskLifecycleTest {
         var launching = new java.util.concurrent.CountDownLatch(1);
         var release = new java.util.concurrent.CountDownLatch(1);
         var runner = new TaskRunnerService(store, new DiagnosticService(), directory.resolve("checkpoints")) {
-            @Override public synchronized Map<String, Object> requestStart(String taskId) throws Exception {
+            @Override
+            public synchronized Map<String, Object> requestStart(String taskId) throws Exception {
                 launching.countDown();
                 assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS));
                 return super.queueStart(taskId);
@@ -175,8 +184,12 @@ class TaskLifecycleTest {
             assertTrue(launching.await(5, java.util.concurrent.TimeUnit.SECONDS));
             var stop = pool.submit(() -> runner.operatorStop(id));
             release.countDown();
-            assertEquals("QUEUED", start.get(5, java.util.concurrent.TimeUnit.SECONDS).get("status"));
-            assertEquals("STOPPED", stop.get(5, java.util.concurrent.TimeUnit.SECONDS).get("status"));
+            assertEquals(
+                    "QUEUED",
+                    start.get(5, java.util.concurrent.TimeUnit.SECONDS).get("status"));
+            assertEquals(
+                    "STOPPED",
+                    stop.get(5, java.util.concurrent.TimeUnit.SECONDS).get("status"));
             assertFalse(new PlatformStore(directory.toFile()).findTask(id).desiredRunning);
         } finally {
             release.countDown();
@@ -194,27 +207,37 @@ class TaskLifecycleTest {
         var phase = new com.dm8.cdc.connector.debezium.CaptureProgress.Status(
                 com.dm8.cdc.connector.debezium.CaptureProgress.Phase.STREAMING, null);
         task.captureActivity = new com.dm8.cdc.connector.debezium.CaptureProgress.Activity(now, null, 0, 0, 0);
-        assertEquals("CHECKPOINT_STALLED", TaskRunnerService.timeline(task, Map.of(), phase, true, now).get("state"));
-        assertEquals("OBSERVING", TaskRunnerService.timeline(task, Map.of(), phase, false, now).get("state"));
+        assertEquals(
+                "CHECKPOINT_STALLED",
+                TaskRunnerService.timeline(task, Map.of(), phase, true, now).get("state"));
+        assertEquals(
+                "OBSERVING",
+                TaskRunnerService.timeline(task, Map.of(), phase, false, now).get("state"));
         task.starRocksRun = "fixture";
-        assertEquals("SINK_COMMIT_DELAY", TaskRunnerService.timeline(task, Map.of(), phase, true, now).get("state"));
+        assertEquals(
+                "SINK_COMMIT_DELAY",
+                TaskRunnerService.timeline(task, Map.of(), phase, true, now).get("state"));
         task.starRocksRun = null;
         task.captureActivity = new com.dm8.cdc.connector.debezium.CaptureProgress.Activity(1, 12L, now, 0, 0);
-        assertEquals("SOURCE_IDLE", TaskRunnerService.timeline(task, Map.of(), phase, true, now).get("state"));
+        assertEquals(
+                "SOURCE_IDLE",
+                TaskRunnerService.timeline(task, Map.of(), phase, true, now).get("state"));
     }
 
     @Test
     void preflightDistinguishesFullRestoreAndIncompatiblePosition() throws Exception {
         var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
         var diagnostic = new DiagnosticService() {
-            @Override public DiagnosticReport checkDataSource(DataSourceConfig ds) {
+            @Override
+            public DiagnosticReport checkDataSource(DataSourceConfig ds) {
                 var report = new DiagnosticReport();
                 report.ok = true;
                 report.cdcReady = true;
                 return report;
             }
 
-            @Override RestoreSlotStatus restoreSlotStatus(DataSourceConfig ds, String type, String slot) {
+            @Override
+            RestoreSlotStatus restoreSlotStatus(DataSourceConfig ds, String type, String slot) {
                 assertEquals("dbz_kb_task_dm8_sr_demo", slot);
                 return RestoreSlotStatus.MISSING;
             }
@@ -249,20 +272,26 @@ class TaskLifecycleTest {
         var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
         var statuses = new java.util.HashMap<String, java.util.Map<String, Object>>();
         var runner = new TaskRunnerService(store, new DiagnosticService(), directory.resolve("checkpoints")) {
-            @Override public synchronized java.util.Map<String, Object> startTask(String id) {
+            @Override
+            public synchronized java.util.Map<String, Object> startTask(String id) {
                 var status = java.util.Map.<String, Object>of("status", "RUNNING", "capturePhase", "SNAPSHOTTING");
                 statuses.put(id, status);
                 return status;
             }
 
-            @Override public java.util.Map<String, Object> getRuntimeStatus(String id) {
+            @Override
+            public java.util.Map<String, Object> getRuntimeStatus(String id) {
                 return statuses.containsKey(id) ? statuses.get(id) : super.getRuntimeStatus(id);
             }
         };
-        var a = config("mysql"); a.host = "source-a";
-        var b = config("mysql"); b.host = "source-b";
-        var c = config("mysql"); c.host = "source-c";
-        var target = config("mysql"); target.host = "target-a";
+        var a = config("mysql");
+        a.host = "source-a";
+        var b = config("mysql");
+        b.host = "source-b";
+        var c = config("mysql");
+        c.host = "source-c";
+        var target = config("mysql");
+        target.host = "target-a";
         String sourceA = store.saveDataSource(a).id;
         String sourceB = store.saveDataSource(b).id;
         String sourceC = store.saveDataSource(c).id;
@@ -301,8 +330,10 @@ class TaskLifecycleTest {
     @Test
     void targetConflictsFindCaseAndCrossDataSourceAliasesAndAllowExplicitRoutes() {
         var store = new PlatformStore(directory.toFile(), "FixturePassword@2026");
-        var original = config("mysql"); original.host = "target.fixture";
-        var alias = config("mysql"); alias.host = "TARGET.fixture";
+        var original = config("mysql");
+        original.host = "target.fixture";
+        var alias = config("mysql");
+        alias.host = "TARGET.fixture";
         var firstTarget = store.saveDataSource(original);
         var aliasTarget = store.saveDataSource(alias);
         var first = new SyncTaskConfig();
@@ -316,13 +347,16 @@ class TaskLifecycleTest {
         proposed.sinkId = aliasTarget.id;
         proposed.targetDatabase = "WAREHOUSE";
         proposed.tables = List.of("other.Orders");
-        assertEquals("SHARED_TARGET", TargetRouteConflicts.check(store, proposed).get(0).kind());
+        assertEquals(
+                "SHARED_TARGET",
+                TargetRouteConflicts.check(store, proposed).get(0).kind());
         assertThrows(IllegalArgumentException.class, () -> TargetRouteConflicts.requireSafe(store, proposed));
         proposed.allowSharedTarget = true;
         assertDoesNotThrow(() -> TargetRouteConflicts.requireSafe(store, proposed));
         proposed.tables = List.of("other.Orders", "archive.orders");
         assertThrows(IllegalArgumentException.class, () -> TargetRouteConflicts.requireSafe(store, proposed));
-        proposed.customMappings = java.util.Map.of("other.Orders", "warehouse.orders", "archive.orders", "warehouse.orders");
+        proposed.customMappings =
+                java.util.Map.of("other.Orders", "warehouse.orders", "archive.orders", "warehouse.orders");
         assertDoesNotThrow(() -> TargetRouteConflicts.requireSafe(store, proposed));
     }
 
@@ -382,7 +416,8 @@ class TaskLifecycleTest {
 
         assertEquals(7, selected.id());
         assertEquals("filesystem", cfg.get(CheckpointingOptions.CHECKPOINT_STORAGE));
-        assertEquals(ExternalizedCheckpointRetention.RETAIN_ON_CANCELLATION,
+        assertEquals(
+                ExternalizedCheckpointRetention.RETAIN_ON_CANCELLATION,
                 cfg.get(CheckpointingOptions.EXTERNALIZED_CHECKPOINT_RETENTION));
         assertEquals(FlinkRecovery.RETAINED_CHECKPOINTS, cfg.get(CheckpointingOptions.MAX_RETAINED_CHECKPOINTS));
         assertEquals(root.toAbsolutePath().toFile(), localFile(cfg.get(CheckpointingOptions.CHECKPOINTS_DIRECTORY)));
@@ -395,7 +430,8 @@ class TaskLifecycleTest {
     void freshStartHasNoRecoveryPath() throws Exception {
         Configuration cfg = FlinkRecovery.jobConfiguration();
 
-        assertTrue(FlinkRecovery.enableRetainedCheckpoints(cfg, directory.resolve("fresh")).isEmpty());
+        assertTrue(FlinkRecovery.enableRetainedCheckpoints(cfg, directory.resolve("fresh"))
+                .isEmpty());
         assertTrue(cfg.getOptional(StateRecoveryOptions.SAVEPOINT_PATH).isEmpty());
         assertTrue(Files.isDirectory(directory.resolve("fresh")));
     }
@@ -404,27 +440,31 @@ class TaskLifecycleTest {
     void jobsUseBoundedRestartsAndStableOperatorUids() throws Exception {
         Configuration cfg = FlinkRecovery.jobConfiguration();
         assertEquals("exponential-delay", cfg.get(RestartStrategyOptions.RESTART_STRATEGY));
-        assertEquals(FlinkRecovery.MAX_RESTART_ATTEMPTS,
+        assertEquals(
+                FlinkRecovery.MAX_RESTART_ATTEMPTS,
                 cfg.get(RestartStrategyOptions.RESTART_STRATEGY_EXPONENTIAL_DELAY_ATTEMPTS));
 
-        var pipeline = new YamlPipelineDefinitionParser().parse(
-                "source:\n  type: values\nsink:\n  type: values\npipeline:\n  parallelism: 1\n",
-                FlinkRecovery.pipelineConfiguration());
-        assertEquals(FlinkRecovery.OPERATOR_UID_PREFIX,
+        var pipeline = new YamlPipelineDefinitionParser()
+                .parse(
+                        "source:\n  type: values\nsink:\n  type: values\npipeline:\n  parallelism: 1\n",
+                        FlinkRecovery.pipelineConfiguration());
+        assertEquals(
+                FlinkRecovery.OPERATOR_UID_PREFIX,
                 pipeline.getConfig().get(PipelineOptions.PIPELINE_OPERATOR_UID_PREFIX));
     }
 
     @Test
     void failureMessageShowsRootCauseAfterRestartsAreExhausted() {
         var root = new IllegalStateException("Unsupported Debezium column type TIME");
-        var suppressed = new RuntimeException(
-                "Recovery is suppressed by ExponentialDelayRestartBackoffTimeStrategy", root);
+        var suppressed =
+                new RuntimeException("Recovery is suppressed by ExponentialDelayRestartBackoffTimeStrategy", root);
         String message = TaskRunnerService.rootCauseMessage(new RuntimeException("Job execution failed.", suppressed));
 
         assertTrue(message.contains("自动重启上限"), message);
         assertTrue(message.endsWith("IllegalStateException: Unsupported Debezium column type TIME"), message);
-        assertEquals("IllegalArgumentException: bad", TaskRunnerService.rootCauseMessage(
-                new IllegalArgumentException("bad")));
+        assertEquals(
+                "IllegalArgumentException: bad",
+                TaskRunnerService.rootCauseMessage(new IllegalArgumentException("bad")));
     }
 
     @Test
@@ -453,16 +493,20 @@ class TaskLifecycleTest {
         assertEquals(true, runner.getRuntimeStatus(task.id).get("positionResetPending"));
         runner.reconcilePosition(task.id);
         assertTrue(Files.exists(dir));
-        assertThrows(IllegalStateException.class, () -> TaskRunnerService.requireCompatiblePosition(
-                dir, TaskRunnerService.positionFingerprint(task, source, sink)));
+        assertThrows(
+                IllegalStateException.class,
+                () -> TaskRunnerService.requireCompatiblePosition(
+                        dir, TaskRunnerService.positionFingerprint(task, source, sink)));
 
         retainPosition(dir, TaskRunnerService.positionFingerprint(task, source, sink));
         source.host = "other-host";
         store.saveDataSource(source);
         runner.reconcilePosition(task.id);
         assertTrue(Files.exists(dir));
-        assertThrows(IllegalStateException.class, () -> TaskRunnerService.requireCompatiblePosition(
-                dir, TaskRunnerService.positionFingerprint(task, source, sink)));
+        assertThrows(
+                IllegalStateException.class,
+                () -> TaskRunnerService.requireCompatiblePosition(
+                        dir, TaskRunnerService.positionFingerprint(task, source, sink)));
 
         retainPosition(dir, TaskRunnerService.positionFingerprint(task, source, sink));
         runner.discardPosition(task.id);
@@ -498,11 +542,14 @@ class TaskLifecycleTest {
 
     @Test
     void checkpointDirectoryRejectsPathTraversal() {
-        var runner = new TaskRunnerService(new PlatformStore(directory.resolve("data").toFile()),
-                new DiagnosticService(), directory.resolve("data/checkpoints"));
+        var runner = new TaskRunnerService(
+                new PlatformStore(directory.resolve("data").toFile()),
+                new DiagnosticService(),
+                directory.resolve("data/checkpoints"));
         assertThrows(IllegalArgumentException.class, () -> runner.checkpointDirectory("../evil"));
         assertThrows(IllegalArgumentException.class, () -> runner.checkpointDirectory(".."));
-        assertEquals(directory.resolve("data/checkpoints/task-1a2b").toAbsolutePath(),
+        assertEquals(
+                directory.resolve("data/checkpoints/task-1a2b").toAbsolutePath(),
                 runner.checkpointDirectory("task-1a2b"));
     }
 
@@ -510,15 +557,17 @@ class TaskLifecycleTest {
     void onlyAdminMaySetOrChangeRemoteCluster() {
         var incoming = new SyncTaskConfig();
         incoming.remoteFlinkCluster = "10.0.0.5:8081";
-        assertThrows(SecurityException.class,
-                () -> TaskRunnerService.authorizeRemoteCluster("OPERATOR", incoming, null));
+        assertThrows(
+                SecurityException.class, () -> TaskRunnerService.authorizeRemoteCluster("OPERATOR", incoming, null));
 
         var existing = new SyncTaskConfig();
         existing.remoteFlinkCluster = "flink-jm:8081";
-        assertThrows(SecurityException.class,
+        assertThrows(
+                SecurityException.class,
                 () -> TaskRunnerService.authorizeRemoteCluster("OPERATOR", incoming, existing));
         incoming.remoteFlinkCluster = "";
-        assertThrows(SecurityException.class,
+        assertThrows(
+                SecurityException.class,
                 () -> TaskRunnerService.authorizeRemoteCluster("OPERATOR", incoming, existing));
 
         incoming.remoteFlinkCluster = " flink-jm:8081 ";
@@ -526,13 +575,16 @@ class TaskLifecycleTest {
         assertEquals("flink-jm:8081", incoming.remoteFlinkCluster);
 
         incoming.remoteFlinkCluster = "evil.example/steal:80";
-        assertThrows(IllegalArgumentException.class,
+        assertThrows(
+                IllegalArgumentException.class,
                 () -> TaskRunnerService.authorizeRemoteCluster("ADMIN", incoming, null));
         incoming.remoteFlinkCluster = "flink-jm";
-        assertThrows(IllegalArgumentException.class,
+        assertThrows(
+                IllegalArgumentException.class,
                 () -> TaskRunnerService.authorizeRemoteCluster("ADMIN", incoming, null));
         incoming.remoteFlinkCluster = "flink-jm:70000";
-        assertThrows(IllegalArgumentException.class,
+        assertThrows(
+                IllegalArgumentException.class,
                 () -> TaskRunnerService.authorizeRemoteCluster("ADMIN", incoming, null));
         incoming.remoteFlinkCluster = "10.0.0.5:8081";
         TaskRunnerService.authorizeRemoteCluster("ADMIN", incoming, existing);
@@ -549,8 +601,8 @@ class TaskLifecycleTest {
             assertFalse(TaskRunnerService.isActive(status), status);
         }
         assertFalse(TaskRunnerService.isActive(null));
-        assertTrue(TaskRunnerService.isActive(TaskRunnerService.platformStatus(
-                org.apache.flink.api.common.JobStatus.RECONCILING)));
+        assertTrue(TaskRunnerService.isActive(
+                TaskRunnerService.platformStatus(org.apache.flink.api.common.JobStatus.RECONCILING)));
     }
 
     private static void retainPosition(Path dir, String fingerprint) throws Exception {
@@ -566,7 +618,8 @@ class TaskLifecycleTest {
     }
 
     private static File localFile(String flinkPath) {
-        return new File(new org.apache.flink.core.fs.Path(flinkPath).toUri().getPath().replaceFirst("^/(?=[A-Za-z]:)", ""));
+        return new File(
+                new org.apache.flink.core.fs.Path(flinkPath).toUri().getPath().replaceFirst("^/(?=[A-Za-z]:)", ""));
     }
 
     private static DataSourceConfig config(String type) {

@@ -1,6 +1,16 @@
 package com.dm8.cdc.connector.debezium;
 
+import static com.dm8.cdc.connector.config.DamengDataSourceOptions.DEBEZIUM_STRING_MAX_BYTES;
+import static com.dm8.cdc.connector.config.DamengDataSourceOptions.DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS;
+import static com.dm8.cdc.connector.config.DamengDataSourceOptions.SNAPSHOT_BATCH_DELAY_MS;
+import static com.dm8.cdc.kingbase.KingbaseDataSourceOptions.*;
+
 import com.dm8.cdc.kingbase.KingbaseMetadataAccessor;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.factories.DataSourceFactory;
@@ -10,23 +20,21 @@ import org.apache.flink.cdc.common.source.DataSource;
 import org.apache.flink.cdc.common.source.FlinkSourceProvider;
 import org.apache.flink.cdc.common.source.MetadataAccessor;
 
-import java.util.HashSet;
-import java.util.LinkedHashMap;
-import java.util.Set;
-import java.util.regex.Pattern;
-import java.util.stream.Collectors;
-
-import static com.dm8.cdc.connector.config.DamengDataSourceOptions.DEBEZIUM_STRING_MAX_BYTES;
-import static com.dm8.cdc.connector.config.DamengDataSourceOptions.SNAPSHOT_BATCH_DELAY_MS;
-import static com.dm8.cdc.connector.config.DamengDataSourceOptions.DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS;
-import static com.dm8.cdc.kingbase.KingbaseDataSourceOptions.*;
-
 public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
     public static final String IDENTIFIER = "kingbase-debezium";
 
-    @Override public String identifier() { return IDENTIFIER; }
-    @Override public Set<ConfigOption<?>> requiredOptions() { return KingbaseMetadataAccessor.requiredOptions(); }
-    @Override public Set<ConfigOption<?>> optionalOptions() {
+    @Override
+    public String identifier() {
+        return IDENTIFIER;
+    }
+
+    @Override
+    public Set<ConfigOption<?>> requiredOptions() {
+        return KingbaseMetadataAccessor.requiredOptions();
+    }
+
+    @Override
+    public Set<ConfigOption<?>> optionalOptions() {
         Set<ConfigOption<?>> options = new HashSet<>(KingbaseMetadataAccessor.optionalOptions());
         options.add(PUBLICATION_NAME);
         options.add(DEBEZIUM_STRING_MAX_BYTES);
@@ -91,14 +99,33 @@ public final class KingbaseDebeziumSourceFactory implements DataSourceFactory {
         }
         settings.put("slot.drop.on.stop", "false");
         settings.put("plugin.name", plugin);
-        settings.put("table.include.list", schemas.keySet().stream()
-                .map(table -> Pattern.quote(table.getSchemaName() + "." + table.getTableName()))
-                .collect(Collectors.joining(",")));
-        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes, config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS),config.get(SNAPSHOT_BATCH_DELAY_MS));
+        settings.put(
+                "table.include.list",
+                schemas.keySet().stream()
+                        .map(table -> Pattern.quote(table.getSchemaName() + "." + table.getTableName()))
+                        .collect(Collectors.joining(",")));
+        var source = new DirectDamengSource(
+                settings,
+                schemas,
+                worker,
+                stringMaxBytes,
+                config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS),
+                config.get(SNAPSHOT_BATCH_DELAY_MS));
         return new DataSource() {
-            @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
-            @Override public MetadataAccessor getMetadataAccessor() { return metadata; }
-            @Override public boolean isParallelMetadataSource() { return false; }
+            @Override
+            public FlinkSourceProvider getEventSourceProvider() {
+                return FlinkSourceProvider.of(source);
+            }
+
+            @Override
+            public MetadataAccessor getMetadataAccessor() {
+                return metadata;
+            }
+
+            @Override
+            public boolean isParallelMetadataSource() {
+                return false;
+            }
         };
     }
 }

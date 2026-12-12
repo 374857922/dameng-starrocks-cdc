@@ -1,7 +1,5 @@
 package com.dm8.cdc.connector.source;
 
-import org.apache.flink.core.io.SimpleVersionedSerializer;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -9,6 +7,7 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import org.apache.flink.core.io.SimpleVersionedSerializer;
 
 /** {@link DamengSplit} 版本化序列化器（v2 支持大表分片断点续传，同时向前兼容 v1 历史 Checkpoint）。 */
 public class DamengSplitSerializer implements SimpleVersionedSerializer<DamengSplit> {
@@ -66,12 +65,7 @@ public class DamengSplitSerializer implements SimpleVersionedSerializer<DamengSp
             String inProgressTable = in.readBoolean() ? in.readUTF() : null;
             String lastChunkPkValue = in.readBoolean() ? in.readUTF() : null;
             return new DamengSplit(
-                    splitId,
-                    snapshotCompleted,
-                    lastCommittedScn,
-                    completed,
-                    inProgressTable,
-                    lastChunkPkValue);
+                    splitId, snapshotCompleted, lastCommittedScn, completed, inProgressTable, lastChunkPkValue);
         }
     }
 }

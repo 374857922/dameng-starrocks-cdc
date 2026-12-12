@@ -1,7 +1,6 @@
 package com.dm8.cdc.platform.service;
 
 import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
-
 import java.util.Set;
 
 /** Connector families whose platform behaviour differs from JDBC databases. */
@@ -39,7 +38,8 @@ public final class ConnectorTypes {
     /** DM sources still on the removed self-built LogMiner capture (explicit {@code logminer} or legacy blank engine). */
     public static boolean isDeprecatedDamengSource(DataSourceConfig source) {
         return "dameng".equalsIgnoreCase(source.type)
-                && (source.captureEngine == null || source.captureEngine.isBlank()
+                && (source.captureEngine == null
+                        || source.captureEngine.isBlank()
                         || "logminer".equals(source.captureEngine));
     }
 }

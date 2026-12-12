@@ -87,12 +87,14 @@
             <header class="topbar">
                 <h2 id="page-title">平台概览</h2>
                 <div class="topbar-actions">
+                    <span id="ha-status-pill" class="engine-pill hidden">控制器就绪</span>
                     <span class="engine-pill">实时引擎在线</span>
                     <button id="refresh-btn" class="btn btn-outline btn-sm">↻ 刷新</button>
                     <button type="button" class="btn btn-outline btn-sm theme-toggle-btn" data-action="toggle-theme">☀️ 浅色主题</button>
                 </div>
             </header>
 
+            <div id="standby-readonly-banner" class="standby-banner hidden"></div>
             <div id="toast" class="toast hidden"></div>
 
             <!-- Tab 1: 概览 -->
@@ -127,6 +129,8 @@
                         </div>
                     </div>
                 </div>
+
+                <div id="dashboard-ha-summary" class="dashboard-ha-strip" role="status">正在探测控制器高可用状态...</div>
 
                 <div class="stats-grid">
                     <div class="stat-card stat-cyan">
@@ -199,6 +203,16 @@
                 <div class="list-toolbar">
                     <div class="list-filters">
                         <input id="datasources-search" type="search" aria-label="搜索数据源" placeholder="搜索名称、地址或数据库类型">
+                        <select id="datasources-type-filter" aria-label="按数据库类型筛选">
+                            <option value="">全部数据库类型</option>
+                            <option value="dameng">达梦 8 (DM8)</option>
+                            <option value="kingbase">人大金仓 (KingbaseES)</option>
+                            <option value="starrocks">StarRocks</option>
+                            <option value="postgres">PostgreSQL</option>
+                            <option value="mysql">MySQL</option>
+                            <option value="sqlserver">SQL Server</option>
+                            <option value="oracle">Oracle</option>
+                        </select>
                     </div>
                     <button class="btn btn-primary" data-action="open-ds-modal">+ 新增数据源</button>
                 </div>
@@ -227,10 +241,12 @@
                     </div>
                     <button class="btn btn-primary" data-action="open-task-modal">+ 新建同步任务</button>
                 </div>
-                <details class="card">
+                <details class="card worker-status-card">
                     <summary>独立 Worker 节点状态（周期探测 / 维护模式）</summary>
-                    <button class="btn btn-outline btn-sm" data-action="refresh-workers">刷新节点</button>
-                    <button class="btn btn-outline btn-sm" data-action="reload-workers">重载可信节点配置（管理员）</button>
+                    <div class="parity-inline-actions" style="margin: 10px 0;">
+                        <button class="btn btn-outline btn-sm" data-action="refresh-workers">刷新节点</button>
+                        <button class="btn btn-outline btn-sm" data-action="reload-workers">重载可信节点配置（管理员）</button>
+                    </div>
                     <div id="workers-status" class="code-box">未刷新</div>
                 </details>
                 <div class="list-toolbar task-bulk-toolbar">
@@ -285,12 +301,51 @@
                     </div>
                     <div class="card-body" id="csv-import-history" aria-live="polite"></div>
                 </div>
+                <div class="card">
+                    <div class="card-header">
+                        <h3>Docker 挂载目录定时扫描入库（CSV / XLSX 自动归档）</h3>
+                        <button type="button" class="btn btn-outline btn-sm" id="inbox-refresh">刷新列表</button>
+                    </div>
+                    <div class="card-body">
+                        <p class="parity-hint">自动扫描容器挂载目录（<code>CDC_INBOX_ROOT</code>，默认 <code>/opt/datasyncpilot/inbox</code>）下的子目录，按文件 SHA-256 防重，成功后移入 <code>processed/</code>，失败移入 <code>failed/</code>。</p>
+                        <form id="inbox-watch-form">
+                            <div class="form-row">
+                                <label>任务名称<input id="inbox-name" required maxlength="128" placeholder="例如 每日委办局报表入库"></label>
+                                <label>子目录（相对挂载根）<input id="inbox-subdir" required maxlength="128" placeholder="例如 daily_reports"></label>
+                                <label>目标数据源<select id="inbox-sink" required></select></label>
+                            </div>
+                            <div class="form-row">
+                                <label>目标库 / Schema<input id="inbox-database" required maxlength="64" placeholder="如 ods_gov 或 public"></label>
+                                <label>目标表<input id="inbox-table" required maxlength="64" placeholder="已存在目标表名"></label>
+                                <label>写入模式<select id="inbox-mode"><option value="INSERT">插入 (INSERT)</option><option value="UPSERT">按主键更新 (UPSERT)</option></select></label>
+                            </div>
+                            <div class="form-row">
+                                <label>扫描间隔（分钟，0 为手动）<input id="inbox-interval" type="number" min="0" max="1440" value="15"></label>
+                                <label>Cron 表达式（UTC 5段，优先于间隔）<input id="inbox-cron" maxlength="128" placeholder="例如 0 18 * * *"></label>
+                                <button type="submit" class="btn btn-primary">创建目录定时任务</button>
+                            </div>
+                        </form>
+                        <p id="inbox-message" role="status"></p>
+                        <div id="inbox-list"></div>
+                    </div>
+                </div>
             </section>
 
             <section id="tab-jdbc-batch" class="tab-panel hidden">
                 <div class="card">
-                    <h3>JDBC 定时同步（实验版）</h3>
-                    <p>无需开启 MySQL Binlog。MySQL 源无需 Binlog；目标可选 MySQL、StarRocks、PostgreSQL、金仓、达梦（跨库实验适配，预建表且严格检查类型）。请确保目标无其他写入者。</p>
+                    <div class="card-header">
+                        <h3>非 CDC 定时同步调度总览</h3>
+                        <div class="card-header-actions">
+                            <button class="btn btn-outline btn-sm" type="button" id="non-cdc-overview-refresh">刷新总览</button>
+                            <button class="btn btn-outline btn-sm" type="button" id="non-cdc-pause-all">维护窗口：全部暂停</button>
+                            <button class="btn btn-secondary btn-sm" type="button" id="non-cdc-resume-all">全部恢复</button>
+                        </div>
+                    </div>
+                    <p id="non-cdc-overview-summary" class="parity-hint" role="status">正在加载非 CDC 定时同步总览...</p>
+                </div>
+                <div class="card">
+                    <h3>JDBC 无日志定时同步</h3>
+                    <p>无需归档日志或 Binlog 权限。源库支持 MySQL、达梦 8、人大金仓、PostgreSQL、SQL Server、Oracle；目标支持 MySQL、StarRocks、PostgreSQL、金仓、达梦。支持创建前预检、Cron 预览与多表批量建任务。</p>
                     <form id="jdbc-batch-form">
                         <div class="form-row">
                             <label>任务名称<input id="jb-name" required maxlength="128"></label>
@@ -298,7 +353,7 @@
                             <label>目标数据源<select id="jb-target" required></select></label>
                         </div>
                         <div class="form-row">
-                            <label>源表<input id="jb-source-table" required maxlength="64"></label>
+                            <label>源表<input id="jb-source-table" required maxlength="129" placeholder="表名或 schema.table"></label>
                             <label>目标库或 Schema<input id="jb-namespace" maxlength="64" placeholder="跨库必填 Schema"></label>
                             <label>目标表<input id="jb-target-table" required maxlength="64"></label>
                             <label>同步模式<select id="jb-mode"><option value="FULL">全量 UPSERT</option><option value="ID">自增主键增量（仅追加）</option><option value="TIME">更新时间增量</option></select></label>
@@ -316,10 +371,39 @@
                             <label>每页间隔（毫秒）<input id="jb-page-delay" type="number" min="0" max="60000" value="0"></label>
                             <label class="inline-check"><input id="jb-stream-load" type="checkbox">StarRocks Stream Load 批量写入</label>
                         </div>
-                        <label class="inline-check"><input id="jb-auto-create" type="checkbox">目标不存在时自动建表（MySQL/PostgreSQL，需 CREATE 权限）</label>
-                        <button class="btn btn-primary" type="submit">创建任务（默认暂停）</button>
+                        <div class="parity-inline-actions">
+                            <span class="parity-hint">常用 Cron（UTC）：</span>
+                            <button type="button" class="btn btn-ghost btn-sm" data-cron-preset="*/15 * * * *">每15分钟</button>
+                            <button type="button" class="btn btn-ghost btn-sm" data-cron-preset="0 * * * *">每小时整点</button>
+                            <button type="button" class="btn btn-ghost btn-sm" data-cron-preset="0 18 * * *">每日02:00(北京)</button>
+                            <button type="button" class="btn btn-ghost btn-sm" data-cron-preset="0 0 * * 1-5">工作日08:00(北京)</button>
+                            <button type="button" class="btn btn-outline btn-sm" id="jb-cron-preview-btn">预览未来 5 次触发</button>
+                        </div>
+                        <div id="jb-cron-preview-output" class="config-panel hidden"></div>
+                        <label class="inline-check"><input id="jb-auto-create" type="checkbox">目标不存在时自动建表（MySQL / PostgreSQL / StarRocks，需 CREATE 权限）</label>
+                        <div class="form-row">
+                            <button class="btn btn-outline" type="button" id="jb-preview-btn">预检与 DDL 预览</button>
+                            <button class="btn btn-primary" type="submit">创建单表任务（默认暂停）</button>
+                        </div>
                     </form>
+                    <details class="config-panel" id="jb-bulk-panel">
+                        <summary>批量多表一键创建定时同步（沿用上方源/目标/模式/Cron 配置）</summary>
+                        <div class="parity-schedule-panel">
+                            <label class="form-group">源表清单（每行一张或逗号分隔，支持 schema.table，最多 32 张）
+                                <textarea id="jb-bulk-tables" rows="4" placeholder="CDC_USER.T_ORDER&#10;CDC_USER.T_USER"></textarea>
+                            </label>
+                            <div class="parity-grid-2">
+                                <label class="form-group">目标表名前缀（可选）<input id="jb-bulk-prefix" maxlength="32" placeholder="例如 ods_"></label>
+                                <div class="parity-inline-actions" style="align-self: end;">
+                                    <label class="inline-check"><input id="jb-bulk-lower" type="checkbox" checked> 目标表名转小写</label>
+                                    <label class="inline-check"><input id="jb-bulk-start" type="checkbox" checked> 创建后立即启用定时</label>
+                                    <button type="button" class="btn btn-primary btn-sm" id="jb-bulk-create-btn">批量创建定时任务</button>
+                                </div>
+                            </div>
+                        </div>
+                    </details>
                     <p id="jb-message" role="status"></p>
+                    <div id="jb-preview-box" class="config-panel hidden"></div>
                 </div>
                 <div class="card">
                     <h3>任务与运行状态</h3>
@@ -342,8 +426,10 @@
                 <div class="card">
                     <div class="card-header">
                         <h3 id="api-pull-editor-title">配置拉取任务</h3>
-                        <label class="btn btn-outline">导入任务模板<input id="api-pull-import" type="file" accept=".json,application/json" hidden></label>
-                        <button class="btn btn-outline" data-action="api-pull-new">新建配置</button>
+                        <div class="card-header-actions">
+                            <label class="btn btn-outline btn-sm">导入任务模板<input id="api-pull-import" type="file" accept=".json,application/json" hidden></label>
+                            <button class="btn btn-outline btn-sm" data-action="api-pull-new">新建配置</button>
+                        </div>
                     </div>
                     <div class="card-body">
                         <div class="form-row">
@@ -364,8 +450,9 @@
                             <label id="api-pull-body-field" class="hidden">查询请求体（JSON）<textarea id="api-pull-body" rows="2"></textarea></label>
                         </div>
                         <div class="form-row">
-                            <label>分页<select id="api-pull-pagination"><option value="SINGLE">单页</option><option value="PAGE">页码（从 1 开始）</option><option value="CURSOR">游标</option></select></label>
-                            <label id="api-pull-param-field" class="hidden">分页查询参数<input id="api-pull-param" placeholder="page 或 cursor"></label>
+                            <label>分页<select id="api-pull-pagination"><option value="SINGLE">单页</option><option value="PAGE">页码（从 1 开始）</option><option value="OFFSET">偏移量（从 0 按行累加）</option><option value="CURSOR">游标</option></select></label>
+                            <label id="api-pull-param-location-field" class="hidden">参数传递位置<select id="api-pull-param-location"><option value="QUERY">URL 查询参数 (Query)</option><option value="BODY">POST JSON 请求体 (Body)</option></select></label>
+                            <label id="api-pull-param-field" class="hidden">分页参数名<input id="api-pull-param" placeholder="page / offset / cursor"></label>
                             <label id="api-pull-cursor-field" class="hidden">下一游标路径<input id="api-pull-cursor" placeholder="/data/nextCursor"></label>
                         </div>
                         <div class="form-row">
@@ -387,6 +474,7 @@
                                 <label>目标库或 Schema<select id="api-pull-schema"></select></label>
                                 <label>目标表<input id="api-pull-table" list="api-pull-table-list"><datalist id="api-pull-table-list"></datalist></label>
                                 <label>执行间隔（分钟，0 为手动）<input id="api-pull-interval" type="number" min="0" max="1440" value="0"></label>
+                                <label>Cron 表达式（UTC 5段，优先于间隔）<input id="api-pull-cron" maxlength="128" placeholder="例如 0 18 * * *"></label>
                             </div>
                             <div id="api-pull-fields"></div>
                             <pre id="api-pull-ddl-output" class="hidden"></pre>
@@ -410,11 +498,20 @@
                     <div class="card">
                         <div class="card-header">
                             <h3>实时引擎日志流</h3>
-                            <div>
+                            <div class="card-header-actions">
                                 <label class="inline-check"><input type="checkbox" id="auto-refresh-logs" checked>
                                     自动刷新(3s)</label>
+                                <button class="btn btn-outline btn-sm" id="log-copy-btn" type="button">复制日志</button>
                                 <button class="btn btn-outline btn-sm" data-action="refresh-logs">立即刷新</button>
                             </div>
+                        </div>
+                        <div class="monitor-log-tools">
+                            <input id="log-filter-input" type="search" aria-label="过滤日志关键字" placeholder="按关键字 / 任务ID 过滤日志...">
+                            <select id="log-level-filter" aria-label="日志级别过滤">
+                                <option value="">全部级别</option>
+                                <option value="WARN">仅 WARN 及以上</option>
+                                <option value="ERROR">仅 ERROR / 异常</option>
+                            </select>
                         </div>
                         <pre id="global-log-box" class="log-box">等待日志输出...</pre>
                     </div>
@@ -468,20 +565,21 @@
 
                     <div class="card" id="admin-operations-card">
                         <div class="card-header"><h3>操作审计与配置迁移</h3></div>
-                        <div class="form-row">
-                            <label>操作人 <input id="audit-user" type="text"></label>
-                            <label>起始时间 <input id="audit-from" type="datetime-local"></label>
-                            <label>结束时间 <input id="audit-to" type="datetime-local"></label>
+                        <div class="parity-grid-3">
+                            <label class="form-group">操作人 <input id="audit-user" type="text" placeholder="可选，用户名"></label>
+                            <label class="form-group">起始时间 <input id="audit-from" type="datetime-local"></label>
+                            <label class="form-group">结束时间 <input id="audit-to" type="datetime-local"></label>
                         </div>
-                        <div class="form-row">
-                            <button type="button" class="btn btn-outline" data-action="query-audit">查询审计</button>
-                            <button type="button" class="btn btn-outline" data-action="export-audit">导出审计 JSON</button>
-                            <button type="button" class="btn btn-outline" data-action="export-backup">导出脱敏配置</button>
-                            <button type="button" class="btn btn-outline" data-action="import-backup">导入配置</button>
+                        <div class="parity-inline-actions" style="margin-top: 12px;">
+                            <button type="button" class="btn btn-outline btn-sm" data-action="query-audit">查询审计</button>
+                            <button type="button" class="btn btn-outline btn-sm" data-action="export-audit">导出审计 JSON</button>
+                            <button type="button" class="btn btn-outline btn-sm" id="export-audit-csv-btn">导出审计 CSV</button>
+                            <button type="button" class="btn btn-outline btn-sm" data-action="export-backup">导出脱敏配置</button>
+                            <button type="button" class="btn btn-outline btn-sm" data-action="import-backup">导入配置</button>
                             <input class="hidden" id="backup-file" type="file" accept="application/json,.json">
                         </div>
                     </div>
-                    <div class="card" id="user-mgmt-card">
+                    <div class="card full-span" id="user-mgmt-card">
                         <div class="card-header">
                             <h3>平台用户管理</h3>
                         </div>
@@ -763,6 +861,7 @@
                 <div class="checkbox-row">
                     <label class="inline-check hidden" data-task-scope="jdbc"><input type="checkbox" id="task-dlq"> JDBC 行异常保存死信并停止任务</label>
                     <label class="inline-check hidden" data-task-scope="postgres"><input type="checkbox" id="task-postgres-fence"> PostgreSQL 事务写入隔离（管理员；预建表、关闭 DDL、并行度 1）</label>
+                    <label class="inline-check hidden" data-task-scope="starrocks"><input type="checkbox" id="task-starrocks-fence"> StarRocks 写入围栏（管理员；基于协调库 Epoch 防脑裂，需配置 CDC_META_DB_URL）</label>
                     <label class="inline-check hidden" data-task-scope="jdbc"><input type="checkbox" id="task-allow-keyless"> 允许 JDBC 无主键表（可能重复写入或扩大删除范围）</label>
                     <label class="inline-check"><input type="checkbox" id="task-schema-evolve" checked> 开启 DDL Schema
                         自动演进</label>
@@ -1070,81 +1169,95 @@
     </div>
 
     <div id="parity-modal" class="modal hidden">
-        <div class="modal-box modal-lg">
+        <div class="modal-box modal-xl parity-modal-box">
             <div class="modal-header">
                 <h3>源目标对账</h3>
                 <button class="close-btn" data-action="close-modal" data-modal="parity-modal">×</button>
             </div>
-            <div class="form-row">
-                <label class="form-group">源表 <select id="parity-table"></select></label>
-                <label class="form-group">对应目标表 <input id="parity-target-table" readonly></label>
-            </div>
-            <div class="form-row">
-                <label>时间字段 <input id="parity-time-column" type="text" placeholder="可选，源字段名"></label>
-                <label>开始（含） <input id="parity-from" type="datetime-local"></label>
-                <label>结束（不含） <input id="parity-to" type="datetime-local"></label>
-            </div>
-            <div class="form-row">
-                <label>主键下界（含） <input id="parity-key-from" type="text" maxlength="80" placeholder="可选，单列数值主键"></label>
-                <label>主键上界（不含） <input id="parity-key-to" type="text" maxlength="80" placeholder="可选，单列数值主键"></label>
-            </div>
-            <p>支持数值、字符串和联合主键；每 10,000 个主键生成校验和。运行中对账可能反映同步延迟。补数必须停写并重新验证预览。</p>
-            <div id="parity-result" class="parity-summary" role="status"></div>
-            <section class="parity-picker hidden" id="parity-difference-picker" aria-labelledby="parity-picker-title">
-                <div class="parity-picker-tools">
-                    <div class="parity-picker-heading">
-                        <h4 id="parity-picker-title">差异记录</h4>
-                        <span id="parity-selection-count" role="status"></span>
+            <div class="parity-body">
+                <div class="parity-filter-card">
+                    <div class="parity-grid-2">
+                        <label class="form-group">源表 <select id="parity-table"></select></label>
+                        <label class="form-group">对应目标表 <input id="parity-target-table" readonly></label>
                     </div>
-                    <div class="parity-picker-filters">
-                        <input id="parity-key-search" type="search" aria-label="搜索主键" placeholder="搜索主键">
-                        <select id="parity-difference-filter" aria-label="差异类型">
-                            <option value="">全部差异</option>
-                            <option value="MISSING_TARGET">目标缺失</option>
-                            <option value="DIFFERENT">内容差异</option>
-                            <option value="TARGET_ONLY">仅目标存在</option>
-                        </select>
-                        <button type="button" class="btn btn-outline btn-sm" data-action="select-repair-visible">勾选筛选结果</button>
-                        <button type="button" class="btn btn-ghost btn-sm" data-action="clear-parity-selection">清空勾选</button>
+                    <div class="parity-grid-3">
+                        <label class="form-group">时间字段 <input id="parity-time-column" type="text" placeholder="可选，源字段名"></label>
+                        <label class="form-group">开始（含） <input id="parity-from" type="datetime-local"></label>
+                        <label class="form-group">结束（不含） <input id="parity-to" type="datetime-local"></label>
                     </div>
+                    <div class="parity-grid-2">
+                        <label class="form-group">主键下界（含） <input id="parity-key-from" type="text" maxlength="80" placeholder="可选，单列数值主键"></label>
+                        <label class="form-group">主键上界（不含） <input id="parity-key-to" type="text" maxlength="80" placeholder="可选，单列数值主键"></label>
+                    </div>
+                    <p class="parity-hint">支持数值、字符串和联合主键；每 10,000 个主键生成校验和。运行中对账可能反映同步延迟；补数必须停写并重新验证预览。</p>
                 </div>
-                <div class="parity-picker-scroll" tabindex="0" role="region" aria-label="差异记录列表">
-                    <ul id="parity-difference-list" class="parity-picker-list"></ul>
-                    <p id="parity-picker-empty" class="parity-picker-empty hidden">当前筛选没有差异</p>
-                </div>
-            </section>
-            <details class="config-panel hidden" id="parity-repair-result">
-                <summary>本次补数明细</summary>
-                <div id="parity-repair-rows"></div>
-                <button type="button" class="btn btn-outline btn-sm hidden" id="parity-recheck"
-                        data-action="recheck-parity">重新对账并勾选剩余差异</button>
-            </details>
-            <details class="config-panel hidden" id="parity-details">
-                <summary>差异主键与分段校验和</summary>
-                <pre class="code-box" id="parity-detail-content"></pre>
-            </details>
-            <details class="config-panel">
-                <summary>定时对账与历史报告</summary>
-                <div class="form-row">
-                    <label>源表<select id="quality-table"></select></label>
-                    <label>时间字段（增量窗口）<input id="quality-time-column" maxlength="128" placeholder="如 updated_at"></label>
-                </div>
-                <div class="form-row">
-                    <label>间隔（分钟）<input id="quality-interval" type="number" min="15" max="10080" value="60"></label>
-                    <label>回看（分钟，0 全表）<input id="quality-lookback" type="number" min="0" max="43200" value="0"></label>
-                    <label>延迟（分钟）<input id="quality-lag" type="number" min="0" max="1440" value="0"></label>
-                </div>
-                <label class="inline-check"><input id="quality-enabled" type="checkbox"> 启用所选表的定时对账（只读）</label>
-                <button class="btn btn-outline" data-action="quality-save" id="quality-save">保存定时配置</button>
-                <button class="btn btn-outline" data-action="quality-refresh">刷新历史与计划</button>
-                <p id="quality-next" role="status"></p>
-                <p>增量窗口按北京时间计算。延迟用于排除仍在同步的近期数据。</p>
-                <div id="quality-history" class="task-incident-list"></div>
-            </details>
-            <details class="config-panel">
-                <summary>补数执行记录</summary>
-                <div id="quality-plans"></div>
-            </details>
+
+                <div id="parity-result" class="parity-summary" role="status"></div>
+
+                <section class="parity-picker hidden" id="parity-difference-picker" aria-labelledby="parity-picker-title">
+                    <div class="parity-picker-tools">
+                        <div class="parity-picker-heading">
+                            <h4 id="parity-picker-title">差异记录</h4>
+                            <span id="parity-selection-count" role="status"></span>
+                        </div>
+                        <div class="parity-picker-filters">
+                            <input id="parity-key-search" type="search" aria-label="搜索主键" placeholder="搜索主键">
+                            <select id="parity-difference-filter" aria-label="差异类型">
+                                <option value="">全部差异</option>
+                                <option value="MISSING_TARGET">目标缺失</option>
+                                <option value="DIFFERENT">内容差异</option>
+                                <option value="TARGET_ONLY">仅目标存在</option>
+                            </select>
+                            <button type="button" class="btn btn-outline btn-sm" data-action="select-repair-visible">勾选筛选结果</button>
+                            <button type="button" class="btn btn-ghost btn-sm" data-action="clear-parity-selection">清空勾选</button>
+                        </div>
+                    </div>
+                    <div class="parity-picker-scroll" tabindex="0" role="region" aria-label="差异记录列表">
+                        <ul id="parity-difference-list" class="parity-picker-list"></ul>
+                        <p id="parity-picker-empty" class="parity-picker-empty hidden">当前筛选没有差异</p>
+                    </div>
+                </section>
+
+                <details class="config-panel hidden" id="parity-repair-result">
+                    <summary>本次补数明细</summary>
+                    <div id="parity-repair-rows"></div>
+                    <button type="button" class="btn btn-outline btn-sm hidden" id="parity-recheck"
+                            data-action="recheck-parity">重新对账并勾选剩余差异</button>
+                </details>
+
+                <details class="config-panel hidden" id="parity-details">
+                    <summary>差异主键与分段校验和</summary>
+                    <pre class="code-box" id="parity-detail-content"></pre>
+                </details>
+
+                <details class="config-panel">
+                    <summary>定时对账与历史报告</summary>
+                    <div class="parity-schedule-panel">
+                        <div class="parity-grid-2">
+                            <label class="form-group">源表 <select id="quality-table"></select></label>
+                            <label class="form-group">时间字段（增量窗口） <input id="quality-time-column" maxlength="128" placeholder="如 updated_at"></label>
+                        </div>
+                        <div class="parity-grid-3">
+                            <label class="form-group">间隔（分钟） <input id="quality-interval" type="number" min="15" max="10080" value="60"></label>
+                            <label class="form-group">回看（分钟，0 全表） <input id="quality-lookback" type="number" min="0" max="43200" value="0"></label>
+                            <label class="form-group">延迟（分钟） <input id="quality-lag" type="number" min="0" max="1440" value="0"></label>
+                        </div>
+                        <div class="parity-inline-actions">
+                            <label class="inline-check"><input id="quality-enabled" type="checkbox"> 启用所选表的定时对账（只读）</label>
+                            <button class="btn btn-outline btn-sm" data-action="quality-save" id="quality-save">保存定时配置</button>
+                            <button class="btn btn-outline btn-sm" data-action="quality-refresh">刷新历史与计划</button>
+                        </div>
+                        <p id="quality-next" class="parity-hint" role="status"></p>
+                        <p class="parity-hint">增量窗口按北京时间计算。延迟用于排除仍在同步的近期数据。</p>
+                        <div id="quality-history" class="task-incident-list"></div>
+                    </div>
+                </details>
+
+                <details class="config-panel">
+                    <summary>补数执行记录</summary>
+                    <div id="quality-plans"></div>
+                </details>
+            </div>
             <div class="modal-footer">
                 <button class="btn btn-outline" data-action="export-parity" id="export-parity" disabled>导出对账报告</button>
                 <button type="button" class="btn btn-outline hidden" data-action="cancel-parity-job" id="cancel-parity-job">取消对账</button>
@@ -1353,6 +1466,45 @@
         </div>
     </div>
 
+    <!-- Modal: StarRocks 导入回执核对与过期 Epoch 清理 -->
+    <div id="starrocks-load-ops-modal" class="modal hidden">
+        <div class="modal-box modal-lg">
+            <div class="modal-header">
+                <h3 id="sr-load-ops-title">StarRocks 导入回执与过期 Epoch 清理</h3>
+                <button class="close-btn" data-action="close-modal" data-modal="starrocks-load-ops-modal">×</button>
+            </div>
+            <div class="parity-grid-2">
+                <label class="form-group">自定义标签前缀（留空按当前任务全部围栏标签查询）
+                    <input type="text" id="sr-load-label-prefix" placeholder="例如 dsp_0123456789abcdef_e3_deadbeef">
+                </label>
+                <label class="form-group">当前活跃 Epoch（可选，用于标注过期导入）
+                    <input type="number" id="sr-load-current-epoch" min="1" placeholder="例如 3">
+                </label>
+            </div>
+            <div class="parity-inline-actions" style="margin-top: 12px;">
+                <button type="button" id="sr-load-inspect-btn" class="btn btn-primary btn-sm">查询导入回执 (SHOW LOAD)</button>
+            </div>
+            <div id="sr-load-ops-result" class="config-panel" style="margin-top: 12px;"></div>
+            <div class="parity-filter-card" style="margin-top: 14px;">
+                <div class="parity-grid-2">
+                    <label class="form-group">待清理过期 Epoch（执行 CANCEL LOAD）
+                        <input type="number" id="sr-load-stale-epoch" min="1" placeholder="输入已停机旧 Epoch">
+                    </label>
+                    <div class="parity-inline-actions" style="align-self: end;">
+                        <label class="inline-check"><input type="checkbox" id="sr-load-confirm-stopped"> 确认该旧 Epoch 实例已完全停止</label>
+                        <button type="button" id="sr-load-cancel-btn" class="btn btn-danger btn-sm">清理过期 Epoch 导入</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <script type="module" src="/modules/modal-stack.js"></script>
+    <script type="module" src="/modules/ha-and-fencing.js"></script>
+    <script type="module" src="/modules/jdbc-batch.js"></script>
+    <script type="module" src="/modules/non-cdc-schedule.js"></script>
+    <script type="module" src="/modules/inbox-watch.js"></script>
+    <script type="module" src="/modules/page-enhancements.js"></script>
     <script src="/app.js"></script>
 </body>
 

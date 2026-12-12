@@ -1,12 +1,12 @@
 package com.dm8.cdc.sink.jdbc;
 
+import static org.junit.jupiter.api.Assertions.*;
+
 import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.schema.PhysicalColumn;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.types.DataTypes;
 import org.junit.jupiter.api.Test;
-
-import static org.junit.jupiter.api.Assertions.*;
 
 class JdbcDialectTest {
 

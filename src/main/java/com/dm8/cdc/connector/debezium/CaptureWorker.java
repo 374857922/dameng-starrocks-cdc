@@ -61,24 +61,26 @@ final class CaptureWorker implements Serializable {
         Path workerJar = workerDir.resolve("capture-worker.jar");
         Path libs = workerDir.resolve("lib");
         if (!Files.isRegularFile(workerJar) || !Files.isDirectory(libs)) {
-            throw new IllegalStateException("找不到 Debezium 采集进程 " + workerJar
-                    + "。请先执行 mvn package，或用 " + WORKER_DIR_ENV + " 指定 capture-worker 目录");
+            throw new IllegalStateException("找不到 Debezium 采集进程 " + workerJar + "。请先执行 mvn package，或用 " + WORKER_DIR_ENV
+                    + " 指定 capture-worker 目录");
         }
         Path connectorDir = configured(CONNECTOR_DIR_PROPERTY, CONNECTOR_DIR_ENV, base.resolve("vendor"));
         Path jar = connectorDir.resolve(connector.fileName);
         if (!Files.isRegularFile(jar)) {
-            throw new IllegalStateException("找不到 RestCloud 连接器 " + jar + "。请把 RestCloud 发行包"
-                    + " restcloud-cdc/lib/ 下的 " + connector.fileName + " 放到该目录，或用 " + CONNECTOR_DIR_ENV + " 指定目录");
+            throw new IllegalStateException("找不到 RestCloud 连接器 " + jar + "。请把 RestCloud 发行包" + " restcloud-cdc/lib/ 下的 "
+                    + connector.fileName + " 放到该目录，或用 " + CONNECTOR_DIR_ENV + " 指定目录");
         }
         String actual = gitBlobHash(jar);
         if (!connector.gitBlob.equals(actual)) {
-            throw new IllegalStateException("RestCloud 连接器 " + jar + " 与已验证的版本不一致（Git blob " + actual
-                    + "，应为 " + connector.gitBlob + "）");
+            throw new IllegalStateException(
+                    "RestCloud 连接器 " + jar + " 与已验证的版本不一致（Git blob " + actual + "，应为 " + connector.gitBlob + "）");
         }
         // Java expands a trailing "*" itself, so no shell is involved on any platform. It is not a valid
         // Windows path element, so it is appended as text rather than through Path.resolve.
-        String classpath = workerJar.toAbsolutePath() + File.pathSeparator + libs.toAbsolutePath() + File.separator + "*";
-        return new CaptureWorker(javaExecutable(), classpath, jar.toAbsolutePath().toString());
+        String classpath =
+                workerJar.toAbsolutePath() + File.pathSeparator + libs.toAbsolutePath() + File.separator + "*";
+        return new CaptureWorker(
+                javaExecutable(), classpath, jar.toAbsolutePath().toString());
     }
 
     String connectorJar() {
@@ -94,8 +96,12 @@ final class CaptureWorker implements Serializable {
         command.add(java);
         command.add("-Xmx" + heapMb(System.getenv("CDC_CAPTURE_WORKER_HEAP_MB")) + "m");
         command.addAll(queueSizingJvmOptions());
-        command.addAll(List.of("-Dorg.slf4j.simpleLogger.log.io.debezium.connector.dm=" + level,
-                "-cp", classpath, MAIN_CLASS, config.toString()));
+        command.addAll(List.of(
+                "-Dorg.slf4j.simpleLogger.log.io.debezium.connector.dm=" + level,
+                "-cp",
+                classpath,
+                MAIN_CLASS,
+                config.toString()));
         return List.copyOf(command);
     }
 
@@ -105,7 +111,8 @@ final class CaptureWorker implements Serializable {
      * Open only the relevant JDK packages in the isolated worker JVM, never in the Flink parent.
      */
     static List<String> queueSizingJvmOptions() {
-        return List.of("--add-opens=java.base/java.util=ALL-UNNAMED",
+        return List.of(
+                "--add-opens=java.base/java.util=ALL-UNNAMED",
                 "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.math=ALL-UNNAMED",
                 "--add-opens=java.base/java.time=ALL-UNNAMED",
@@ -120,7 +127,8 @@ final class CaptureWorker implements Serializable {
         try {
             int mb = Integer.parseInt(value.trim());
             if (mb >= 256 && mb <= 32768) return mb;
-        } catch (NumberFormatException ignored) { }
+        } catch (NumberFormatException ignored) {
+        }
         throw new IllegalStateException("CDC_CAPTURE_WORKER_HEAP_MB 必须为 256 至 32768 的整数");
     }
 
@@ -133,7 +141,11 @@ final class CaptureWorker implements Serializable {
     /** The directory holding the platform JAR; for {@code target/classes} (IDE, tests) its parent. */
     static Path applicationDirectory() {
         try {
-            Path location = Path.of(CaptureWorker.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+            Path location = Path.of(CaptureWorker.class
+                    .getProtectionDomain()
+                    .getCodeSource()
+                    .getLocation()
+                    .toURI());
             return location.getParent();
         } catch (URISyntaxException | NullPointerException e) {
             return Path.of("").toAbsolutePath();
@@ -141,8 +153,9 @@ final class CaptureWorker implements Serializable {
     }
 
     private static String javaExecutable() {
-        return ProcessHandle.current().info().command().orElseGet(() -> Path.of(System.getProperty("java.home"),
-                "bin", File.separatorChar == '\\' ? "java.exe" : "java").toString());
+        return ProcessHandle.current().info().command().orElseGet(() -> Path.of(
+                        System.getProperty("java.home"), "bin", File.separatorChar == '\\' ? "java.exe" : "java")
+                .toString());
     }
 
     /** {@code git hash-object}: SHA-1 of "blob <size>\0" followed by the content. */

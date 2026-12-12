@@ -1,5 +1,8 @@
 package com.dm8.cdc.flinksource;
 
+import java.util.HashMap;
+import java.util.List;
+import java.util.Set;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.ConfigOptions;
 import org.apache.flink.cdc.common.event.Event;
@@ -14,10 +17,6 @@ import org.apache.flink.cdc.connectors.tidb.TiDBSource;
 import org.apache.flink.cdc.connectors.tidb.table.StartupOptions;
 import org.tikv.common.TiConfiguration;
 
-import java.util.HashMap;
-import java.util.List;
-import java.util.Set;
-
 /**
  * {@code tidb-cdc}: adapts the official Flink CDC TiDB source (direct TiKV snapshot scan + TiKV CDC change log, no
  * TiCDC/Kafka) to the pipeline API.
@@ -30,12 +29,14 @@ import java.util.Set;
 public final class TiDbCdcSourceFactory implements DataSourceFactory {
     static final String IDENTIFIER = "tidb-cdc";
 
-    private static final ConfigOption<String> PD_ADDRESSES = ConfigOptions.key("pd-addresses").stringType()
-            .noDefaultValue();
-    private static final ConfigOption<String> DATABASE = ConfigOptions.key("database-name").stringType().noDefaultValue();
-    private static final ConfigOption<String> TABLES = ConfigOptions.key("tables").stringType().noDefaultValue();
-    private static final ConfigOption<String> STARTUP = ConfigOptions.key("scan.startup.mode").stringType()
-            .defaultValue("initial");
+    private static final ConfigOption<String> PD_ADDRESSES =
+            ConfigOptions.key("pd-addresses").stringType().noDefaultValue();
+    private static final ConfigOption<String> DATABASE =
+            ConfigOptions.key("database-name").stringType().noDefaultValue();
+    private static final ConfigOption<String> TABLES =
+            ConfigOptions.key("tables").stringType().noDefaultValue();
+    private static final ConfigOption<String> STARTUP =
+            ConfigOptions.key("scan.startup.mode").stringType().defaultValue("initial");
 
     @Override
     public String identifier() {
@@ -64,15 +65,16 @@ public final class TiDbCdcSourceFactory implements DataSourceFactory {
         }
         TableId table = tables.get(0);
         if (!database.equals(table.getSchemaName())) {
-            throw new IllegalArgumentException("tidb-cdc table " + table.identifier() + " is not in database-name "
-                    + database);
+            throw new IllegalArgumentException(
+                    "tidb-cdc table " + table.identifier() + " is not in database-name " + database);
         }
-        StartupOptions startup = switch (cfg.get(STARTUP)) {
-            case "initial" -> StartupOptions.initial();
-            case "latest-offset" -> StartupOptions.latest();
-            default -> throw new IllegalArgumentException(
-                    "tidb-cdc supports scan.startup.mode initial or latest-offset, got " + cfg.get(STARTUP));
-        };
+        StartupOptions startup =
+                switch (cfg.get(STARTUP)) {
+                    case "initial" -> StartupOptions.initial();
+                    case "latest-offset" -> StartupOptions.latest();
+                    default -> throw new IllegalArgumentException(
+                            "tidb-cdc supports scan.startup.mode initial or latest-offset, got " + cfg.get(STARTUP));
+                };
         TiConfiguration tiConf = TDBSourceOptions.getTiConfiguration(cfg.get(PD_ADDRESSES), null, new HashMap<>());
         var deserializer = new TiDbEventDeserializer(tiConf, table);
         var source = TiDBSource.<Event>builder()
@@ -91,8 +93,8 @@ public final class TiDbCdcSourceFactory implements DataSourceFactory {
 
             @Override
             public MetadataAccessor getMetadataAccessor() {
-                return SourceTables.accessor(tables,
-                        id -> new TiDbTableConverter(id, TiDbEventDeserializer.readTable(tiConf, id)).schema());
+                return SourceTables.accessor(
+                        tables, id -> new TiDbTableConverter(id, TiDbEventDeserializer.readTable(tiConf, id)).schema());
             }
         };
     }

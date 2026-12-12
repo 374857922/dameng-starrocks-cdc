@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<FindBugsFilter>
+    <!-- Exclude internal mutable representation exposure warnings on DTOs/records/Flink runtime objects -->
+    <Match>
+        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
+    </Match>
+    <!-- Exclude serialization UID noise on inner/Flink runtime classes -->
+    <Match>
+        <Bug pattern="SE_BAD_FIELD,SE_NO_SERIALVERSIONID"/>
+    </Match>
+    <!-- DirectCaptureWorker intentionally invokes Runtime.halt(PEER_GONE) on parent control pipe EOF -->
+    <Match>
+        <Class name="com.dm8.cdc.worker.DirectCaptureWorker"/>
+        <Bug pattern="DM_EXIT"/>
+    </Match>
+</FindBugsFilter>

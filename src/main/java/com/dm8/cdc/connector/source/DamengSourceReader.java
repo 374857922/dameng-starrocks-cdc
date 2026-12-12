@@ -5,6 +5,27 @@ import com.dm8.cdc.connector.logminer.DamengLogMinerClient;
 import com.dm8.cdc.connector.logminer.DamengSqlRedoParser;
 import com.dm8.cdc.connector.schema.DamengSchemaResolver;
 import com.dm8.cdc.connector.schema.DamengTypeMapper;
+import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.Date;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Timestamp;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
@@ -27,28 +48,6 @@ import org.apache.flink.cdc.runtime.typeutils.BinaryRecordDataGenerator;
 import org.apache.flink.core.io.InputStatus;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
-import java.math.BigDecimal;
-import java.sql.Connection;
-import java.sql.Date;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.sql.Timestamp;
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 达梦 8 FLIP-27 {@link SourceReader} 核心执行引擎。
@@ -102,6 +101,7 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
             }
         }
     }
+
     private final Set<String> completedSnapshotTables = new LinkedHashSet<>();
     private volatile String inProgressTable;
     private volatile String lastChunkPkValue;
@@ -289,8 +289,11 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
                 Schema schema = schemaResolver.loadTableSchema(conn, tableId);
                 tableStates.put(tableId, new TableRuntimeState(schema));
                 enqueue(new CreateTableEvent(tableId, schema));
-                LOG.info("Emitted CreateTableEvent for {} (columns={}, pk={})",
-                        tableId, schema.getColumnNames(), schema.primaryKeys());
+                LOG.info(
+                        "Emitted CreateTableEvent for {} (columns={}, pk={})",
+                        tableId,
+                        schema.getColumnNames(),
+                        schema.primaryKeys());
             }
 
             // Step 2: Determine starting SCN and execute initial snapshot if required
@@ -418,7 +421,16 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
         int chunkSize = config.getSnapshotChunkSize();
         int pkColIndex = findSingleChunkablePkIndex(state.schema, cols);
         if (chunkSize > 0 && pkColIndex >= 0) {
-            readTableSnapshotChunked(conn, tableId, tableKey, state, selectCols.toString(), qualifiedTable, pkColIndex, chunkSize, resumePk);
+            readTableSnapshotChunked(
+                    conn,
+                    tableId,
+                    tableKey,
+                    state,
+                    selectCols.toString(),
+                    qualifiedTable,
+                    pkColIndex,
+                    chunkSize,
+                    resumePk);
             return;
         }
 
@@ -487,7 +499,8 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
                     while (rs.next() && running.get()) {
                         Object[] row = new Object[cols.size()];
                         for (int i = 0; i < cols.size(); i++) {
-                            row[i] = DamengTypeMapper.readFromResultSet(rs, i + 1, cols.get(i).getType());
+                            row[i] = DamengTypeMapper.readFromResultSet(
+                                    rs, i + 1, cols.get(i).getType());
                         }
                         if (row[pkColIndex] != null) {
                             chunkLastPk = formatChunkPkValue(row[pkColIndex]);
@@ -509,7 +522,11 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
                 });
                 LOG.info(
                         "Chunked snapshot {} chunk #{}: {} rows (total={}, lastPk={})",
-                        tableKey, chunkNo, chunkRows, totalRows, lastPkStr);
+                        tableKey,
+                        chunkNo,
+                        chunkRows,
+                        totalRows,
+                        lastPkStr);
             }
             if (chunkRows < chunkSize) {
                 break;
@@ -521,7 +538,10 @@ public class DamengSourceReader implements SourceReader<Event, DamengSplit> {
         }
         LOG.info(
                 "Snapshot finished for {}: {} rows emitted across {} chunk(s) (chunkSize={})",
-                tableKey, totalRows, chunkNo, chunkSize);
+                tableKey,
+                totalRows,
+                chunkNo,
+                chunkSize);
     }
 
     private static int findSingleChunkablePkIndex(Schema schema, List<Column> cols) {

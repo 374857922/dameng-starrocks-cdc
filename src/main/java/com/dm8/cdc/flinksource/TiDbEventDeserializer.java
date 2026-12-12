@@ -80,8 +80,8 @@ final class TiDbEventDeserializer
                     emit(DataChangeEvent.insertEvent(tableId, after), out);
                 }
             }
-            default -> throw new IllegalStateException("Unsupported TiKV row operation " + row.getOpType()
-                    + " for " + tableId);
+            default -> throw new IllegalStateException(
+                    "Unsupported TiKV row operation " + row.getOpType() + " for " + tableId);
         }
     }
 

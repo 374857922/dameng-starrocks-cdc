@@ -1,13 +1,12 @@
 package com.dm8.cdc.connector.config;
 
-import org.apache.flink.cdc.common.event.TableId;
-
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Pattern;
+import org.apache.flink.cdc.common.event.TableId;
 
 /** Serializable immutable configuration for the Dameng 8 Flink CDC pipeline connector. */
 public class DamengSourceConfig implements Serializable {
@@ -149,8 +148,7 @@ public class DamengSourceConfig implements Serializable {
         this.password = password;
         this.databaseName = databaseName;
         this.tablePatterns = Collections.unmodifiableList(new ArrayList<>(tablePatterns));
-        this.excludeTablePatterns =
-                Collections.unmodifiableList(new ArrayList<>(excludeTablePatterns));
+        this.excludeTablePatterns = Collections.unmodifiableList(new ArrayList<>(excludeTablePatterns));
         this.startupMode = startupMode;
         this.startupSpecificScn = startupSpecificScn;
         this.logMinerPollIntervalMs = logMinerPollIntervalMs;

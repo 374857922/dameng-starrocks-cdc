@@ -2,11 +2,9 @@ package com.dm8.cdc.platform.service;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -20,16 +18,35 @@ final class FlinkJobDiagnostics {
     private static final String METRICS = "numRecordsInPerSecond,numRecordsOutPerSecond,"
             + "backPressuredTimeMsPerSecond,idleTimeMsPerSecond,busyTimeMsPerSecond";
     private static final ObjectMapper JSON = new ObjectMapper();
-    private static final HttpClient HTTP = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(2))
-            .followRedirects(HttpClient.Redirect.NEVER).build();
+    private static final HttpClient HTTP = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(2))
+            .followRedirects(HttpClient.Redirect.NEVER)
+            .build();
 
-    record Vertex(String name, int parallelism, Double inPerSecond, Double outPerSecond,
-                  Double maxBackpressuredMs, Double maxIdleMs, Double maxBusyMs) {}
+    record Vertex(
+            String name,
+            int parallelism,
+            Double inPerSecond,
+            Double outPerSecond,
+            Double maxBackpressuredMs,
+            Double maxIdleMs,
+            Double maxBusyMs) {}
 
-    record Checkpoint(long id, String status, Long triggeredAt, Long durationMs, Integer acknowledged, Integer total, String failureReason) {}
+    record Checkpoint(
+            long id,
+            String status,
+            Long triggeredAt,
+            Long durationMs,
+            Integer acknowledged,
+            Integer total,
+            String failureReason) {}
 
-    record View(boolean operatorsAvailable, boolean checkpointsAvailable, boolean operatorsTruncated,
-                List<Vertex> operators, List<Checkpoint> checkpoints) {
+    record View(
+            boolean operatorsAvailable,
+            boolean checkpointsAvailable,
+            boolean operatorsTruncated,
+            List<Vertex> operators,
+            List<Checkpoint> checkpoints) {
         static View unavailable() {
             return new View(false, false, false, List.of(), List.of());
         }
@@ -53,15 +70,23 @@ final class FlinkJobDiagnostics {
         var operators = new ArrayList<Vertex>();
         for (var request : reads) operators.add(request.join());
         var history = await(checkpointRequest, JSON.missingNode()).path("history");
-        return new View(vertices.isArray(), history.isArray(), vertices.size() > MAX_VERTICES,
-                List.copyOf(operators), checkpoints(history));
+        return new View(
+                vertices.isArray(),
+                history.isArray(),
+                vertices.size() > MAX_VERTICES,
+                List.copyOf(operators),
+                checkpoints(history));
     }
 
     static Vertex vertex(JsonNode vertex, JsonNode metrics) {
         String name = vertex.path("name").asText("");
-        return new Vertex(name.substring(0, Math.min(500, name.length())), vertex.path("parallelism").asInt(),
-                metric(metrics, "numRecordsInPerSecond", "sum"), metric(metrics, "numRecordsOutPerSecond", "sum"),
-                metric(metrics, "backPressuredTimeMsPerSecond", "max"), metric(metrics, "idleTimeMsPerSecond", "max"),
+        return new Vertex(
+                name.substring(0, Math.min(500, name.length())),
+                vertex.path("parallelism").asInt(),
+                metric(metrics, "numRecordsInPerSecond", "sum"),
+                metric(metrics, "numRecordsOutPerSecond", "sum"),
+                metric(metrics, "backPressuredTimeMsPerSecond", "max"),
+                metric(metrics, "idleTimeMsPerSecond", "max"),
                 metric(metrics, "busyTimeMsPerSecond", "max"));
     }
 
@@ -71,10 +96,16 @@ final class FlinkJobDiagnostics {
             if (result.size() == 20) break;
             var id = row.path("id");
             String status = row.path("status").asText();
-            if (!id.isIntegralNumber() || !List.of("COMPLETED", "FAILED", "IN_PROGRESS").contains(status)) continue;
-            result.add(new Checkpoint(id.asLong(), status, nonnegative(row.path("trigger_timestamp")),
-                    nonnegative(row.path("end_to_end_duration")), count(row.path("num_acknowledged_subtasks")),
-                    count(row.path("num_subtasks")), failureReason(row)));
+            if (!id.isIntegralNumber()
+                    || !List.of("COMPLETED", "FAILED", "IN_PROGRESS").contains(status)) continue;
+            result.add(new Checkpoint(
+                    id.asLong(),
+                    status,
+                    nonnegative(row.path("trigger_timestamp")),
+                    nonnegative(row.path("end_to_end_duration")),
+                    count(row.path("num_acknowledged_subtasks")),
+                    count(row.path("num_subtasks")),
+                    failureReason(row)));
         }
         return List.copyOf(result);
     }
@@ -115,7 +146,10 @@ final class FlinkJobDiagnostics {
     }
 
     private static CompletableFuture<JsonNode> get(URI endpoint, String path) {
-        var request = HttpRequest.newBuilder(endpoint.resolve(path)).timeout(Duration.ofSeconds(2)).GET().build();
+        var request = HttpRequest.newBuilder(endpoint.resolve(path))
+                .timeout(Duration.ofSeconds(2))
+                .GET()
+                .build();
         var pending = HTTP.sendAsync(request, response -> new WorkerDispatch.BoundedBody());
         return pending.thenApply(response -> {
                     if (response.statusCode() != 200 || response.body().length == 0) return JSON.missingNode();
@@ -124,7 +158,8 @@ final class FlinkJobDiagnostics {
                     } catch (java.io.IOException ignored) {
                         return JSON.missingNode();
                     }
-                }).orTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+                })
+                .orTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
                 .handle((value, error) -> {
                     if (!pending.isDone()) pending.cancel(true);
                     return error == null && value != null ? value : JSON.missingNode();

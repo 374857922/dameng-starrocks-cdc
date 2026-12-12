@@ -2,9 +2,6 @@ package com.dm8.cdc.platform.service;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
@@ -14,6 +11,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public final class AuditLog {
     private static final Logger LOG = LoggerFactory.getLogger(AuditLog.class);
@@ -32,8 +31,8 @@ public final class AuditLog {
 
     public synchronized void append(Entry entry) throws IOException {
         byte[] line = (mapper.writeValueAsString(entry) + "\n").getBytes(StandardCharsets.UTF_8);
-        try (var channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.READ,
-                StandardOpenOption.WRITE)) {
+        try (var channel =
+                FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE)) {
             long size = channel.size();
             ByteBuffer last = ByteBuffer.allocate(1);
             // A crash mid-append leaves a line without its terminator; start a new line so the next entry
@@ -53,8 +52,8 @@ public final class AuditLog {
 
     /** Writes matching entries as a JSON array; returns the number of unreadable lines skipped. */
     public synchronized long export(String user, long from, long to, Path destination) throws IOException {
-        try (var generator = mapper.getFactory().createGenerator(Files.newOutputStream(destination),
-                com.fasterxml.jackson.core.JsonEncoding.UTF8)) {
+        try (var generator = mapper.getFactory()
+                .createGenerator(Files.newOutputStream(destination), com.fasterxml.jackson.core.JsonEncoding.UTF8)) {
             generator.writeStartArray();
             long skipped = readMatching(user, from, to, generator::writeObject);
             generator.writeEndArray();
@@ -105,7 +104,8 @@ public final class AuditLog {
                     continue;
                 }
                 if ((user == null || user.equals(entry.username()))
-                        && entry.timestamp() >= from && entry.timestamp() <= to) {
+                        && entry.timestamp() >= from
+                        && entry.timestamp() <= to) {
                     consumer.accept(entry);
                 }
             }

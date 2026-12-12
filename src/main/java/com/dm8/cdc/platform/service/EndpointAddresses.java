@@ -14,13 +14,15 @@ final class EndpointAddresses {
     private static final int MAX_ENTRIES = 256;
     private static final long TTL_MS = 60_000;
     private static final long NEGATIVE_TTL_MS = 5_000;
-    private static final ThreadPoolExecutor DNS = new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(32), runnable -> {
+    private static final ThreadPoolExecutor DNS =
+            new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(32), runnable -> {
                 var thread = new Thread(runnable, "cdc-endpoint-dns");
                 thread.setDaemon(true);
                 return thread;
             });
+
     private record Entry(long expiresAt, CompletableFuture<Set<InetAddress>> result) {}
+
     private static final LinkedHashMap<String, Entry> CACHE = new LinkedHashMap<>(32, 0.75f, true);
 
     static {
@@ -54,8 +56,11 @@ final class EndpointAddresses {
         try {
             DNS.execute(() -> {
                 Set<InetAddress> addresses;
-                try { addresses = Set.copyOf(java.util.Arrays.asList(InetAddress.getAllByName(name))); }
-                catch (java.net.UnknownHostException | SecurityException e) { addresses = Set.of(); }
+                try {
+                    addresses = Set.copyOf(java.util.Arrays.asList(InetAddress.getAllByName(name)));
+                } catch (java.net.UnknownHostException | SecurityException e) {
+                    addresses = Set.of();
+                }
                 result.complete(addresses);
                 if (addresses.isEmpty()) shortenNegativeEntry(name, result);
             });

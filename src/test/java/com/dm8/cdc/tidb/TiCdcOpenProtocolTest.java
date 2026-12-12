@@ -1,27 +1,34 @@
 package com.dm8.cdc.tidb;
 
-import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.Test;
 
 class TiCdcOpenProtocolTest {
     @Test
     void decodesMixedBatchWithoutLosingPrecision() throws IOException {
         byte[] key = framed(true, rowKey(), rowKey(), "{\"ts\":18446744073709551615,\"t\":3}");
-        byte[] value = framed(false,
+        byte[] value = framed(
+                false,
                 "{\"u\":{\"id\":{\"t\":8,\"h\":true,\"v\":18446744073709551615}}}",
-                "{\"d\":{\"id\":{\"t\":8,\"h\":true,\"v\":18446744073709551615}}}", "");
+                "{\"d\":{\"id\":{\"t\":8,\"h\":true,\"v\":18446744073709551615}}}",
+                "");
         var events = TiCdcOpenProtocol.decode(key, value);
         var insert = assertInstanceOf(TiCdcOpenProtocol.Row.class, events.get(0));
-        assertEquals("18446744073709551615", insert.after().get("id").value().bigIntegerValue().toString());
+        assertEquals(
+                "18446744073709551615",
+                insert.after().get("id").value().bigIntegerValue().toString());
         assertEquals(TiCdcOpenProtocol.Operation.DELETE, ((TiCdcOpenProtocol.Row) events.get(1)).operation());
-        assertEquals("18446744073709551615", assertInstanceOf(TiCdcOpenProtocol.Resolved.class, events.get(2)).tso().toString());
+        assertEquals(
+                "18446744073709551615",
+                assertInstanceOf(TiCdcOpenProtocol.Resolved.class, events.get(2))
+                        .tso()
+                        .toString());
     }
 
     @Test

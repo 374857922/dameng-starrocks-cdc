@@ -18,8 +18,7 @@ import org.apache.flink.core.io.SimpleVersionedSerializer;
  * {@link Event} 流。
  * 实现 {@link ResultTypeQueryable} 以向 Flink 运行时显式声明 {@link EventTypeInfo} 序列化器。
  */
-public class DamengSource
-        implements Source<Event, DamengSplit, DamengCheckpointState>, ResultTypeQueryable<Event> {
+public class DamengSource implements Source<Event, DamengSplit, DamengCheckpointState>, ResultTypeQueryable<Event> {
 
     private static final long serialVersionUID = 1L;
 

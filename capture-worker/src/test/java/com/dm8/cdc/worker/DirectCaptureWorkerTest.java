@@ -1,9 +1,8 @@
 package com.dm8.cdc.worker;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
+import static org.junit.jupiter.api.Assertions.*;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -16,17 +15,22 @@ import java.util.List;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
-
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class DirectCaptureWorkerTest {
     @TempDir
     Path work;
 
     private static String record(String table, String type, String previous) {
-        String change = type == null ? "" : ",\"tableChanges\":[{\"type\":\"" + type + "\",\"id\":\"\\\"DB\\\".\\\"APP\\\".\\\""
-                + table + "\\\"\"" + (previous == null ? "" : ",\"previousId\":\"\\\"DB\\\".\\\"APP\\\".\\\"" + previous + "\\\"\"")
-                + ",\"table\":{\"comment\":\"订单 \\\"" + table + "\\\"\"}}]";
+        String change = type == null
+                ? ""
+                : ",\"tableChanges\":[{\"type\":\"" + type + "\",\"id\":\"\\\"DB\\\".\\\"APP\\\".\\\""
+                        + table + "\\\"\""
+                        + (previous == null
+                                ? ""
+                                : ",\"previousId\":\"\\\"DB\\\".\\\"APP\\\".\\\"" + previous + "\\\"\"")
+                        + ",\"table\":{\"comment\":\"订单 \\\"" + table + "\\\"\"}}]";
         return "{\"source\":{\"server\":\"dm\"},\"position\":{\"scn\":1},\"ddl\":\"" + table + "\"" + change + "}";
     }
 
@@ -48,10 +52,12 @@ class DirectCaptureWorkerTest {
         String created = record("OLD", "CREATE", null);
         String renamed = record("NEW", "ALTER", "OLD");
         String recreated = record("OLD", "CREATE", null);
-        assertEquals(renamed + "\n" + recreated + "\n",
+        assertEquals(
+                renamed + "\n" + recreated + "\n",
                 SchemaHistoryState.compactLines(String.join("\n", created, renamed, recreated), 1L << 20));
         String dropped = record("NEW", "DROP", null);
-        assertEquals(recreated + "\n" + dropped + "\n",
+        assertEquals(
+                recreated + "\n" + dropped + "\n",
                 SchemaHistoryState.compactLines(String.join("\n", created, renamed, recreated, dropped), 1L << 20));
     }
 
@@ -73,10 +79,12 @@ class DirectCaptureWorkerTest {
     @Test
     void controlPipeEndsTheWorkerOnEofAndQueuesOnlyKingbaseReplies() {
         assertTrue(DirectCaptureWorker.drainControl(reader(""), null).contains("closed"));
-        assertTrue(DirectCaptureWorker.drainControl(reader("checkpoint 1\n"), null).contains("unexpected"));
+        assertTrue(
+                DirectCaptureWorker.drainControl(reader("checkpoint 1\n"), null).contains("unexpected"));
 
         BlockingQueue<String> replies = new ArrayBlockingQueue<>(16);
-        assertTrue(DirectCaptureWorker.drainControl(reader("checkpoint 1\ncheckpoint 2\n"), replies).contains("closed"));
+        assertTrue(DirectCaptureWorker.drainControl(reader("checkpoint 1\ncheckpoint 2\n"), replies)
+                .contains("closed"));
         assertEquals(List.of("checkpoint 1", "checkpoint 2"), new ArrayList<>(replies));
         assertTrue(DirectCaptureWorker.drainControl(reader("x\n".repeat(17)), new ArrayBlockingQueue<>(16))
                 .contains("too many"));
@@ -84,37 +92,59 @@ class DirectCaptureWorkerTest {
 
     @Test
     void kingbaseHeartbeatCannotReplaceRealRecoveryOffsetOrEnterCommitWindow() {
-        var partition = java.util.Map.of("server","kb");
+        var partition = java.util.Map.of("server", "kb");
         var heartbeatSchema = org.apache.kafka.connect.data.SchemaBuilder.struct()
                 .name("io.debezium.connector.common.Heartbeat")
-                .field("ts_ms", org.apache.kafka.connect.data.Schema.INT64_SCHEMA).build();
-        var heartbeat = new org.apache.kafka.connect.source.SourceRecord(partition,
-                java.util.Map.of("lsn", 200L, "lsn_commit", 200L), "__debezium-heartbeat.kb",
-                heartbeatSchema, new org.apache.kafka.connect.data.Struct(heartbeatSchema).put("ts_ms", 1L));
-        var real = new org.apache.kafka.connect.source.SourceRecord(partition,
-                java.util.Map.of("lsn", 100L), "kb.public.orders",
-                org.apache.kafka.connect.data.Schema.STRING_SCHEMA, "row");
+                .field("ts_ms", org.apache.kafka.connect.data.Schema.INT64_SCHEMA)
+                .build();
+        var heartbeat = new org.apache.kafka.connect.source.SourceRecord(
+                partition,
+                java.util.Map.of("lsn", 200L, "lsn_commit", 200L),
+                "__debezium-heartbeat.kb",
+                heartbeatSchema,
+                new org.apache.kafka.connect.data.Struct(heartbeatSchema).put("ts_ms", 1L));
+        var real = new org.apache.kafka.connect.source.SourceRecord(
+                partition,
+                java.util.Map.of("lsn", 100L),
+                "kb.public.orders",
+                org.apache.kafka.connect.data.Schema.STRING_SCHEMA,
+                "row");
         io.debezium.engine.RecordChangeEvent<org.apache.kafka.connect.source.SourceRecord> h = () -> heartbeat;
         io.debezium.engine.RecordChangeEvent<org.apache.kafka.connect.source.SourceRecord> r = () -> real;
-        assertEquals(List.of(), DirectCaptureWorker.kingbaseDataEvents(List.of(h,h)));
-        assertEquals(List.of(r), DirectCaptureWorker.kingbaseDataEvents(List.of(h,r,h)));
-        assertEquals(100L, DirectCaptureWorker.kingbaseDataEvents(List.of(r,h)).get(0).record().sourceOffset().get("lsn"));
+        assertEquals(List.of(), DirectCaptureWorker.kingbaseDataEvents(List.of(h, h)));
+        assertEquals(List.of(r), DirectCaptureWorker.kingbaseDataEvents(List.of(h, r, h)));
+        assertEquals(
+                100L,
+                DirectCaptureWorker.kingbaseDataEvents(List.of(r, h))
+                        .get(0)
+                        .record()
+                        .sourceOffset()
+                        .get("lsn"));
         var unchanged = List.of(r);
         assertSame(unchanged, DirectCaptureWorker.kingbaseDataEvents(unchanged));
     }
 
     @Test
     void failedWorkerExitsAndDeletesItsCredentials() throws Exception {
-        Path config = Files.writeString(work.resolve("connector.properties"), """
+        Path config = Files.writeString(
+                work.resolve("connector.properties"),
+                """
                 name=test
                 database.password=secret
                 database.history.file.filename=%s
                 capture.connector.jar=%s
                 capture.connector=unsupported
-                """.formatted(slashes(work.resolve("history.jsonl")), slashes(work.resolve("missing.jar"))));
+                """
+                        .formatted(slashes(work.resolve("history.jsonl")), slashes(work.resolve("missing.jar"))));
         String java = ProcessHandle.current().info().command().orElseThrow();
-        Process worker = new ProcessBuilder(java, "-cp", System.getProperty("java.class.path"),
-                DirectCaptureWorker.class.getName(), config.toString()).redirectErrorStream(true).start();
+        Process worker = new ProcessBuilder(
+                        java,
+                        "-cp",
+                        System.getProperty("java.class.path"),
+                        DirectCaptureWorker.class.getName(),
+                        config.toString())
+                .redirectErrorStream(true)
+                .start();
         var output = new ByteArrayOutputStream();
         worker.getInputStream().transferTo(output);
         assertTrue(worker.waitFor(60, TimeUnit.SECONDS), "worker must not linger after a failure");

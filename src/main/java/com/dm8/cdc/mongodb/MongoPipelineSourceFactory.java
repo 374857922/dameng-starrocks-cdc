@@ -1,5 +1,9 @@
 package com.dm8.cdc.mongodb;
 
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+import java.util.regex.Pattern;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.ConfigOptions;
 import org.apache.flink.cdc.common.event.Event;
@@ -13,19 +17,20 @@ import org.apache.flink.cdc.common.source.MetadataAccessor;
 import org.apache.flink.cdc.connectors.base.options.StartupOptions;
 import org.apache.flink.cdc.connectors.mongodb.source.MongoDBSourceBuilder;
 
-import java.util.Arrays;
-import java.util.List;
-import java.util.Set;
-import java.util.regex.Pattern;
-
 /** Adapts the official MongoDB source without implementing a separate offset store. */
 public final class MongoPipelineSourceFactory implements DataSourceFactory {
-    private static final ConfigOption<String> HOSTS = ConfigOptions.key("hosts").stringType().noDefaultValue();
-    private static final ConfigOption<String> TABLES = ConfigOptions.key("tables").stringType().noDefaultValue();
-    private static final ConfigOption<String> USER = ConfigOptions.key("username").stringType().defaultValue("");
-    private static final ConfigOption<String> PASSWORD = ConfigOptions.key("password").stringType().defaultValue("");
-    private static final ConfigOption<String> OPTIONS = ConfigOptions.key("connection.options").stringType().defaultValue("");
-    private static final ConfigOption<String> STARTUP = ConfigOptions.key("scan.startup.mode").stringType().defaultValue("initial");
+    private static final ConfigOption<String> HOSTS =
+            ConfigOptions.key("hosts").stringType().noDefaultValue();
+    private static final ConfigOption<String> TABLES =
+            ConfigOptions.key("tables").stringType().noDefaultValue();
+    private static final ConfigOption<String> USER =
+            ConfigOptions.key("username").stringType().defaultValue("");
+    private static final ConfigOption<String> PASSWORD =
+            ConfigOptions.key("password").stringType().defaultValue("");
+    private static final ConfigOption<String> OPTIONS =
+            ConfigOptions.key("connection.options").stringType().defaultValue("");
+    private static final ConfigOption<String> STARTUP =
+            ConfigOptions.key("scan.startup.mode").stringType().defaultValue("initial");
 
     @Override
     public String identifier() {
@@ -46,18 +51,26 @@ public final class MongoPipelineSourceFactory implements DataSourceFactory {
     public DataSource createDataSource(Context context) {
         FactoryHelper.createFactoryHelper(this, context).validate();
         var cfg = context.getFactoryConfiguration();
-        var tables = Arrays.stream(cfg.get(TABLES).split(",", -1)).map(String::trim)
-                .map(MongoPipelineSourceFactory::parseTable).distinct().toList();
+        var tables = Arrays.stream(cfg.get(TABLES).split(",", -1))
+                .map(String::trim)
+                .map(MongoPipelineSourceFactory::parseTable)
+                .distinct()
+                .toList();
         var databases = tables.stream().map(TableId::getSchemaName).distinct().toList();
-        var startup = switch (cfg.get(STARTUP)) {
-            case "initial" -> StartupOptions.initial();
-            case "latest-offset" -> StartupOptions.latest();
-            default -> throw new IllegalArgumentException("MongoDB supports initial and latest-offset startup modes");
-        };
+        var startup =
+                switch (cfg.get(STARTUP)) {
+                    case "initial" -> StartupOptions.initial();
+                    case "latest-offset" -> StartupOptions.latest();
+                    default -> throw new IllegalArgumentException(
+                            "MongoDB supports initial and latest-offset startup modes");
+                };
         var builder = new MongoDBSourceBuilder<Event>()
                 .hosts(cfg.get(HOSTS))
                 .databaseList(databases.stream().map(Pattern::quote).toArray(String[]::new))
-                .collectionList(tables.stream().map(TableId::identifier).map(Pattern::quote).toArray(String[]::new))
+                .collectionList(tables.stream()
+                        .map(TableId::identifier)
+                        .map(Pattern::quote)
+                        .toArray(String[]::new))
                 .startupOptions(startup)
                 .heartbeatIntervalMillis(10_000)
                 .deserializer(new MongoPipelineDeserializer());

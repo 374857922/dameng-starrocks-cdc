@@ -1,7 +1,16 @@
 package com.dm8.cdc.platform.service;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
 import com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.apache.flink.cdc.cli.parser.YamlPipelineDefinitionParser;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.Configuration;
@@ -12,81 +21,104 @@ import org.apache.flink.cdc.composer.definition.PipelineDef;
 import org.apache.flink.cdc.composer.utils.FactoryDiscoveryUtils;
 import org.junit.jupiter.api.Test;
 
-import java.util.HashSet;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 /** Every option the platform writes must be one the official connector factory accepts. */
 class OfficialConnectorsYamlTest {
-    private static final List<String> FORWARDED_PREFIXES =
-            List.of("catalog.properties.", "properties.", "table.properties.", "hoodie.",
-                    "sink.properties.", "table.create.properties.");
+    private static final List<String> FORWARDED_PREFIXES = List.of(
+            "catalog.properties.",
+            "properties.",
+            "table.properties.",
+            "hoodie.",
+            "sink.properties.",
+            "table.create.properties.");
 
     @Test
-    void serverTimeZoneIsValidatedAndIncludedInPositionIdentity(){
-        var src=source("mysql");src.databaseName="app";
-        var dst=sink("mysql",d->d.databaseName="target");
-        var t=task("app.orders");
-        String original=TaskRunnerService.positionFingerprint(t,src,dst);
-        src.serverTimeZone=null;
-        assertEquals(original,TaskRunnerService.positionFingerprint(t,src,dst));
-        src.serverTimeZone="UTC";
-        assertTrue(PipelineYamlBuilder.buildYaml(src,dst,t).contains("server-time-zone: UTC"));
+    void serverTimeZoneIsValidatedAndIncludedInPositionIdentity() {
+        var src = source("mysql");
+        src.databaseName = "app";
+        var dst = sink("mysql", d -> d.databaseName = "target");
+        var t = task("app.orders");
+        String original = TaskRunnerService.positionFingerprint(t, src, dst);
+        src.serverTimeZone = null;
+        assertEquals(original, TaskRunnerService.positionFingerprint(t, src, dst));
+        src.serverTimeZone = "UTC";
+        assertTrue(PipelineYamlBuilder.buildYaml(src, dst, t).contains("server-time-zone: UTC"));
         assertTrue(DiagnosticService.buildJdbcUrl(src).contains("serverTimezone=UTC"));
-        assertFalse(original.equals(TaskRunnerService.positionFingerprint(t,src,dst)));
-        var instant=java.time.Instant.parse("2026-01-01T00:00:00Z");
-        assertTrue(DiagnosticService.matchesOffset("UTC",0,instant));
-        assertFalse(DiagnosticService.matchesOffset("Asia/Shanghai",0,instant));
-        assertTrue(DiagnosticService.matchesOffset("Asia/Shanghai",28800,instant));
-        src.serverTimeZone="+08:00";
+        assertFalse(original.equals(TaskRunnerService.positionFingerprint(t, src, dst)));
+        var instant = java.time.Instant.parse("2026-01-01T00:00:00Z");
+        assertTrue(DiagnosticService.matchesOffset("UTC", 0, instant));
+        assertFalse(DiagnosticService.matchesOffset("Asia/Shanghai", 0, instant));
+        assertTrue(DiagnosticService.matchesOffset("Asia/Shanghai", 28800, instant));
+        src.serverTimeZone = "+08:00";
         assertTrue(DiagnosticService.buildJdbcUrl(src).contains("serverTimezone=%2B08%3A00"));
-        src.serverTimeZone="UTC&allowLoadLocalInfile=true";
-        assertThrows(IllegalArgumentException.class,()->DiagnosticService.buildJdbcUrl(src));
-        src.serverTimeZone="Invalid/Zone";
-        assertThrows(IllegalArgumentException.class,()->PipelineYamlBuilder.buildYaml(src,dst,t));
+        src.serverTimeZone = "UTC&allowLoadLocalInfile=true";
+        assertThrows(IllegalArgumentException.class, () -> DiagnosticService.buildJdbcUrl(src));
+        src.serverTimeZone = "Invalid/Zone";
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(src, dst, t));
     }
 
     @Test
-    void postgresRouteIncludesDatabaseAndAllStarRocksSourcesAreStrict(){
-        var pg=source("postgres");pg.databaseName="app";
-        var sr=sink("starrocks",d->{d.port=9030;d.loadUrl="localhost:8040";});
-        var t=task("app.public.orders");t.id="fixture-task";t.starRocksBuckets=16;
-        assertEquals(PipelineYamlBuilder.starRocksLabelPrefix(t.id),PipelineYamlBuilder.starRocksLabelPrefix(t.id));
-        assertFalse(PipelineYamlBuilder.starRocksLabelPrefix(t.id).equals(PipelineYamlBuilder.starRocksLabelPrefix("other-task")));
-        String yaml=PipelineYamlBuilder.buildYaml(pg,sr,t);
+    void postgresRouteIncludesDatabaseAndAllStarRocksSourcesAreStrict() {
+        var pg = source("postgres");
+        pg.databaseName = "app";
+        var sr = sink("starrocks", d -> {
+            d.port = 9030;
+            d.loadUrl = "localhost:8040";
+        });
+        var t = task("app.public.orders");
+        t.id = "fixture-task";
+        t.starRocksBuckets = 16;
+        assertEquals(PipelineYamlBuilder.starRocksLabelPrefix(t.id), PipelineYamlBuilder.starRocksLabelPrefix(t.id));
+        assertFalse(PipelineYamlBuilder.starRocksLabelPrefix(t.id)
+                .equals(PipelineYamlBuilder.starRocksLabelPrefix("other-task")));
+        String yaml = PipelineYamlBuilder.buildYaml(pg, sr, t);
         assertTrue(yaml.contains("table-id.include-database: true"));
         assertTrue(yaml.contains("sink.properties.strict_mode: true"));
         assertTrue(yaml.contains("sink.properties.max_filter_ratio: 0"));
         assertTrue(yaml.contains("table.create.num-buckets: 16"));
-        t.starRocksBuckets=0;
-        assertThrows(IllegalArgumentException.class,()->PipelineYamlBuilder.buildYaml(pg,sr,t));
+        t.starRocksBuckets = 0;
+        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(pg, sr, t));
     }
 
     @Test
     void officialSinksReceiveOnlyDeclaredOptions() throws Exception {
         var source = source("mysql");
         Map<String, DataSourceConfig> sinks = Map.of(
-                "elasticsearch", sink("elasticsearch", ds -> { ds.port = 9200; ds.databaseName = "8"; }),
+                "elasticsearch",
+                        sink("elasticsearch", ds -> {
+                            ds.port = 9200;
+                            ds.databaseName = "8";
+                        }),
                 "fluss", sink("fluss", ds -> ds.port = 9123),
-                "hudi", sink("hudi", ds -> { ds.host = ""; ds.uri = "/data/hudi"; }),
-                "iceberg", sink("iceberg", ds -> { ds.host = ""; ds.uri = "/data/iceberg"; }),
-                "paimon", sink("paimon", ds -> { ds.port = 9083; ds.uri = "hdfs://nn:8020/paimon"; }),
-                "maxcompute", sink("maxcompute", ds -> {
-                    ds.host = ""; ds.uri = "https://service.cn-hangzhou.maxcompute.aliyun.com/api"; ds.databaseName = "proj";
-                }),
+                "hudi",
+                        sink("hudi", ds -> {
+                            ds.host = "";
+                            ds.uri = "/data/hudi";
+                        }),
+                "iceberg",
+                        sink("iceberg", ds -> {
+                            ds.host = "";
+                            ds.uri = "/data/iceberg";
+                        }),
+                "paimon",
+                        sink("paimon", ds -> {
+                            ds.port = 9083;
+                            ds.uri = "hdfs://nn:8020/paimon";
+                        }),
+                "maxcompute",
+                        sink("maxcompute", ds -> {
+                            ds.host = "";
+                            ds.uri = "https://service.cn-hangzhou.maxcompute.aliyun.com/api";
+                            ds.databaseName = "proj";
+                        }),
                 "oceanbase", sink("oceanbase", ds -> ds.port = 2881));
         for (var entry : sinks.entrySet()) {
             String yaml = PipelineYamlBuilder.buildYaml(source, entry.getValue(), task("APP.ORDERS"));
             PipelineDef def = parse(yaml);
             assertEquals(entry.getKey(), def.getSink().getType(), yaml);
-            assertDeclared(FactoryDiscoveryUtils.getFactoryByIdentifier(entry.getKey(), DataSinkFactory.class),
-                    def.getSink().getConfig(), yaml);
+            assertDeclared(
+                    FactoryDiscoveryUtils.getFactoryByIdentifier(entry.getKey(), DataSinkFactory.class),
+                    def.getSink().getConfig(),
+                    yaml);
             assertFalse(yaml.contains("sink-secret"), "masked YAML must not leak the sink secret: " + yaml);
         }
     }
@@ -94,7 +126,10 @@ class OfficialConnectorsYamlTest {
     @Test
     void lakehouseCatalogFollowsMetastoreHost() {
         var source = source("mysql");
-        var paimon = sink("paimon", ds -> { ds.host = ""; ds.uri = "/data/paimon"; });
+        var paimon = sink("paimon", ds -> {
+            ds.host = "";
+            ds.uri = "/data/paimon";
+        });
         String filesystem = PipelineYamlBuilder.buildYaml(source, paimon, task("APP.ORDERS"));
         assertTrue(filesystem.contains("catalog.properties.metastore: filesystem"), filesystem);
         assertFalse(filesystem.contains("thrift://"), filesystem);
@@ -106,7 +141,9 @@ class OfficialConnectorsYamlTest {
         assertTrue(hive.contains("catalog.properties.uri: \"thrift://hms.example.test:9083\""), hive);
 
         var maxCompute = sink("maxcompute", ds -> {
-            ds.host = ""; ds.uri = "https://mc.example.test/api"; ds.databaseName = "proj";
+            ds.host = "";
+            ds.uri = "https://mc.example.test/api";
+            ds.databaseName = "proj";
         });
         String masked = PipelineYamlBuilder.buildYaml(source, maxCompute, task("APP.ORDERS"));
         assertTrue(masked.contains("access-key: \"${SINK_PASSWORD}\""), masked);
@@ -115,7 +152,9 @@ class OfficialConnectorsYamlTest {
         dlqTask.dlqEnabled = true;
         assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, paimon, dlqTask));
         paimon.uri = "";
-        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, paimon, task("APP.ORDERS")));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> PipelineYamlBuilder.buildYaml(source, paimon, task("APP.ORDERS")));
     }
 
     @Test
@@ -126,11 +165,17 @@ class OfficialConnectorsYamlTest {
             var src = source(type);
             src.databaseName = "app";
             src.loadUrl = "localhost:2983";
-            var defaults = parse(PipelineYamlBuilder.buildYaml(src, dst, task)).getSource().getConfig().toMap();
+            var defaults = parse(PipelineYamlBuilder.buildYaml(src, dst, task))
+                    .getSource()
+                    .getConfig()
+                    .toMap();
             assertFalse(defaults.containsKey("debezium.database.ssl.mode"));
 
             src.jdbcParameters = Map.of("sslMode", "VERIFY_IDENTITY", "connectTimeout", "5000");
-            var options = parse(PipelineYamlBuilder.buildYaml(src, dst, task)).getSource().getConfig().toMap();
+            var options = parse(PipelineYamlBuilder.buildYaml(src, dst, task))
+                    .getSource()
+                    .getConfig()
+                    .toMap();
             assertEquals("VERIFY_IDENTITY", options.get("jdbc.properties.sslMode"));
             assertEquals("verify_identity", options.get("debezium.database.ssl.mode"));
             assertEquals("5000", options.get("jdbc.properties.connectTimeout"));
@@ -148,13 +193,18 @@ class OfficialConnectorsYamlTest {
         var yaml = PipelineYamlBuilder.buildYaml(sqlServer, starRocks, task("app.dbo.orders"));
         var sink = parse(yaml).getSink();
         assertEquals("starrocks-sqlserver", sink.getType());
-        assertDeclared(FactoryDiscoveryUtils.getFactoryByIdentifier(sink.getType(), DataSinkFactory.class),
-                sink.getConfig(), yaml);
+        assertDeclared(
+                FactoryDiscoveryUtils.getFactoryByIdentifier(sink.getType(), DataSinkFactory.class),
+                sink.getConfig(),
+                yaml);
 
         var mysql = source("mysql");
         mysql.databaseName = "app";
-        assertEquals("starrocks", parse(PipelineYamlBuilder.buildYaml(mysql, starRocks, task("app.orders")))
-                .getSink().getType());
+        assertEquals(
+                "starrocks",
+                parse(PipelineYamlBuilder.buildYaml(mysql, starRocks, task("app.orders")))
+                        .getSink()
+                        .getType());
     }
 
     @Test
@@ -165,11 +215,17 @@ class OfficialConnectorsYamlTest {
         var dst = sink("mysql", ds -> ds.port = 3306);
         var task = task("app.dbo.orders");
 
-        var defaults = parse(PipelineYamlBuilder.buildYaml(src, dst, task)).getSource().getConfig().toMap();
+        var defaults = parse(PipelineYamlBuilder.buildYaml(src, dst, task))
+                .getSource()
+                .getConfig()
+                .toMap();
         assertFalse(defaults.containsKey("jdbc.properties.trustServerCertificate"));
 
         src.jdbcParameters = Map.of("encrypt", "true", "trustservercertificate", "true", "socketTimeout", "30000");
-        var options = parse(PipelineYamlBuilder.buildYaml(src, dst, task)).getSource().getConfig().toMap();
+        var options = parse(PipelineYamlBuilder.buildYaml(src, dst, task))
+                .getSource()
+                .getConfig()
+                .toMap();
         assertEquals("true", options.get("jdbc.properties.encrypt"));
         assertEquals("true", options.get("jdbc.properties.trustServerCertificate"));
         assertEquals("30000", options.get("jdbc.properties.socketTimeout"));
@@ -190,17 +246,19 @@ class OfficialConnectorsYamlTest {
         tidb.loadUrl = "pd1.example.test:2379, pd2.example.test:2379";
 
         Map<String, Object[]> cases = Map.of(
-                "db2-cdc", new Object[]{db2, task("DB2INST1.ORDERS"), "initial"},
-                "vitess-cdc", new Object[]{vitess, task("commerce.orders"), "latest-offset"},
-                "tidb-cdc", new Object[]{tidb, task("app.orders"), "initial"});
+                "db2-cdc", new Object[] {db2, task("DB2INST1.ORDERS"), "initial"},
+                "vitess-cdc", new Object[] {vitess, task("commerce.orders"), "latest-offset"},
+                "tidb-cdc", new Object[] {tidb, task("app.orders"), "initial"});
         for (var entry : cases.entrySet()) {
             var task = (SyncTaskConfig) entry.getValue()[1];
             task.startupMode = (String) entry.getValue()[2];
             String yaml = PipelineYamlBuilder.buildYaml((DataSourceConfig) entry.getValue()[0], sink, task);
             PipelineDef def = parse(yaml);
             assertEquals(entry.getKey(), def.getSource().getType(), yaml);
-            assertDeclared(FactoryDiscoveryUtils.getFactoryByIdentifier(entry.getKey(), DataSourceFactory.class),
-                    def.getSource().getConfig(), yaml);
+            assertDeclared(
+                    FactoryDiscoveryUtils.getFactoryByIdentifier(entry.getKey(), DataSourceFactory.class),
+                    def.getSource().getConfig(),
+                    yaml);
         }
         assertTrue(PipelineYamlBuilder.buildYaml(tidb, sink, task("app.orders"))
                 .contains("pd-addresses: \"pd1.example.test:2379,pd2.example.test:2379\""));
@@ -239,7 +297,8 @@ class OfficialConnectorsYamlTest {
         }
         factory.optionalOptions().forEach(option -> declared.add(option.key()));
         for (String key : config.toMap().keySet()) {
-            assertTrue(declared.contains(key) || FORWARDED_PREFIXES.stream().anyMatch(key::startsWith),
+            assertTrue(
+                    declared.contains(key) || FORWARDED_PREFIXES.stream().anyMatch(key::startsWith),
                     factory.identifier() + " does not declare " + key + " in\n" + yaml);
         }
     }

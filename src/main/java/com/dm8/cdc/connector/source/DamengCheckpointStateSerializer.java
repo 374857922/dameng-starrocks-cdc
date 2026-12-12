@@ -1,16 +1,14 @@
 package com.dm8.cdc.connector.source;
 
-import org.apache.flink.core.io.SimpleVersionedSerializer;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import org.apache.flink.core.io.SimpleVersionedSerializer;
 
 /** Versioned serializer for {@link DamengCheckpointState}. */
-public class DamengCheckpointStateSerializer
-        implements SimpleVersionedSerializer<DamengCheckpointState> {
+public class DamengCheckpointStateSerializer implements SimpleVersionedSerializer<DamengCheckpointState> {
 
     private static final int VERSION = 1;
     private final DamengSplitSerializer splitSerializer = new DamengSplitSerializer();
@@ -40,8 +38,7 @@ public class DamengCheckpointStateSerializer
     @Override
     public DamengCheckpointState deserialize(int version, byte[] serialized) throws IOException {
         if (version != VERSION) {
-            throw new IOException(
-                    "Unsupported DamengCheckpointState serialization version: " + version);
+            throw new IOException("Unsupported DamengCheckpointState serialization version: " + version);
         }
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(serialized))) {
             boolean splitAssigned = in.readBoolean();

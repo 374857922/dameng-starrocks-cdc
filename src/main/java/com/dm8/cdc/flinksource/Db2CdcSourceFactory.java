@@ -1,5 +1,16 @@
 package com.dm8.cdc.flinksource;
 
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Types;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Properties;
+import java.util.Set;
+import java.util.TreeMap;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.ConfigOptions;
 import org.apache.flink.cdc.common.event.Event;
@@ -15,18 +26,6 @@ import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.cdc.connectors.base.options.StartupOptions;
 import org.apache.flink.cdc.connectors.db2.source.Db2SourceBuilder;
 
-import java.sql.Connection;
-import java.sql.DatabaseMetaData;
-import java.sql.DriverManager;
-import java.sql.ResultSet;
-import java.sql.SQLException;
-import java.sql.Types;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Properties;
-import java.util.Set;
-import java.util.TreeMap;
-
 /**
  * {@code db2-cdc}: adapts the official Flink CDC Db2 incremental (FLIP-27) source to the pipeline API.
  *
@@ -38,16 +37,22 @@ import java.util.TreeMap;
 public final class Db2CdcSourceFactory implements DataSourceFactory {
     static final String IDENTIFIER = "db2-cdc";
 
-    private static final ConfigOption<String> HOSTNAME = ConfigOptions.key("hostname").stringType().noDefaultValue();
-    private static final ConfigOption<Integer> PORT = ConfigOptions.key("port").intType().defaultValue(50000);
-    private static final ConfigOption<String> USERNAME = ConfigOptions.key("username").stringType().noDefaultValue();
-    private static final ConfigOption<String> PASSWORD = ConfigOptions.key("password").stringType().noDefaultValue();
-    private static final ConfigOption<String> DATABASE = ConfigOptions.key("database-name").stringType().noDefaultValue();
-    private static final ConfigOption<String> TABLES = ConfigOptions.key("tables").stringType().noDefaultValue();
-    private static final ConfigOption<String> STARTUP = ConfigOptions.key("scan.startup.mode").stringType()
-            .defaultValue("initial");
-    private static final ConfigOption<String> TIME_ZONE = ConfigOptions.key("server-time-zone").stringType()
-            .defaultValue("Asia/Shanghai");
+    private static final ConfigOption<String> HOSTNAME =
+            ConfigOptions.key("hostname").stringType().noDefaultValue();
+    private static final ConfigOption<Integer> PORT =
+            ConfigOptions.key("port").intType().defaultValue(50000);
+    private static final ConfigOption<String> USERNAME =
+            ConfigOptions.key("username").stringType().noDefaultValue();
+    private static final ConfigOption<String> PASSWORD =
+            ConfigOptions.key("password").stringType().noDefaultValue();
+    private static final ConfigOption<String> DATABASE =
+            ConfigOptions.key("database-name").stringType().noDefaultValue();
+    private static final ConfigOption<String> TABLES =
+            ConfigOptions.key("tables").stringType().noDefaultValue();
+    private static final ConfigOption<String> STARTUP =
+            ConfigOptions.key("scan.startup.mode").stringType().defaultValue("initial");
+    private static final ConfigOption<String> TIME_ZONE =
+            ConfigOptions.key("server-time-zone").stringType().defaultValue("Asia/Shanghai");
 
     @Override
     public String identifier() {
@@ -69,12 +74,13 @@ public final class Db2CdcSourceFactory implements DataSourceFactory {
         FactoryHelper.createFactoryHelper(this, context).validate();
         var cfg = context.getFactoryConfiguration();
         List<TableId> tables = SourceTables.parse(IDENTIFIER, cfg.get(TABLES));
-        StartupOptions startup = switch (cfg.get(STARTUP)) {
-            case "initial" -> StartupOptions.initial();
-            case "latest-offset" -> StartupOptions.latest();
-            default -> throw new IllegalArgumentException(
-                    "db2-cdc supports scan.startup.mode initial or latest-offset, got " + cfg.get(STARTUP));
-        };
+        StartupOptions startup =
+                switch (cfg.get(STARTUP)) {
+                    case "initial" -> StartupOptions.initial();
+                    case "latest-offset" -> StartupOptions.latest();
+                    default -> throw new IllegalArgumentException(
+                            "db2-cdc supports scan.startup.mode initial or latest-offset, got " + cfg.get(STARTUP));
+                };
         String host = cfg.get(HOSTNAME);
         int port = cfg.get(PORT);
         String database = cfg.get(DATABASE);
@@ -118,9 +124,12 @@ public final class Db2CdcSourceFactory implements DataSourceFactory {
             try (ResultSet columns = meta.getColumns(null, table.getSchemaName(), table.getTableName(), "%")) {
                 while (columns.next()) {
                     any = true;
-                    DataType type = mapType(columns.getInt("DATA_TYPE"), columns.getInt("COLUMN_SIZE"),
+                    DataType type = mapType(
+                            columns.getInt("DATA_TYPE"),
+                            columns.getInt("COLUMN_SIZE"),
                             columns.getInt("DECIMAL_DIGITS"));
-                    schema.physicalColumn(columns.getString("COLUMN_NAME"),
+                    schema.physicalColumn(
+                            columns.getString("COLUMN_NAME"),
                             columns.getInt("NULLABLE") == DatabaseMetaData.columnNoNulls ? type.notNull() : type);
                 }
             }
@@ -151,7 +160,8 @@ public final class Db2CdcSourceFactory implements DataSourceFactory {
             case Types.REAL -> DataTypes.FLOAT();
             case Types.FLOAT, Types.DOUBLE -> DataTypes.DOUBLE();
             case Types.DECIMAL, Types.NUMERIC -> size > 0 && size <= 38
-                    ? DataTypes.DECIMAL(size, Math.max(scale, 0)) : DataTypes.STRING();
+                    ? DataTypes.DECIMAL(size, Math.max(scale, 0))
+                    : DataTypes.STRING();
             case Types.DATE -> DataTypes.DATE();
             case Types.TIME -> DataTypes.TIME();
             case Types.TIMESTAMP -> DataTypes.TIMESTAMP(Math.min(Math.max(scale, 0), 9));

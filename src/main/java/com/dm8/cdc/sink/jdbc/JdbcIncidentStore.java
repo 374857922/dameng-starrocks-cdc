@@ -1,7 +1,6 @@
 package com.dm8.cdc.sink.jdbc;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -24,9 +23,20 @@ public final class JdbcIncidentStore {
     private final Path root;
 
     public record Handling(String actor, long handledAt) {}
-    public record Incident(String id, long timestamp, String table, String operation, String sqlState,
-                           int vendorCode, String jobId, String targetFingerprint, Map<String, String> keys) {}
+
+    public record Incident(
+            String id,
+            long timestamp,
+            String table,
+            String operation,
+            String sqlState,
+            int vendorCode,
+            String jobId,
+            String targetFingerprint,
+            Map<String, String> keys) {}
+
     public record Entry(Incident incident, Handling handling) {}
+
     public record Page(List<Entry> entries, boolean truncated) {}
 
     public JdbcIncidentStore(Path root) {
@@ -57,14 +67,19 @@ public final class JdbcIncidentStore {
                 Path path = iterator.next();
                 if (path.getFileName().toString().endsWith(SUMMARY_SUFFIX)
                         && Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-                    candidates.add(new Candidate(path, Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS).toMillis()));
+                    candidates.add(new Candidate(
+                            path,
+                            Files.getLastModifiedTime(path, LinkOption.NOFOLLOW_LINKS)
+                                    .toMillis()));
                 }
             }
             limited = iterator.hasNext() || candidates.size() > MAX_LIST;
         }
         var entries = new ArrayList<Entry>();
-        for (var file : candidates.stream().sorted(Comparator.comparingLong(Candidate::time).reversed())
-                .limit(MAX_LIST).toList()) {
+        for (var file : candidates.stream()
+                .sorted(Comparator.comparingLong(Candidate::time).reversed())
+                .limit(MAX_LIST)
+                .toList()) {
             try {
                 var incident = read(file.path(), Incident.class);
                 String id = validateId(incident.id());
@@ -100,10 +115,12 @@ public final class JdbcIncidentStore {
             byte[] bytes = input.readNBytes(limit + 1);
             if (bytes.length > limit) throw new IllegalArgumentException("死信原始数据超过安全读取上限");
             var payload = JSON.readTree(bytes);
-            if (payload == null || payload.path("version").asInt() != 2
+            if (payload == null
+                    || payload.path("version").asInt() != 2
                     || !incident.id().equals(payload.path("incidentId").asText())
                     || !incident.table().equals(payload.path("table").asText())
-                    || !incident.targetFingerprint().equals(payload.path("targetFingerprint").asText())
+                    || !incident.targetFingerprint()
+                            .equals(payload.path("targetFingerprint").asText())
                     || !incident.operation().equals(payload.path("operation").asText()))
                 throw new IllegalArgumentException("死信原始数据与摘要不匹配");
             var after = payload.path("after");
@@ -130,8 +147,7 @@ public final class JdbcIncidentStore {
     }
 
     private static String validateId(String id) {
-        if (id == null || !UUID.fromString(id).toString().equals(id))
-            throw new IllegalArgumentException("非法死信编号");
+        if (id == null || !UUID.fromString(id).toString().equals(id)) throw new IllegalArgumentException("非法死信编号");
         return id;
     }
 
@@ -156,7 +172,9 @@ public final class JdbcIncidentStore {
             if (!image.containsKey(column)) continue;
             Object value = image.get(column);
             String text = value == null ? "" : String.valueOf(value);
-            keys.put(column, text.length() < 5 ? "••••" : text.substring(0, 2) + "••••" + text.substring(text.length() - 2));
+            keys.put(
+                    column,
+                    text.length() < 5 ? "••••" : text.substring(0, 2) + "••••" + text.substring(text.length() - 2));
         }
         return keys;
     }

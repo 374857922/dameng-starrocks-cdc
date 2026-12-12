@@ -11,6 +11,7 @@ import java.util.List;
  */
 final class CheckpointWindow<T> {
     record Batch<T>(long id, List<T> records, long bytes) {}
+
     private final int maxBatches, maxRecords;
     private final long maxBytes;
     private final ArrayDeque<Batch<T>> pending = new ArrayDeque<>();
@@ -28,15 +29,31 @@ final class CheckpointWindow<T> {
         try {
             int parsed = Integer.parseInt(value.trim());
             if (parsed >= min && parsed <= max) return parsed;
-        } catch (NumberFormatException ignored) {}
+        } catch (NumberFormatException ignored) {
+        }
         throw new IllegalArgumentException(name + " must be between " + min + " and " + max);
     }
 
-    int batches() { return pending.size(); }
-    long records() { return records; }
-    long bytes() { return bytes; }
-    boolean isEmpty() { return pending.isEmpty(); }
-    boolean full() { return pending.size() >= maxBatches || records >= maxRecords || bytes >= maxBytes; }
+    int batches() {
+        return pending.size();
+    }
+
+    long records() {
+        return records;
+    }
+
+    long bytes() {
+        return bytes;
+    }
+
+    boolean isEmpty() {
+        return pending.isEmpty();
+    }
+
+    boolean full() {
+        return pending.size() >= maxBatches || records >= maxRecords || bytes >= maxBytes;
+    }
+
     boolean fits(int count, long size) {
         // Allow one batch larger than the window to make progress by itself.
         return isEmpty() || (!full() && count <= maxRecords - records && size <= maxBytes - bytes);

@@ -1,13 +1,12 @@
 package com.dm8.cdc.tidb;
 
-import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;
 import java.math.BigInteger;
 import java.util.Arrays;
 import java.util.Map;
-
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.Test;
 
 class TiDbSourceSplitTest {
     @Test
@@ -16,7 +15,8 @@ class TiDbSourceSplitTest {
         var table = new TiDbReadProgress.Table("app", "orders");
         var key = new TiDbReadProgress.RowKey(table, "订单".repeat(12000));
         var tso = new BigInteger("18446744073709551615");
-        var split = new TiDbSourceSplit("cluster/topic/handoff",
+        var split = new TiDbSourceSplit(
+                "cluster/topic/handoff",
                 new TiDbReadProgress.Snapshot(123, tso.subtract(BigInteger.ONE), Map.of(key, tso)));
         byte[] bytes = serializer.serialize(split);
 

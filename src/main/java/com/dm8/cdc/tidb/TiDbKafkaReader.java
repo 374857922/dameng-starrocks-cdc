@@ -1,5 +1,18 @@
 package com.dm8.cdc.tidb;
 
+import java.io.IOException;
+import java.math.BigInteger;
+import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.NavigableMap;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
+import java.util.function.Supplier;
 import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.cdc.common.event.Event;
@@ -8,25 +21,13 @@ import org.apache.flink.kafka.shaded.org.apache.kafka.clients.consumer.Consumer;
 import org.apache.flink.kafka.shaded.org.apache.kafka.clients.consumer.ConsumerRecord;
 import org.apache.flink.kafka.shaded.org.apache.kafka.common.TopicPartition;
 
-import java.io.IOException;
-import java.math.BigInteger;
-import java.time.Duration;
-import java.util.ArrayDeque;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.NavigableMap;
-import java.util.TreeMap;
-import java.util.Set;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.function.Supplier;
-import java.util.function.LongConsumer;
-
 /** Reads the dedicated partition without using consumer group offsets as recovery state. */
 final class TiDbKafkaReader implements SourceReader<Event, TiDbSourceSplit> {
     interface Projection {
         List<Event> schemas();
+
         List<TiDbReadProgress.RowKey> keys(TiCdcOpenProtocol.Row row);
+
         List<Event> convert(TiCdcOpenProtocol.Row row);
     }
 
@@ -50,9 +51,14 @@ final class TiDbKafkaReader implements SourceReader<Event, TiDbSourceSplit> {
     private TiDbReadProgress.Batch pending;
     private Consumer<byte[], byte[]> consumer;
 
-    TiDbKafkaReader(String handoffId, String topic, BigInteger snapshotTso,
-                   Set<TiDbReadProgress.Table> tables, Supplier<Consumer<byte[], byte[]>> consumerFactory,
-                   Projection projection, LongConsumer verifyTopic) {
+    TiDbKafkaReader(
+            String handoffId,
+            String topic,
+            BigInteger snapshotTso,
+            Set<TiDbReadProgress.Table> tables,
+            Supplier<Consumer<byte[], byte[]>> consumerFactory,
+            Projection projection,
+            LongConsumer verifyTopic) {
         this.handoffId = handoffId;
         this.partition = new TopicPartition(topic, 0);
         this.snapshotTso = snapshotTso;
@@ -67,7 +73,9 @@ final class TiDbKafkaReader implements SourceReader<Event, TiDbSourceSplit> {
 
     @Override
     public void addSplits(List<TiDbSourceSplit> splits) {
-        if (splits.size() != 1 || progress != null || !handoffId.equals(splits.get(0).handoffId())) {
+        if (splits.size() != 1
+                || progress != null
+                || !handoffId.equals(splits.get(0).handoffId())) {
             throw new IllegalStateException("TiDB checkpoint does not match the dedicated Kafka handoff");
         }
         var state = splits.get(0).progress();
@@ -92,18 +100,19 @@ final class TiDbKafkaReader implements SourceReader<Event, TiDbSourceSplit> {
             var lag = consumer.currentLag(partition);
             if (lag.isPresent()) {
                 long position = consumer.position(partition, Duration.ZERO);
-                observedEndOffset = position > Long.MAX_VALUE - lag.getAsLong()
-                        ? Long.MAX_VALUE : position + lag.getAsLong();
+                observedEndOffset =
+                        position > Long.MAX_VALUE - lag.getAsLong() ? Long.MAX_VALUE : position + lag.getAsLong();
             }
         }
         var record = records.pollFirst();
         if (record == null) {
-            available = CompletableFuture.runAsync(() -> {}, CompletableFuture.delayedExecutor(50, TimeUnit.MILLISECONDS));
+            available =
+                    CompletableFuture.runAsync(() -> {}, CompletableFuture.delayedExecutor(50, TimeUnit.MILLISECONDS));
             return InputStatus.NOTHING_AVAILABLE;
         }
         try {
-            pending = progress.stage(record.offset(), TiCdcOpenProtocol.decode(record.key(), record.value()),
-                    projection::keys);
+            pending = progress.stage(
+                    record.offset(), TiCdcOpenProtocol.decode(record.key(), record.value()), projection::keys);
             List<Event> batch = new ArrayList<>();
             for (var row : pending.rows()) batch.addAll(projection.convert(row));
             outputEvents.addAll(batch);

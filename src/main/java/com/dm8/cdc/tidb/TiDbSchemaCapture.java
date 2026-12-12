@@ -4,7 +4,6 @@ import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
 import com.dm8.cdc.platform.service.DiagnosticService;
 import com.dm8.cdc.tidb.TiDbPipelineSourceFactory.ColumnSpec;
 import com.dm8.cdc.tidb.TiDbPipelineSourceFactory.TableSpec;
-
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.ArrayList;
@@ -20,15 +19,17 @@ public final class TiDbSchemaCapture {
             throw new IllegalArgumentException("请选择 TiDB 源表");
         }
         var result = new ArrayList<TableSpec>();
-        try (var conn = DriverManager.getConnection(DiagnosticService.buildJdbcUrl(source),
-                source.username, source.password);
-                var columns = conn.prepareStatement("""
+        try (var conn = DriverManager.getConnection(
+                        DiagnosticService.buildJdbcUrl(source), source.username, source.password);
+                var columns = conn.prepareStatement(
+                        """
                         SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, NUMERIC_PRECISION, NUMERIC_SCALE
                         FROM information_schema.COLUMNS
                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
                         ORDER BY ORDINAL_POSITION
                         """);
-                var keys = conn.prepareStatement("""
+                var keys = conn.prepareStatement(
+                        """
                         SELECT COLUMN_NAME
                         FROM information_schema.KEY_COLUMN_USAGE
                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY'
@@ -44,8 +45,13 @@ public final class TiDbSchemaCapture {
                 columns.setString(2, parts[1]);
                 try (var rs = columns.executeQuery()) {
                     while (rs.next()) {
-                        specs.add(column(rs.getString(1), rs.getString(2), rs.getString(3),
-                                "YES".equalsIgnoreCase(rs.getString(4)), rs.getInt(5), rs.getInt(6)));
+                        specs.add(column(
+                                rs.getString(1),
+                                rs.getString(2),
+                                rs.getString(3),
+                                "YES".equalsIgnoreCase(rs.getString(4)),
+                                rs.getInt(5),
+                                rs.getInt(6)));
                     }
                 }
                 var primaryKeys = new ArrayList<String>();
@@ -63,19 +69,20 @@ public final class TiDbSchemaCapture {
         return List.copyOf(result);
     }
 
-    static ColumnSpec column(String name, String dataType, String columnType,
-                             boolean nullable, int precision, int scale) {
+    static ColumnSpec column(
+            String name, String dataType, String columnType, boolean nullable, int precision, int scale) {
         boolean unsigned = columnType.toLowerCase(Locale.ROOT).contains("unsigned");
-        String type = switch (dataType.toLowerCase(Locale.ROOT)) {
-            case "tinyint" -> unsigned ? "SMALLINT" : "TINYINT";
-            case "smallint" -> unsigned ? "INT" : "SMALLINT";
-            case "mediumint" -> "INT";
-            case "int", "integer" -> unsigned ? "BIGINT" : "INT";
-            case "bigint" -> unsigned ? "DECIMAL" : "BIGINT";
-            case "decimal", "numeric" -> "DECIMAL";
-            case "char", "varchar", "tinytext", "text", "mediumtext", "longtext" -> "STRING";
-            default -> throw new IllegalArgumentException("TiDB 列 " + name + " 类型尚未支持: " + dataType);
-        };
+        String type =
+                switch (dataType.toLowerCase(Locale.ROOT)) {
+                    case "tinyint" -> unsigned ? "SMALLINT" : "TINYINT";
+                    case "smallint" -> unsigned ? "INT" : "SMALLINT";
+                    case "mediumint" -> "INT";
+                    case "int", "integer" -> unsigned ? "BIGINT" : "INT";
+                    case "bigint" -> unsigned ? "DECIMAL" : "BIGINT";
+                    case "decimal", "numeric" -> "DECIMAL";
+                    case "char", "varchar", "tinytext", "text", "mediumtext", "longtext" -> "STRING";
+                    default -> throw new IllegalArgumentException("TiDB 列 " + name + " 类型尚未支持: " + dataType);
+                };
         if (type.equals("DECIMAL")) {
             if ("bigint".equalsIgnoreCase(dataType)) {
                 precision = 20;

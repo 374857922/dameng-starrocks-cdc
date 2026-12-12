@@ -1,13 +1,5 @@
 package com.dm8.cdc.sink.jdbc;
 
-import org.apache.flink.cdc.common.event.TableId;
-import org.apache.flink.cdc.common.schema.Column;
-import org.apache.flink.cdc.common.schema.Schema;
-import org.apache.flink.cdc.common.types.CharType;
-import org.apache.flink.cdc.common.types.DataType;
-import org.apache.flink.cdc.common.types.DecimalType;
-import org.apache.flink.cdc.common.types.VarCharType;
-
 import java.io.Serializable;
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -16,6 +8,13 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Collectors;
+import org.apache.flink.cdc.common.event.TableId;
+import org.apache.flink.cdc.common.schema.Column;
+import org.apache.flink.cdc.common.schema.Schema;
+import org.apache.flink.cdc.common.types.CharType;
+import org.apache.flink.cdc.common.types.DataType;
+import org.apache.flink.cdc.common.types.DecimalType;
+import org.apache.flink.cdc.common.types.VarCharType;
 
 /**
  * 通用 JDBC Sink 多数据库 SQL 方言抽象层。
@@ -150,9 +149,8 @@ public interface JdbcDialect extends Serializable {
                 defs.add(columnDef(c, isPk));
             }
             if (!schema.primaryKeys().isEmpty()) {
-                String pks = schema.primaryKeys().stream()
-                        .map(this::quoteIdentifier)
-                        .collect(Collectors.joining(", "));
+                String pks =
+                        schema.primaryKeys().stream().map(this::quoteIdentifier).collect(Collectors.joining(", "));
                 defs.add("PRIMARY KEY (" + pks + ")");
             }
             return String.join(", ", defs);
@@ -169,9 +167,8 @@ public interface JdbcDialect extends Serializable {
         @Override
         public String buildDeleteSql(TableId tableId, Schema schema) {
             List<String> keyCols = schema.primaryKeys().isEmpty() ? schema.getColumnNames() : schema.primaryKeys();
-            String where = keyCols.stream()
-                    .map(c -> quoteIdentifier(c) + " = ?")
-                    .collect(Collectors.joining(" AND "));
+            String where =
+                    keyCols.stream().map(c -> quoteIdentifier(c) + " = ?").collect(Collectors.joining(" AND "));
             return "DELETE FROM " + qualifyTable(tableId) + " WHERE " + where;
         }
     }
@@ -243,16 +240,14 @@ public interface JdbcDialect extends Serializable {
 
         @Override
         public void ensureNamespaceExists(Connection conn, String namespace) throws SQLException {
-            if (namespace == null || namespace.isBlank())
-                return;
+            if (namespace == null || namespace.isBlank()) return;
             try (Statement st = conn.createStatement()) {
                 st.execute("CREATE DATABASE IF NOT EXISTS " + quoteIdentifier(namespace) + " DEFAULT CHARSET utf8mb4");
             }
         }
 
         @Override
-        public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema)
-                throws SQLException {
+        public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema) throws SQLException {
             String sql = "CREATE TABLE IF NOT EXISTS "
                     + qualifyTable(tableId)
                     + " ("
@@ -373,13 +368,9 @@ public interface JdbcDialect extends Serializable {
         }
 
         @Override
-        public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema)
-                throws SQLException {
-            String sql = "CREATE TABLE IF NOT EXISTS "
-                    + qualifyTable(tableId)
-                    + " ("
-                    + buildCreateTableBody(schema)
-                    + ")";
+        public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema) throws SQLException {
+            String sql =
+                    "CREATE TABLE IF NOT EXISTS " + qualifyTable(tableId) + " (" + buildCreateTableBody(schema) + ")";
             try (Statement st = conn.createStatement()) {
                 st.execute(sql);
             }
@@ -406,9 +397,8 @@ public interface JdbcDialect extends Serializable {
             if (schema.primaryKeys().isEmpty()) {
                 return base;
             }
-            String pkCols = schema.primaryKeys().stream()
-                    .map(this::quoteIdentifier)
-                    .collect(Collectors.joining(", "));
+            String pkCols =
+                    schema.primaryKeys().stream().map(this::quoteIdentifier).collect(Collectors.joining(", "));
             List<String> nonPkCols = schema.getColumnNames().stream()
                     .filter(c -> !schema.primaryKeys().contains(c))
                     .collect(Collectors.toList());
@@ -519,8 +509,7 @@ public interface JdbcDialect extends Serializable {
         }
 
         @Override
-        public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema)
-                throws SQLException {
+        public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema) throws SQLException {
             String qualified = qualifyTable(tableId);
             String sql = "IF OBJECT_ID(N'"
                     + qualified.replace("'", "''")
@@ -565,23 +554,29 @@ public interface JdbcDialect extends Serializable {
             List<String> nonPkCols = schema.getColumnNames().stream()
                     .filter(c -> !schema.primaryKeys().contains(c))
                     .collect(Collectors.toList());
-            String insertCols = schema.getColumnNames().stream()
-                    .map(this::quoteIdentifier)
-                    .collect(Collectors.joining(", "));
+            String insertCols =
+                    schema.getColumnNames().stream().map(this::quoteIdentifier).collect(Collectors.joining(", "));
             String insertVals = schema.getColumnNames().stream()
                     .map(c -> "s." + quoteIdentifier(c))
                     .collect(Collectors.joining(", "));
 
             StringBuilder sb = new StringBuilder();
             sb.append("MERGE INTO ").append(qualifyTable(tableId)).append(" AS t ");
-            sb.append("USING (SELECT ").append(selectSrc).append(") AS s ON (").append(onClause).append(") ");
+            sb.append("USING (SELECT ")
+                    .append(selectSrc)
+                    .append(") AS s ON (")
+                    .append(onClause)
+                    .append(") ");
             if (!nonPkCols.isEmpty()) {
                 String updates = nonPkCols.stream()
                         .map(c -> "t." + quoteIdentifier(c) + " = s." + quoteIdentifier(c))
                         .collect(Collectors.joining(", "));
                 sb.append("WHEN MATCHED THEN UPDATE SET ").append(updates).append(" ");
             }
-            sb.append("WHEN NOT MATCHED THEN INSERT (").append(insertCols).append(") VALUES (").append(insertVals)
+            sb.append("WHEN NOT MATCHED THEN INSERT (")
+                    .append(insertCols)
+                    .append(") VALUES (")
+                    .append(insertVals)
                     .append(");");
             return sb.toString();
         }
@@ -652,8 +647,7 @@ public interface JdbcDialect extends Serializable {
 
         @Override
         public void ensureNamespaceExists(Connection conn, String namespace) throws SQLException {
-            if (namespace == null || namespace.isBlank())
-                return;
+            if (namespace == null || namespace.isBlank()) return;
             try (Statement st = conn.createStatement()) {
                 st.execute("CREATE SCHEMA IF NOT EXISTS " + quoteIdentifier(namespace));
             } catch (SQLException ignored) {
@@ -662,13 +656,9 @@ public interface JdbcDialect extends Serializable {
         }
 
         @Override
-        public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema)
-                throws SQLException {
-            String sql = "CREATE TABLE IF NOT EXISTS "
-                    + qualifyTable(tableId)
-                    + " ("
-                    + buildCreateTableBody(schema)
-                    + ")";
+        public void createTableIfNotExists(Connection conn, TableId tableId, Schema schema) throws SQLException {
+            String sql =
+                    "CREATE TABLE IF NOT EXISTS " + qualifyTable(tableId) + " (" + buildCreateTableBody(schema) + ")";
             try (Statement st = conn.createStatement()) {
                 st.execute(sql);
             }
@@ -703,23 +693,29 @@ public interface JdbcDialect extends Serializable {
             List<String> nonPkCols = schema.getColumnNames().stream()
                     .filter(c -> !schema.primaryKeys().contains(c))
                     .collect(Collectors.toList());
-            String insertCols = schema.getColumnNames().stream()
-                    .map(this::quoteIdentifier)
-                    .collect(Collectors.joining(", "));
+            String insertCols =
+                    schema.getColumnNames().stream().map(this::quoteIdentifier).collect(Collectors.joining(", "));
             String insertVals = schema.getColumnNames().stream()
                     .map(c -> "s." + quoteIdentifier(c))
                     .collect(Collectors.joining(", "));
 
             StringBuilder sb = new StringBuilder();
             sb.append("MERGE INTO ").append(qualifyTable(tableId)).append(" t ");
-            sb.append("USING (SELECT ").append(selectSrc).append(" FROM DUAL) s ON (").append(onClause).append(") ");
+            sb.append("USING (SELECT ")
+                    .append(selectSrc)
+                    .append(" FROM DUAL) s ON (")
+                    .append(onClause)
+                    .append(") ");
             if (!nonPkCols.isEmpty()) {
                 String updates = nonPkCols.stream()
                         .map(c -> "t." + quoteIdentifier(c) + " = s." + quoteIdentifier(c))
                         .collect(Collectors.joining(", "));
                 sb.append("WHEN MATCHED THEN UPDATE SET ").append(updates).append(" ");
             }
-            sb.append("WHEN NOT MATCHED THEN INSERT (").append(insertCols).append(") VALUES (").append(insertVals)
+            sb.append("WHEN NOT MATCHED THEN INSERT (")
+                    .append(insertCols)
+                    .append(") VALUES (")
+                    .append(insertVals)
                     .append(")");
             return sb.toString();
         }

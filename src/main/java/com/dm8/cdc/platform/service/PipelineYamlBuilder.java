@@ -1,8 +1,7 @@
 package com.dm8.cdc.platform.service;
 
-import com.dm8.cdc.sink.starrocks.SqlServerStarRocksSinkFactory;
 import com.dm8.cdc.platform.model.PlatformModels;
-
+import com.dm8.cdc.sink.starrocks.SqlServerStarRocksSinkFactory;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -37,11 +36,11 @@ public final class PipelineYamlBuilder {
                 && !Boolean.FALSE.equals(task.truncateOversizedStarRocksText);
     }
 
-    private PipelineYamlBuilder() {
-    }
+    private PipelineYamlBuilder() {}
 
     static boolean usesJdbcSink(String sinkType) {
-        return Set.of("dameng", "mysql", "postgres", "sqlserver", "kingbase", "tidb", "mariadb").contains(sinkType);
+        return Set.of("dameng", "mysql", "postgres", "sqlserver", "kingbase", "tidb", "mariadb")
+                .contains(sinkType);
     }
 
     static String starRocksSinkJdbcUrl(PlatformModels.DataSourceConfig sink) {
@@ -71,36 +70,79 @@ public final class PipelineYamlBuilder {
     }
 
     public static String buildYaml(
-            PlatformModels.DataSourceConfig src, PlatformModels.DataSourceConfig sink,
-            PlatformModels.SyncTaskConfig task, boolean maskSecrets,
+            PlatformModels.DataSourceConfig src,
+            PlatformModels.DataSourceConfig sink,
+            PlatformModels.SyncTaskConfig task,
+            boolean maskSecrets,
             PlatformModels.DataSourceConfig handoffKafka) {
         String srcType = normalizedType(src.type, "dameng");
         String sinkType = normalizedType(sink.type, "starrocks");
-        if(task.postgresFencing&&(!"postgres".equals(sinkType)||task.autoCreateTable||task.schemaChangeEnabled||task.allowKeyless||task.parallelism!=1||TaskRunnerService.remoteCluster(task)!=null))
-            throw new IllegalArgumentException("PostgreSQL fencing requires embedded execution, parallelism 1, precreated keyed tables and disabled schema evolution");
+        if (task.postgresFencing
+                && (!"postgres".equals(sinkType)
+                        || task.autoCreateTable
+                        || task.schemaChangeEnabled
+                        || task.allowKeyless
+                        || task.parallelism != 1
+                        || TaskRunnerService.remoteCluster(task) != null))
+            throw new IllegalArgumentException(
+                    "PostgreSQL fencing requires embedded execution, parallelism 1, precreated keyed tables and disabled schema evolution");
         String sourceConnector = SourceConnectorManager.pipelineType(src, srcType);
-        if (!Set.of("dameng", "mysql", "postgres", "sqlserver", "kingbase", "oracle", "mariadb", "mongodb", "oceanbase", "tidb",
-                        "db2", "vitess").contains(srcType)
-                || !Set.of("dameng", "mysql", "postgres", "sqlserver", "kingbase", "starrocks", "kafka", "oceanbase", "tidb", "mariadb", "doris",
-                        "elasticsearch", "fluss", "hudi", "iceberg", "maxcompute", "paimon").contains(sinkType)) {
+        if (!Set.of(
+                                "dameng",
+                                "mysql",
+                                "postgres",
+                                "sqlserver",
+                                "kingbase",
+                                "oracle",
+                                "mariadb",
+                                "mongodb",
+                                "oceanbase",
+                                "tidb",
+                                "db2",
+                                "vitess")
+                        .contains(srcType)
+                || !Set.of(
+                                "dameng",
+                                "mysql",
+                                "postgres",
+                                "sqlserver",
+                                "kingbase",
+                                "starrocks",
+                                "kafka",
+                                "oceanbase",
+                                "tidb",
+                                "mariadb",
+                                "doris",
+                                "elasticsearch",
+                                "fluss",
+                                "hudi",
+                                "iceberg",
+                                "maxcompute",
+                                "paimon")
+                        .contains(sinkType)) {
             throw new IllegalArgumentException("不支持的数据源或目标库类型");
         }
         String srcPass = maskSecrets ? "${SOURCE_PASSWORD}" : src.password;
         String sinkPass = maskSecrets ? "${SINK_PASSWORD}" : sink.password;
-        String pipelineName = (task.name == null || task.name.isBlank())
-                ? (srcType + " to " + sinkType + " Sync")
-                : task.name;
+        String pipelineName =
+                (task.name == null || task.name.isBlank()) ? (srcType + " to " + sinkType + " Sync") : task.name;
         List<String> sourceTables = task.tables == null ? List.of() : task.tables;
         String startupMode = (task.startupMode == null || task.startupMode.isBlank()) ? "initial" : task.startupMode;
 
         StringBuilder sb = new StringBuilder();
         sb.append("# Generated by Flink CDC 3.7.0 Multi-Database Sync Platform\n");
-        sb.append("# Source: ").append(srcType).append(" -> Sink: ").append(sinkType).append("\n\n");
+        sb.append("# Source: ")
+                .append(srcType)
+                .append(" -> Sink: ")
+                .append(sinkType)
+                .append("\n\n");
 
         // -------- SOURCE --------
         sb.append("source:\n");
         sb.append("  type: ").append(sourceConnector).append("\n");
-        sb.append("  name: ").append(yamlScalar(src.name != null ? src.name : srcType + " Source")).append("\n");
+        sb.append("  name: ")
+                .append(yamlScalar(src.name != null ? src.name : srcType + " Source"))
+                .append("\n");
         if (ConnectorTypes.isTiDbCdc(src)) {
             appendTiDbCdcSource(sb, src, sourceTables, startupMode);
         } else if ("tidb".equals(srcType)) {
@@ -118,18 +160,25 @@ public final class PipelineYamlBuilder {
                 throw new IllegalArgumentException("MongoDB 联调任务的并行度须为 1");
             }
             String databasePrefix = src.databaseName.trim() + ".";
-            if (sourceTables.isEmpty() || sourceTables.stream().anyMatch(table ->
-                    !table.startsWith(databasePrefix)
-                            || !table.substring(databasePrefix.length()).matches("[A-Za-z0-9_-]+"))) {
+            if (sourceTables.isEmpty()
+                    || sourceTables.stream()
+                            .anyMatch(table -> !table.startsWith(databasePrefix)
+                                    || !table.substring(databasePrefix.length()).matches("[A-Za-z0-9_-]+"))) {
                 throw new IllegalArgumentException("请选择该 MongoDB 数据库下的集合");
             }
-            sb.append("  hosts: ").append(yamlScalar(src.host.trim() + ":" + src.port)).append("\n");
+            sb.append("  hosts: ")
+                    .append(yamlScalar(src.host.trim() + ":" + src.port))
+                    .append("\n");
             if (!isBlank(src.username)) {
                 sb.append("  username: ").append(yamlScalar(src.username)).append("\n");
                 sb.append("  password: ").append(yamlScalar(srcPass)).append("\n");
-                sb.append("  connection.options: ").append(yamlScalar("authSource=admin")).append("\n");
+                sb.append("  connection.options: ")
+                        .append(yamlScalar("authSource=admin"))
+                        .append("\n");
             }
-            sb.append("  tables: ").append(yamlScalar(String.join(",", sourceTables))).append("\n");
+            sb.append("  tables: ")
+                    .append(yamlScalar(String.join(",", sourceTables)))
+                    .append("\n");
             sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
         } else {
             String sourceHost = src.host;
@@ -141,9 +190,11 @@ public final class PipelineYamlBuilder {
                 var endpoint = DiagnosticService.oceanBaseReplicationEndpoint(src.loadUrl);
                 sourceHost = endpoint.host();
                 sourcePort = endpoint.port();
-                if (sourceTables.isEmpty() || task.tablePrimaryKeys == null
-                        || sourceTables.stream().anyMatch(table ->
-                                task.tablePrimaryKeys.getOrDefault(table, List.of()).isEmpty())) {
+                if (sourceTables.isEmpty()
+                        || task.tablePrimaryKeys == null
+                        || sourceTables.stream().anyMatch(table -> task.tablePrimaryKeys
+                                .getOrDefault(table, List.of())
+                                .isEmpty())) {
                     throw new IllegalArgumentException("OceanBase 首版仅支持通过选表器加入的有主键表");
                 }
             }
@@ -151,11 +202,16 @@ public final class PipelineYamlBuilder {
             sb.append("  port: ").append(sourcePort).append("\n");
             sb.append("  username: ").append(yamlScalar(src.username)).append("\n");
             sb.append("  password: ").append(yamlScalar(srcPass)).append("\n");
-            sb.append("  tables: ").append(yamlScalar(String.join(",", sourceTables))).append("\n");
+            sb.append("  tables: ")
+                    .append(yamlScalar(String.join(",", sourceTables)))
+                    .append("\n");
             sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
-            sb.append("  schema-change.enabled: ").append(task.schemaChangeEnabled).append("\n");
-            sb.append("  server-time-zone: ").append(DiagnosticService.serverTimeZone(src)).append("\n");
-
+            sb.append("  schema-change.enabled: ")
+                    .append(task.schemaChangeEnabled)
+                    .append("\n");
+            sb.append("  server-time-zone: ")
+                    .append(DiagnosticService.serverTimeZone(src))
+                    .append("\n");
         }
 
         switch (srcType) {
@@ -164,46 +220,58 @@ public final class PipelineYamlBuilder {
                         .append(yamlScalar(isBlank(src.databaseName) ? "DAMENG" : src.databaseName))
                         .append("\n");
                 if ("specific-offset".equalsIgnoreCase(startupMode) && task.specificScn >= 0) {
-                    sb.append("  scan.startup.specific-offset.scn: ").append(task.specificScn).append("\n");
+                    sb.append("  scan.startup.specific-offset.scn: ")
+                            .append(task.specificScn)
+                            .append("\n");
                 }
                 sb.append("  snapshot.chunk.size: ")
                         .append(task.snapshotChunkSize >= 0 ? task.snapshotChunkSize : 100000)
                         .append("\n");
                 if (task.snapshotChunkSleepMs > 0) {
-                    sb.append("  snapshot.chunk-sleep-ms: ").append(task.snapshotChunkSleepMs).append("\n");
+                    sb.append("  snapshot.chunk-sleep-ms: ")
+                            .append(task.snapshotChunkSleepMs)
+                            .append("\n");
                 }
                 break;
             case "oceanbase":
             case "mariadb":
             case "mysql":
                 int sidStart = task.groupServerId >= TaskGroups.FIRST_SERVER_ID
-                        ? task.groupServerId : 5400 + ThreadLocalRandom.current().nextInt(1, 4000);
+                        ? task.groupServerId
+                        : 5400 + ThreadLocalRandom.current().nextInt(1, 4000);
                 int range = task.groupServerId >= TaskGroups.FIRST_SERVER_ID ? TaskGroups.SERVER_IDS_PER_GROUP : 5;
-                sb.append("  server-id: ").append(yamlScalar(sidStart + "-" + (sidStart + range - 1))).append("\n");
+                sb.append("  server-id: ")
+                        .append(yamlScalar(sidStart + "-" + (sidStart + range - 1)))
+                        .append("\n");
                 var mysqlOptions = JdbcConnectionOptions.normalized(src);
                 appendSourceJdbcProperties(sb, mysqlOptions);
                 String sslMode = mysqlOptions.get("sslMode");
                 if (sslMode != null) {
                     String mode = sslMode.toUpperCase(Locale.ROOT);
-                    if (!Set.of("DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY").contains(mode)) {
-                        throw new IllegalArgumentException("MySQL CDC 的 sslMode 支持 DISABLED、PREFERRED、REQUIRED、VERIFY_CA、VERIFY_IDENTITY");
+                    if (!Set.of("DISABLED", "PREFERRED", "REQUIRED", "VERIFY_CA", "VERIFY_IDENTITY")
+                            .contains(mode)) {
+                        throw new IllegalArgumentException(
+                                "MySQL CDC 的 sslMode 支持 DISABLED、PREFERRED、REQUIRED、VERIFY_CA、VERIFY_IDENTITY");
                     }
-                    sb.append("  debezium.database.ssl.mode: ").append(yamlScalar(mode.toLowerCase(Locale.ROOT))).append("\n");
+                    sb.append("  debezium.database.ssl.mode: ")
+                            .append(yamlScalar(mode.toLowerCase(Locale.ROOT)))
+                            .append("\n");
                 }
                 break;
             case "postgres":
                 String pgSlot = replicationSlotName("postgres", task.id);
                 sb.append("  slot.name: ").append(yamlScalar(pgSlot)).append("\n");
                 if (task.groupParentId != null) {
-                    sb.append("  debezium.publication.name: ").append(yamlScalar(TaskGroups.publication(pgSlot))).append("\n");
+                    sb.append("  debezium.publication.name: ")
+                            .append(yamlScalar(TaskGroups.publication(pgSlot)))
+                            .append("\n");
                     sb.append("  debezium.publication.autocreate.mode: filtered\n");
                 }
                 sb.append("  decoding.plugin.name: \"pgoutput\"\n");
                 sb.append("  table-id.include-database: true\n");
                 break;
             case "kingbase":
-                if (!"initial".equals(startupMode) || task.parallelism > 1
-                        || !isBlank(task.remoteFlinkCluster)) {
+                if (!"initial".equals(startupMode) || task.parallelism > 1 || !isBlank(task.remoteFlinkCluster)) {
                     throw new IllegalArgumentException("Kingbase Debezium 仅支持内置 Flink、并行度 1 和 initial 启动");
                 }
                 String kbSlot = replicationSlotName("kingbase", task.id);
@@ -212,7 +280,9 @@ public final class PipelineYamlBuilder {
                         .append("\n");
                 sb.append("  slot.name: ").append(yamlScalar(kbSlot)).append("\n");
                 if (task.groupParentId != null)
-                    sb.append("  publication.name: ").append(yamlScalar(TaskGroups.publication(kbSlot))).append("\n");
+                    sb.append("  publication.name: ")
+                            .append(yamlScalar(TaskGroups.publication(kbSlot)))
+                            .append("\n");
                 sb.append("  decoding.plugin.name: \"syslogical_output\"\n");
                 sb.append("  poll-interval-ms: ")
                         .append(task.pollIntervalMs > 0 ? task.pollIntervalMs : 1000)
@@ -223,7 +293,9 @@ public final class PipelineYamlBuilder {
                     throw new IllegalArgumentException("Oracle 启动模式支持 initial、latest-offset 和 snapshot");
                 }
                 sb.append("  database: ").append(yamlScalar(src.databaseName)).append("\n");
-                sb.append("  jdbc.url: ").append(yamlScalar(DiagnosticService.buildJdbcUrl(src))).append("\n");
+                sb.append("  jdbc.url: ")
+                        .append(yamlScalar(DiagnosticService.buildJdbcUrl(src)))
+                        .append("\n");
                 break;
             case "sqlserver":
                 appendSourceJdbcProperties(sb, JdbcConnectionOptions.normalized(src));
@@ -233,11 +305,16 @@ public final class PipelineYamlBuilder {
         }
         if (task.snapshotBatchDelayMs < 0 || task.snapshotBatchDelayMs > 5000)
             throw new IllegalArgumentException("快照批次间隔须为 0–5000 毫秒");
-        if (task.snapshotBatchDelayMs > 0 && Set.of("kingbase-debezium","dameng-debezium").contains(sourceConnector))
-            sb.append("  snapshot.batch-delay-ms: ").append(task.snapshotBatchDelayMs).append("\n");
+        if (task.snapshotBatchDelayMs > 0
+                && Set.of("kingbase-debezium", "dameng-debezium").contains(sourceConnector))
+            sb.append("  snapshot.batch-delay-ms: ")
+                    .append(task.snapshotBatchDelayMs)
+                    .append("\n");
         if (supportsStarRocksTextLimit(sourceConnector, sinkType)) {
             // StarRocks auto-created STRING columns are VARCHAR(1048576) bytes; fail with table/column/key instead.
-            sb.append("  debezium.string-max-bytes: ").append(com.dm8.cdc.util.Utf8TextLimit.STARROCKS_MAX_BYTES).append("\n");
+            sb.append("  debezium.string-max-bytes: ")
+                    .append(com.dm8.cdc.util.Utf8TextLimit.STARROCKS_MAX_BYTES)
+                    .append("\n");
             if (truncateStarRocksText(task, sourceConnector, sinkType)) {
                 sb.append("  debezium.truncate-oversized-strings: true\n");
             }
@@ -251,12 +328,18 @@ public final class PipelineYamlBuilder {
             }
             DiagnosticService.validateDataSourceConfig(sink);
             sb.append("  type: doris\n");
-            sb.append("  name: ").append(yamlScalar(sink.name != null ? sink.name : "Doris Sink")).append("\n");
+            sb.append("  name: ")
+                    .append(yamlScalar(sink.name != null ? sink.name : "Doris Sink"))
+                    .append("\n");
             sb.append("  fenodes: ").append(yamlScalar(sink.loadUrl.trim())).append("\n");
-            sb.append("  jdbc-url: ").append(yamlScalar(DiagnosticService.buildJdbcUrl(sink))).append("\n");
+            sb.append("  jdbc-url: ")
+                    .append(yamlScalar(DiagnosticService.buildJdbcUrl(sink)))
+                    .append("\n");
             sb.append("  username: ").append(yamlScalar(sink.username)).append("\n");
             sb.append("  password: ").append(yamlScalar(sinkPass)).append("\n");
-            sb.append("  table.create.properties.replication_num: ").append(Math.max(1, task.replicationNum)).append("\n");
+            sb.append("  table.create.properties.replication_num: ")
+                    .append(Math.max(1, task.replicationNum))
+                    .append("\n");
         } else if (ConnectorTypes.NON_JDBC_SINKS.contains(sinkType) || "oceanbase".equals(sinkType)) {
             if (task.dlqEnabled) {
                 throw new IllegalArgumentException("死信文件功能适用于 JDBC 目标库");
@@ -268,11 +351,15 @@ public final class PipelineYamlBuilder {
                 throw new IllegalArgumentException("死信文件功能适用于 JDBC 目标库");
             }
             String loadUrl = isBlank(sink.loadUrl) ? (sink.host + ":8040") : sink.loadUrl.trim();
-            String starRocksConnector = "sqlserver".equals(srcType)
-                    ? SqlServerStarRocksSinkFactory.IDENTIFIER : "starrocks";
+            String starRocksConnector =
+                    "sqlserver".equals(srcType) ? SqlServerStarRocksSinkFactory.IDENTIFIER : "starrocks";
             sb.append("  type: ").append(starRocksConnector).append("\n");
-            sb.append("  name: ").append(yamlScalar(sink.name != null ? sink.name : "StarRocks Sink")).append("\n");
-            sb.append("  jdbc-url: ").append(yamlScalar(starRocksSinkJdbcUrl(sink))).append("\n");
+            sb.append("  name: ")
+                    .append(yamlScalar(sink.name != null ? sink.name : "StarRocks Sink"))
+                    .append("\n");
+            sb.append("  jdbc-url: ")
+                    .append(yamlScalar(starRocksSinkJdbcUrl(sink)))
+                    .append("\n");
             sb.append("  load-url: ").append(yamlScalar(loadUrl)).append("\n");
             sb.append("  username: ").append(yamlScalar(sink.username)).append("\n");
             sb.append("  password: ").append(yamlScalar(sinkPass)).append("\n");
@@ -280,8 +367,15 @@ public final class PipelineYamlBuilder {
                     .append(task.flushIntervalMs > 0 ? task.flushIntervalMs : 2000)
                     .append("\n");
             sb.append("  sink.buffer-flush.max-bytes: 67108864\n");
-            String labelPrefix=starRocksLabelPrefix(task.id);
-            if(!maskSecrets)labelPrefix+="_"+java.util.UUID.randomUUID().toString().replace("-","").substring(0,16);
+            String labelPrefix = starRocksLabelPrefix(task.id);
+            if (!maskSecrets)
+                labelPrefix += "_"
+                        + java.util
+                                .UUID
+                                .randomUUID()
+                                .toString()
+                                .replace("-", "")
+                                .substring(0, 16);
             sb.append("  sink.label-prefix: ").append(yamlScalar(labelPrefix)).append("\n");
             sb.append("  sink.properties.strict_mode: true\n");
             sb.append("  sink.properties.max_filter_ratio: 0\n");
@@ -289,16 +383,22 @@ public final class PipelineYamlBuilder {
             sb.append("  table.create.properties.replication_num: ")
                     .append(Math.max(1, task.replicationNum))
                     .append("\n");
-            if(task.starRocksBuckets<1||task.starRocksBuckets>128)throw new IllegalArgumentException("StarRocks buckets must be 1–128");
-            sb.append("  table.create.num-buckets: ").append(task.starRocksBuckets).append("\n");
+            if (task.starRocksBuckets < 1 || task.starRocksBuckets > 128)
+                throw new IllegalArgumentException("StarRocks buckets must be 1–128");
+            sb.append("  table.create.num-buckets: ")
+                    .append(task.starRocksBuckets)
+                    .append("\n");
         } else {
             // Universal multi-dialect JDBC Pipeline Sink (mysql / postgres / sqlserver /
             // dameng / kingbase)
             sb.append("  type: jdbc\n");
-            sb.append("  name: ").append(yamlScalar(sink.name != null ? sink.name : sinkType + " JDBC Sink"))
+            sb.append("  name: ")
+                    .append(yamlScalar(sink.name != null ? sink.name : sinkType + " JDBC Sink"))
                     .append("\n");
             sb.append("  dialect: ").append(yamlScalar(sinkType)).append("\n");
-            sb.append("  url: ").append(yamlScalar(DiagnosticService.buildJdbcUrl(sink))).append("\n");
+            sb.append("  url: ")
+                    .append(yamlScalar(DiagnosticService.buildJdbcUrl(sink)))
+                    .append("\n");
             sb.append("  username: ").append(yamlScalar(sink.username)).append("\n");
             sb.append("  password: ").append(yamlScalar(sinkPass)).append("\n");
             sb.append("  sink.batch-size: ")
@@ -307,16 +407,25 @@ public final class PipelineYamlBuilder {
             sb.append("  sink.flush-interval-ms: ")
                     .append(task.flushIntervalMs > 0 ? task.flushIntervalMs : 2000)
                     .append("\n");
-            if(task.sinkBatchSize>100000||task.sinkBatchMaxMiB<1||task.sinkEventMaxMiB<task.sinkBatchMaxMiB||task.sinkEventMaxMiB>64)
+            if (task.sinkBatchSize > 100000
+                    || task.sinkBatchMaxMiB < 1
+                    || task.sinkEventMaxMiB < task.sinkBatchMaxMiB
+                    || task.sinkEventMaxMiB > 64)
                 throw new IllegalArgumentException("JDBC 批量上限 100000 行，字节限制必须满足 1 MiB <= 批量 <= 单事件 <= 64 MiB");
-            sb.append("  sink.batch-max-bytes: ").append(task.sinkBatchMaxMiB*1048576L).append("\n");
-            sb.append("  sink.event-max-bytes: ").append(task.sinkEventMaxMiB*1048576L).append("\n");
-            sb.append("  auto-create-table: ").append(!"tidb".equals(srcType) && task.autoCreateTable).append("\n");
+            sb.append("  sink.batch-max-bytes: ")
+                    .append(task.sinkBatchMaxMiB * 1048576L)
+                    .append("\n");
+            sb.append("  sink.event-max-bytes: ")
+                    .append(task.sinkEventMaxMiB * 1048576L)
+                    .append("\n");
+            sb.append("  auto-create-table: ")
+                    .append(!"tidb".equals(srcType) && task.autoCreateTable)
+                    .append("\n");
             if (task.dlqEnabled) {
                 sb.append("  sink.dlq-enabled: true\n");
             }
             if (task.allowKeyless) sb.append("  sink.allow-keyless: true\n");
-            if(task.postgresFencing)sb.append("  sink.postgres-fence: MANAGED_LEASE_REQUIRED\n");
+            if (task.postgresFencing) sb.append("  sink.postgres-fence: MANAGED_LEASE_REQUIRED\n");
             sb.append("  ignore-drop-column: ").append(task.ignoreDropColumn).append("\n");
         }
 
@@ -355,11 +464,18 @@ public final class PipelineYamlBuilder {
         return sb.toString();
     }
 
-    private static void appendTiDbSource(StringBuilder sb, PlatformModels.SyncTaskConfig task,
-                                         String sinkType, PlatformModels.DataSourceConfig kafka) {
+    private static void appendTiDbSource(
+            StringBuilder sb,
+            PlatformModels.SyncTaskConfig task,
+            String sinkType,
+            PlatformModels.DataSourceConfig kafka) {
         var handoff = task.tiDbHandoff;
-        if (handoff == null || handoff.confirmedAt() <= 0 || handoff.schemas().isEmpty() || kafka == null
-                || !"kafka".equalsIgnoreCase(kafka.type) || !handoff.kafkaDataSourceId().equals(kafka.id)) {
+        if (handoff == null
+                || handoff.confirmedAt() <= 0
+                || handoff.schemas().isEmpty()
+                || kafka == null
+                || !"kafka".equalsIgnoreCase(kafka.type)
+                || !handoff.kafkaDataSourceId().equals(kafka.id)) {
             throw new IllegalArgumentException("TiDB 任务需要已确认且包含表结构的全量交接");
         }
         if (!Set.of("starrocks", "mysql").contains(sinkType) || task.parallelism != 1) {
@@ -369,10 +485,14 @@ public final class PipelineYamlBuilder {
         if (!handoff.topic().equals(kafka.databaseName.trim())) {
             throw new IllegalArgumentException("Kafka Topic 配置已变更，请重新交接");
         }
-        sb.append("  kafka.bootstrap.servers: ").append(yamlScalar(kafka.host.trim() + ":" + kafka.port)).append("\n");
+        sb.append("  kafka.bootstrap.servers: ")
+                .append(yamlScalar(kafka.host.trim() + ":" + kafka.port))
+                .append("\n");
         sb.append("  kafka.topic: ").append(yamlScalar(handoff.topic())).append("\n");
-        sb.append("  handoff.id: ").append(yamlScalar(handoff.clusterId() + "/" + handoff.topicId()
-                + "/" + handoff.tso() + "/" + handoff.preparedAt())).append("\n");
+        sb.append("  handoff.id: ")
+                .append(yamlScalar(handoff.clusterId() + "/" + handoff.topicId() + "/" + handoff.tso() + "/"
+                        + handoff.preparedAt()))
+                .append("\n");
         sb.append("  handoff.tso: ").append(yamlScalar(handoff.tso())).append("\n");
         sb.append("  handoff.offset: ").append(handoff.firstOffset()).append("\n");
         try {
@@ -383,8 +503,8 @@ public final class PipelineYamlBuilder {
         }
     }
 
-    private static void appendTiDbCdcSource(StringBuilder sb, PlatformModels.DataSourceConfig src,
-                                            List<String> tables, String startupMode) {
+    private static void appendTiDbCdcSource(
+            StringBuilder sb, PlatformModels.DataSourceConfig src, List<String> tables, String startupMode) {
         DiagnosticService.validateDataSourceConfig(src);
         requireStartupMode(startupMode, Set.of("initial", "latest-offset"), "TiDB CDC");
         if (tables.size() != 1) {
@@ -395,19 +515,30 @@ public final class PipelineYamlBuilder {
         if (dot < 1 || dot == table.length() - 1 || table.indexOf('.', dot + 1) >= 0) {
             throw new IllegalArgumentException("TiDB CDC 源表须为 库名.表名");
         }
-        sb.append("  pd-addresses: ").append(yamlScalar(DiagnosticService.tiDbPdAddresses(src.loadUrl))).append("\n");
-        sb.append("  database-name: ").append(yamlScalar(table.substring(0, dot))).append("\n");
+        sb.append("  pd-addresses: ")
+                .append(yamlScalar(DiagnosticService.tiDbPdAddresses(src.loadUrl)))
+                .append("\n");
+        sb.append("  database-name: ")
+                .append(yamlScalar(table.substring(0, dot)))
+                .append("\n");
         sb.append("  tables: ").append(yamlScalar(table)).append("\n");
         sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
     }
 
     private static void appendSourceJdbcProperties(StringBuilder sb, Map<String, String> options) {
-        options.forEach((key, value) -> sb.append("  jdbc.properties.").append(key).append(": ")
-                .append(yamlScalar(value)).append("\n"));
+        options.forEach((key, value) -> sb.append("  jdbc.properties.")
+                .append(key)
+                .append(": ")
+                .append(yamlScalar(value))
+                .append("\n"));
     }
 
-    private static void appendDb2Source(StringBuilder sb, PlatformModels.DataSourceConfig src, String password,
-                                        List<String> tables, String startupMode) {
+    private static void appendDb2Source(
+            StringBuilder sb,
+            PlatformModels.DataSourceConfig src,
+            String password,
+            List<String> tables,
+            String startupMode) {
         DiagnosticService.validateDataSourceConfig(src);
         requireStartupMode(startupMode, Set.of("initial", "latest-offset"), "Db2");
         requireQualifiedTables(tables, null, "Db2 源表须为 SCHEMA.TABLE");
@@ -415,14 +546,23 @@ public final class PipelineYamlBuilder {
         sb.append("  port: ").append(src.port).append("\n");
         sb.append("  username: ").append(yamlScalar(src.username)).append("\n");
         sb.append("  password: ").append(yamlScalar(password)).append("\n");
-        sb.append("  database-name: ").append(yamlScalar(src.databaseName.trim())).append("\n");
+        sb.append("  database-name: ")
+                .append(yamlScalar(src.databaseName.trim()))
+                .append("\n");
         sb.append("  tables: ").append(yamlScalar(String.join(",", tables))).append("\n");
         sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
-        sb.append("  server-time-zone: ").append(DiagnosticService.serverTimeZone(src)).append("\n");
+        sb.append("  server-time-zone: ")
+                .append(DiagnosticService.serverTimeZone(src))
+                .append("\n");
     }
 
-    private static void appendVitessSource(StringBuilder sb, PlatformModels.DataSourceConfig src, String password,
-                                           PlatformModels.SyncTaskConfig task, List<String> tables, String startupMode) {
+    private static void appendVitessSource(
+            StringBuilder sb,
+            PlatformModels.DataSourceConfig src,
+            String password,
+            PlatformModels.SyncTaskConfig task,
+            List<String> tables,
+            String startupMode) {
         DiagnosticService.validateDataSourceConfig(src);
         requireStartupMode(startupMode, Set.of("latest-offset"), "Vitess");
         if (task.parallelism > 1) {
@@ -442,29 +582,45 @@ public final class PipelineYamlBuilder {
         sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
     }
 
-    private static void appendOfficialSink(StringBuilder sb, PlatformModels.DataSourceConfig sink,
-                                           String sinkType, String password) {
+    private static void appendOfficialSink(
+            StringBuilder sb, PlatformModels.DataSourceConfig sink, String sinkType, String password) {
         sb.append("  type: ").append(sinkType).append("\n");
-        sb.append("  name: ").append(yamlScalar(isBlank(sink.name) ? sinkType + " Sink" : sink.name)).append("\n");
+        sb.append("  name: ")
+                .append(yamlScalar(isBlank(sink.name) ? sinkType + " Sink" : sink.name))
+                .append("\n");
         boolean hiveMetastore = !isBlank(sink.host);
         switch (sinkType) {
             case "kafka":
-                sb.append("  properties.bootstrap.servers: ").append(yamlScalar(sink.host.trim() + ":" + sink.port)).append("\n");
-                sb.append("  topic: ").append(yamlScalar(sink.databaseName.trim())).append("\n");
+                sb.append("  properties.bootstrap.servers: ")
+                        .append(yamlScalar(sink.host.trim() + ":" + sink.port))
+                        .append("\n");
+                sb.append("  topic: ")
+                        .append(yamlScalar(sink.databaseName.trim()))
+                        .append("\n");
                 sb.append("  value.format: debezium-json\n");
                 sb.append("  sink.add-tableId-to-header-enabled: true\n");
                 break;
             case "elasticsearch":
-                sb.append("  hosts: ").append(yamlScalar("http://" + sink.host.trim() + ":" + sink.port)).append("\n");
-                sb.append("  version: ").append(isBlank(sink.databaseName) ? "7" : sink.databaseName.trim()).append("\n");
+                sb.append("  hosts: ")
+                        .append(yamlScalar("http://" + sink.host.trim() + ":" + sink.port))
+                        .append("\n");
+                sb.append("  version: ")
+                        .append(isBlank(sink.databaseName) ? "7" : sink.databaseName.trim())
+                        .append("\n");
                 appendOptionalCredentials(sb, sink, password, "username", "password");
                 break;
             case "fluss":
-                sb.append("  bootstrap.servers: ").append(yamlScalar(sink.host.trim() + ":" + sink.port)).append("\n");
+                sb.append("  bootstrap.servers: ")
+                        .append(yamlScalar(sink.host.trim() + ":" + sink.port))
+                        .append("\n");
                 if (!isBlank(sink.username)) {
                     sb.append("  properties.client.security.protocol: sasl\n");
                     sb.append("  properties.client.security.sasl.mechanism: PLAIN\n");
-                    appendOptionalCredentials(sb, sink, password, "properties.client.security.sasl.username",
+                    appendOptionalCredentials(
+                            sb,
+                            sink,
+                            password,
+                            "properties.client.security.sasl.username",
                             "properties.client.security.sasl.password");
                 }
                 break;
@@ -473,27 +629,43 @@ public final class PipelineYamlBuilder {
                 sb.append("  hoodie.table.type: MERGE_ON_READ\n");
                 break;
             case "iceberg":
-                sb.append("  catalog.properties.type: ").append(hiveMetastore ? "hive" : "hadoop").append("\n");
-                sb.append("  catalog.properties.warehouse: ").append(yamlScalar(sink.uri.trim())).append("\n");
+                sb.append("  catalog.properties.type: ")
+                        .append(hiveMetastore ? "hive" : "hadoop")
+                        .append("\n");
+                sb.append("  catalog.properties.warehouse: ")
+                        .append(yamlScalar(sink.uri.trim()))
+                        .append("\n");
                 if (hiveMetastore) {
-                    sb.append("  catalog.properties.uri: ").append(yamlScalar(metastoreUri(sink))).append("\n");
+                    sb.append("  catalog.properties.uri: ")
+                            .append(yamlScalar(metastoreUri(sink)))
+                            .append("\n");
                 }
                 break;
             case "paimon":
-                sb.append("  catalog.properties.metastore: ").append(hiveMetastore ? "hive" : "filesystem").append("\n");
-                sb.append("  catalog.properties.warehouse: ").append(yamlScalar(sink.uri.trim())).append("\n");
+                sb.append("  catalog.properties.metastore: ")
+                        .append(hiveMetastore ? "hive" : "filesystem")
+                        .append("\n");
+                sb.append("  catalog.properties.warehouse: ")
+                        .append(yamlScalar(sink.uri.trim()))
+                        .append("\n");
                 if (hiveMetastore) {
-                    sb.append("  catalog.properties.uri: ").append(yamlScalar(metastoreUri(sink))).append("\n");
+                    sb.append("  catalog.properties.uri: ")
+                            .append(yamlScalar(metastoreUri(sink)))
+                            .append("\n");
                 }
                 break;
             case "maxcompute":
                 sb.append("  access-id: ").append(yamlScalar(sink.username)).append("\n");
                 sb.append("  access-key: ").append(yamlScalar(password)).append("\n");
                 sb.append("  endpoint: ").append(yamlScalar(sink.uri.trim())).append("\n");
-                sb.append("  project: ").append(yamlScalar(sink.databaseName.trim())).append("\n");
+                sb.append("  project: ")
+                        .append(yamlScalar(sink.databaseName.trim()))
+                        .append("\n");
                 break;
             case "oceanbase":
-                sb.append("  url: ").append(yamlScalar(DiagnosticService.buildJdbcUrl(sink))).append("\n");
+                sb.append("  url: ")
+                        .append(yamlScalar(DiagnosticService.buildJdbcUrl(sink)))
+                        .append("\n");
                 sb.append("  username: ").append(yamlScalar(sink.username)).append("\n");
                 sb.append("  password: ").append(yamlScalar(password)).append("\n");
                 break;
@@ -502,11 +674,19 @@ public final class PipelineYamlBuilder {
         }
     }
 
-    private static void appendOptionalCredentials(StringBuilder sb, PlatformModels.DataSourceConfig ds,
-                                                  String password, String userKey, String passwordKey) {
+    private static void appendOptionalCredentials(
+            StringBuilder sb, PlatformModels.DataSourceConfig ds, String password, String userKey, String passwordKey) {
         if (!isBlank(ds.username)) {
-            sb.append("  ").append(userKey).append(": ").append(yamlScalar(ds.username)).append("\n");
-            sb.append("  ").append(passwordKey).append(": ").append(yamlScalar(password)).append("\n");
+            sb.append("  ")
+                    .append(userKey)
+                    .append(": ")
+                    .append(yamlScalar(ds.username))
+                    .append("\n");
+            sb.append("  ")
+                    .append(passwordKey)
+                    .append(": ")
+                    .append(yamlScalar(password))
+                    .append("\n");
         }
     }
 
@@ -522,18 +702,23 @@ public final class PipelineYamlBuilder {
 
     /** Requires exact two-part names, optionally inside one schema or keyspace. */
     private static void requireQualifiedTables(List<String> tables, String namespace, String message) {
-        if (tables.isEmpty() || tables.stream().anyMatch(table -> {
-            int dot = table.indexOf('.');
-            return dot < 1 || dot == table.length() - 1 || table.indexOf('.', dot + 1) >= 0
-                    || (namespace != null && !table.substring(0, dot).equals(namespace))
-                    || !table.matches("[A-Za-z0-9_$#.]+");
-        })) {
+        if (tables.isEmpty()
+                || tables.stream().anyMatch(table -> {
+                    int dot = table.indexOf('.');
+                    return dot < 1
+                            || dot == table.length() - 1
+                            || table.indexOf('.', dot + 1) >= 0
+                            || (namespace != null && !table.substring(0, dot).equals(namespace))
+                            || !table.matches("[A-Za-z0-9_$#.]+");
+                })) {
             throw new IllegalArgumentException(message);
         }
     }
 
     public static String resolveTargetTable(PlatformModels.SyncTaskConfig task, String sinkType, String table) {
-        String namespace = isBlank(task.targetDatabase) ? defaultTargetNs(normalizedType(sinkType, "starrocks")) : task.targetDatabase.trim();
+        String namespace = isBlank(task.targetDatabase)
+                ? defaultTargetNs(normalizedType(sinkType, "starrocks"))
+                : task.targetDatabase.trim();
         String custom = task.customMappings == null ? null : task.customMappings.get(table);
         if (!isBlank(custom)) {
             custom = custom.trim();
@@ -594,8 +779,8 @@ public final class PipelineYamlBuilder {
             }
             Map<String, String> columns = hasTableColumns ? task.tableColumns.get(trimmed) : null;
             List<String> projection = new ArrayList<>(projItems);
-            List<String> keys = task.tablePrimaryKeys == null ? List.of()
-                    : task.tablePrimaryKeys.getOrDefault(trimmed, List.of());
+            List<String> keys =
+                    task.tablePrimaryKeys == null ? List.of() : task.tablePrimaryKeys.getOrDefault(trimmed, List.of());
             boolean mapped = columns != null && !columns.isEmpty();
             if (mapped) {
                 if (keys.isEmpty() || keys.stream().anyMatch(k -> !columns.containsKey(k))) {
@@ -619,9 +804,13 @@ public final class PipelineYamlBuilder {
                 continue;
             }
             sb.append("  - source-table: ").append(yamlScalar(trimmed)).append("\n");
-            sb.append("    projection: ").append(yamlScalar(String.join(", ", projection))).append("\n");
+            sb.append("    projection: ")
+                    .append(yamlScalar(String.join(", ", projection)))
+                    .append("\n");
             if (hasFilter) {
-                sb.append("    filter: ").append(yamlScalar(task.rowFilter.trim())).append("\n");
+                sb.append("    filter: ")
+                        .append(yamlScalar(task.rowFilter.trim()))
+                        .append("\n");
             }
             boolean appendCity = cityCol != null && task.appendCityTagToPrimaryKey;
             if (!keys.isEmpty() && (mapped || appendCity)) {
@@ -632,7 +821,9 @@ public final class PipelineYamlBuilder {
                         outputKeys.add(mapped ? columns.get(key) : key.trim());
                     }
                 }
-                sb.append("    primary-keys: ").append(yamlScalar(String.join(",", outputKeys))).append("\n");
+                sb.append("    primary-keys: ")
+                        .append(yamlScalar(String.join(",", outputKeys)))
+                        .append("\n");
             }
             if (cityCol != null) {
                 sb.append("    description: ")
@@ -659,13 +850,17 @@ public final class PipelineYamlBuilder {
         return lastDot >= 0 ? full.substring(lastDot + 1) : full;
     }
 
-    static String starRocksLabelPrefix(String id){
-        if(id==null||id.isBlank())return "dsp_preview";
-        try{
-            byte[] hash=java.security.MessageDigest.getInstance("SHA-256").digest(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
-            return "dsp_"+java.util.HexFormat.of().formatHex(hash,0,16);
-        }catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}
+    static String starRocksLabelPrefix(String id) {
+        if (id == null || id.isBlank()) return "dsp_preview";
+        try {
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return "dsp_" + java.util.HexFormat.of().formatHex(hash, 0, 16);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
+
     private static String normalizedType(String type, String defaultType) {
         String normalized = type == null ? defaultType : type.trim().toLowerCase(Locale.ROOT);
         return "postgresql".equals(normalized) ? "postgres" : normalized;
@@ -702,8 +897,7 @@ public final class PipelineYamlBuilder {
     }
 
     static String yamlScalar(String val) {
-        if (val == null)
-            return "\"\"";
+        if (val == null) return "\"\"";
         return "\"" + val.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
     }
 }

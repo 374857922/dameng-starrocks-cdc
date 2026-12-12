@@ -1,10 +1,15 @@
 package com.dm8.cdc.platform.service;
 
+import static org.junit.jupiter.api.Assertions.*;
+
 import com.dm8.cdc.platform.model.PlatformModels.DataSourceConfig;
 import com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig;
 import com.dm8.cdc.platform.store.PlatformStore;
 import com.dm8.cdc.sink.jdbc.JdbcDataSinkOptions;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
 import org.apache.flink.cdc.cli.parser.YamlPipelineDefinitionParser;
 import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.schema.Column;
@@ -13,12 +18,6 @@ import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.cdc.runtime.parser.TransformParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-
-import java.nio.file.Path;
-import java.util.List;
-import java.util.Map;
-
-import static org.junit.jupiter.api.Assertions.*;
 
 class OperationsFeaturesTest {
     @TempDir
@@ -80,8 +79,8 @@ class OperationsFeaturesTest {
         task.sinkId = sink.id;
         task.tables = List.of("app.orders");
         store.saveTask(task);
-        var handoff = new com.dm8.cdc.tidb.TiDbHandoff.State("123", kafka.id, "cluster", "topic",
-                "topicId", 0, 1, 2, List.of());
+        var handoff = new com.dm8.cdc.tidb.TiDbHandoff.State(
+                "123", kafka.id, "cluster", "topic", "topicId", 0, 1, 2, List.of());
         store.saveTiDbHandoff(task, null, handoff, source, sink, kafka);
 
         var replacement = config("kafka");
@@ -91,8 +90,8 @@ class OperationsFeaturesTest {
 
         assertNull(store.findTask(task.id).tiDbHandoff);
         assertNull(new PlatformStore(directory.toFile()).findTask(task.id).tiDbHandoff);
-        assertThrows(IllegalStateException.class,
-                () -> store.saveTiDbHandoff(task, null, handoff, source, sink, kafka));
+        assertThrows(
+                IllegalStateException.class, () -> store.saveTiDbHandoff(task, null, handoff, source, sink, kafka));
     }
 
     @Test
@@ -105,11 +104,13 @@ class OperationsFeaturesTest {
         var task = new SyncTaskConfig();
         task.tables = List.of("app.orders");
         var column = new com.dm8.cdc.tidb.TiDbPipelineSourceFactory.ColumnSpec("id", "BIGINT", false, 0, 0, "bigint");
-        var table = new com.dm8.cdc.tidb.TiDbPipelineSourceFactory.TableSpec("app", "orders", List.of(column), List.of("id"));
-        assertThrows(IllegalArgumentException.class,
+        var table = new com.dm8.cdc.tidb.TiDbPipelineSourceFactory.TableSpec(
+                "app", "orders", List.of(column), List.of("id"));
+        assertThrows(
+                IllegalArgumentException.class,
                 () -> PipelineYamlBuilder.buildYaml(source, config("mysql"), task, false, kafka));
-        task.tiDbHandoff = new com.dm8.cdc.tidb.TiDbHandoff.State("123", kafka.id, "cluster", "ti-cdc",
-                "topic", 0, 1, 2, List.of(table));
+        task.tiDbHandoff = new com.dm8.cdc.tidb.TiDbHandoff.State(
+                "123", kafka.id, "cluster", "ti-cdc", "topic", 0, 1, 2, List.of(table));
         for (String target : List.of("mysql", "starrocks")) {
             String yaml = PipelineYamlBuilder.buildYaml(source, config(target), task, true, kafka);
             assertTrue(yaml.contains("type: tidb"));
@@ -118,17 +119,27 @@ class OperationsFeaturesTest {
             assertTrue(yaml.contains("${SINK_PASSWORD}"));
             assertFalse(yaml.contains("${SOURCE_PASSWORD}"));
             var pipeline = new YamlPipelineDefinitionParser().parse(yaml, new Configuration());
-            var factory = java.util.ServiceLoader.load(org.apache.flink.cdc.common.factories.Factory.class)
-                    .stream().map(java.util.ServiceLoader.Provider::get)
-                    .filter(item -> item.identifier().equals(pipeline.getSource().getType()))
+            var factory = java.util.ServiceLoader.load(org.apache.flink.cdc.common.factories.Factory.class).stream()
+                    .map(java.util.ServiceLoader.Provider::get)
+                    .filter(item ->
+                            item.identifier().equals(pipeline.getSource().getType()))
                     .map(org.apache.flink.cdc.common.factories.DataSourceFactory.class::cast)
-                    .findFirst().orElseThrow();
+                    .findFirst()
+                    .orElseThrow();
             var context = new org.apache.flink.cdc.common.factories.FactoryHelper.DefaultContext(
-                    pipeline.getSource().getConfig(), pipeline.getConfig(), getClass().getClassLoader());
+                    pipeline.getSource().getConfig(),
+                    pipeline.getConfig(),
+                    getClass().getClassLoader());
             var sourceConnector = factory.createDataSource(context);
             var tableId = org.apache.flink.cdc.common.event.TableId.tableId("app", "orders");
-            assertEquals(List.of("id"), sourceConnector.getMetadataAccessor().getTableSchema(tableId).primaryKeys());
-            assertInstanceOf(org.apache.flink.cdc.common.source.FlinkSourceProvider.class,
+            assertEquals(
+                    List.of("id"),
+                    sourceConnector
+                            .getMetadataAccessor()
+                            .getTableSchema(tableId)
+                            .primaryKeys());
+            assertInstanceOf(
+                    org.apache.flink.cdc.common.source.FlinkSourceProvider.class,
                     sourceConnector.getEventSourceProvider());
             if (target.equals("mysql")) assertTrue(yaml.contains("auto-create-table: false"));
         }
@@ -180,7 +191,8 @@ class OperationsFeaturesTest {
         assertFalse(yaml.contains("hostname:"));
 
         task.tables = List.of("other.orders");
-        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, config("mysql"), task));
+        assertThrows(
+                IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(source, config("mysql"), task));
     }
 
     @Test
@@ -232,11 +244,12 @@ class OperationsFeaturesTest {
         assertTrue(pipeline.getSink().getConfig().get(JdbcDataSinkOptions.DLQ_ENABLED));
         assertTrue(task.generatedYaml.contains("primary-keys: \"record_id\""));
 
-        List<Column> physical = List.of(Column.physicalColumn("ID", DataTypes.BIGINT()),
+        List<Column> physical = List.of(
+                Column.physicalColumn("ID", DataTypes.BIGINT()),
                 Column.physicalColumn("TITLE", DataTypes.STRING()),
                 Column.physicalColumn("ATTACHMENT", DataTypes.BYTES()));
-        var output = TransformParser.generateProjectionColumns(pipeline.getTransforms().get(0).getProjection(),
-                physical, List.of(), new SupportedMetadataColumn[0]);
+        var output = TransformParser.generateProjectionColumns(
+                pipeline.getTransforms().get(0).getProjection(), physical, List.of(), new SupportedMetadataColumn[0]);
         assertEquals(2, output.size());
 
         var mapper = new ObjectMapper();
@@ -246,7 +259,9 @@ class OperationsFeaturesTest {
         var backup = mapper.readValue(export, PlatformStore.ConfigBackup.class);
         assertEquals(backup.tasks().size(), store.importConfig(backup).get("tasks"));
         var imported = store.listTasks().stream()
-                .filter(item -> item.dlqEnabled && !item.id.equals(task.id)).findFirst().orElseThrow();
+                .filter(item -> item.dlqEnabled && !item.id.equals(task.id))
+                .findFirst()
+                .orElseThrow();
         assertNotEquals(source.id, imported.sourceId);
         assertNotEquals(sink.id, imported.sinkId);
         assertEquals(task.customMappings, imported.customMappings);
@@ -305,7 +320,9 @@ class OperationsFeaturesTest {
         java.nio.file.Files.writeString(file, "garbage\nnull\n", java.nio.file.StandardOpenOption.APPEND);
 
         var result = log.query(null, 0, Long.MAX_VALUE, 500);
-        assertEquals(List.of(200L, 100L), result.entries().stream().map(AuditLog.Entry::timestamp).toList(),
+        assertEquals(
+                List.of(200L, 100L),
+                result.entries().stream().map(AuditLog.Entry::timestamp).toList(),
                 "The entry appended after the fragment must not be lost with it");
         assertEquals(3, result.skippedLines());
 
@@ -339,14 +356,19 @@ class OperationsFeaturesTest {
             assertNull(store.findTask(task.id).generatedYaml);
         }
         assertEquals("logminer", store.findDataSource(tasks.get(0).sourceId).captureEngine);
-        assertThrows(IllegalArgumentException.class, () -> PipelineYamlBuilder.buildYaml(
-                store.findDataSource(tasks.get(0).sourceId), store.findDataSource(tasks.get(0).sinkId), tasks.get(0)));
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> PipelineYamlBuilder.buildYaml(
+                        store.findDataSource(tasks.get(0).sourceId),
+                        store.findDataSource(tasks.get(0).sinkId),
+                        tasks.get(0)));
 
         var unsafe = config("dameng");
         unsafe.id = "unsafe";
         unsafe.captureEngine = "logminer";
         unsafe.host = "127.0.0.1?autoDeserialize=true";
-        assertThrows(IllegalArgumentException.class,
+        assertThrows(
+                IllegalArgumentException.class,
                 () -> store.importConfig(new PlatformStore.ConfigBackup(1, List.of(unsafe), List.of())),
                 "Deprecated sources still need safe connection settings");
     }
@@ -371,11 +393,13 @@ class OperationsFeaturesTest {
             task.tablePrimaryKeys = Map.of("app.orders", List.of("ID"));
             store.saveTask(task);
         }
-        store.importConfig(new ObjectMapper().readValue(new ObjectMapper().writeValueAsString(store.exportConfig()),
-                PlatformStore.ConfigBackup.class));
+        store.importConfig(new ObjectMapper()
+                .readValue(
+                        new ObjectMapper().writeValueAsString(store.exportConfig()), PlatformStore.ConfigBackup.class));
         for (var reloaded : List.of(store, new PlatformStore(directory.toFile()))) {
-            var tiDbTasks = reloaded.listTasks().stream().filter(task -> "direct".equals(task.name)
-                    || "handoff".equals(task.name)).toList();
+            var tiDbTasks = reloaded.listTasks().stream()
+                    .filter(task -> "direct".equals(task.name) || "handoff".equals(task.name))
+                    .toList();
             assertEquals(4, tiDbTasks.size());
             for (var task : tiDbTasks) {
                 if ("direct".equals(task.name)) {
@@ -399,8 +423,8 @@ class OperationsFeaturesTest {
 
         var doris = config("doris");
         doris.loadUrl = "bad-fe-address";
-        var error = assertThrows(IllegalArgumentException.class,
-                () -> new DiagnosticService().createTargetNamespace(doris, "ods_test"));
+        var error = assertThrows(
+                IllegalArgumentException.class, () -> new DiagnosticService().createTargetNamespace(doris, "ods_test"));
         assertFalse(error.getMessage().contains("Unsupported JDBC sink dialect"), error.getMessage());
     }
 

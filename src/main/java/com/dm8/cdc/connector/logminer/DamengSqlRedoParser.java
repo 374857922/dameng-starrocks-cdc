@@ -69,10 +69,8 @@ public final class DamengSqlRedoParser {
         List<Object> values = parseValueList(valsPart);
 
         if (columns.size() != values.size()) {
-            throw new IllegalArgumentException(
-                    String.format(
-                            "Column count (%d) != value count (%d) in INSERT: %s",
-                            columns.size(), values.size(), sql));
+            throw new IllegalArgumentException(String.format(
+                    "Column count (%d) != value count (%d) in INSERT: %s", columns.size(), values.size(), sql));
         }
 
         Map<String, Object> after = new LinkedHashMap<>();
@@ -92,14 +90,12 @@ public final class DamengSqlRedoParser {
             throw new IllegalArgumentException("Cannot find SET clause in UPDATE: " + sql);
         }
         int whereIdx = findKeywordIgnoreCase(trimmed, "WHERE", setIdx + 3);
-        String setClause =
-                whereIdx >= 0
-                        ? trimmed.substring(setIdx + 3, whereIdx).trim()
-                        : trimmed.substring(setIdx + 3).trim();
+        String setClause = whereIdx >= 0
+                ? trimmed.substring(setIdx + 3, whereIdx).trim()
+                : trimmed.substring(setIdx + 3).trim();
         String whereClause = whereIdx >= 0 ? trimmed.substring(whereIdx + 5).trim() : "";
 
-        Map<String, Object> before =
-                whereClause.isEmpty() ? new LinkedHashMap<>() : parseWhereAssignments(whereClause);
+        Map<String, Object> before = whereClause.isEmpty() ? new LinkedHashMap<>() : parseWhereAssignments(whereClause);
         Map<String, Object> setValues = parseSetAssignments(setClause);
 
         Map<String, Object> after = new LinkedHashMap<>(before);
@@ -204,25 +200,29 @@ public final class DamengSqlRedoParser {
         // DATE'2026-11-27', TIME'12:30:00', TIMESTAMP'2026-11-27 15:30:00.123456'
         String upper = s.toUpperCase(Locale.ROOT);
         if (upper.startsWith("TIMESTAMP")) {
-            String inner = extractQuotedOrParenString(s.substring("TIMESTAMP".length()).trim());
+            String inner =
+                    extractQuotedOrParenString(s.substring("TIMESTAMP".length()).trim());
             if (inner != null) {
                 return inner;
             }
         }
         if (upper.startsWith("DATETIME")) {
-            String inner = extractQuotedOrParenString(s.substring("DATETIME".length()).trim());
+            String inner =
+                    extractQuotedOrParenString(s.substring("DATETIME".length()).trim());
             if (inner != null) {
                 return inner;
             }
         }
         if (upper.startsWith("DATE")) {
-            String inner = extractQuotedOrParenString(s.substring("DATE".length()).trim());
+            String inner =
+                    extractQuotedOrParenString(s.substring("DATE".length()).trim());
             if (inner != null) {
                 return inner;
             }
         }
         if (upper.startsWith("TIME")) {
-            String inner = extractQuotedOrParenString(s.substring("TIME".length()).trim());
+            String inner =
+                    extractQuotedOrParenString(s.substring("TIME".length()).trim());
             if (inner != null) {
                 return inner;
             }

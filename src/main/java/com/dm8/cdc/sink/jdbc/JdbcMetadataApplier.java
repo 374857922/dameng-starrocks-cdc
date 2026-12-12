@@ -1,5 +1,14 @@
 package com.dm8.cdc.sink.jdbc;
 
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.EnumSet;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import org.apache.flink.cdc.common.event.AddColumnEvent;
 import org.apache.flink.cdc.common.event.AlterColumnTypeEvent;
 import org.apache.flink.cdc.common.event.CreateTableEvent;
@@ -11,16 +20,6 @@ import org.apache.flink.cdc.common.sink.MetadataApplier;
 import org.apache.flink.cdc.common.types.DataType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-
-import java.sql.Connection;
-import java.sql.DatabaseMetaData;
-import java.sql.DriverManager;
-import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.EnumSet;
-import java.util.HashSet;
-import java.util.Map;
-import java.util.Set;
 
 /**
  * 通用 JDBC 目标端元数据执行器（负责 DDL 自动建表与 Schema 演进）。
@@ -51,8 +50,7 @@ public class JdbcMetadataApplier implements MetadataApplier {
     }
 
     @Override
-    public MetadataApplier setAcceptedSchemaEvolutionTypes(
-            Set<SchemaChangeEventType> schemaEvolutionTypes) {
+    public MetadataApplier setAcceptedSchemaEvolutionTypes(Set<SchemaChangeEventType> schemaEvolutionTypes) {
         this.enabledTypes = schemaEvolutionTypes;
         return this;
     }
@@ -75,7 +73,9 @@ public class JdbcMetadataApplier implements MetadataApplier {
     public void applySchemaChange(SchemaChangeEvent event) throws SchemaEvolveException {
         if (event instanceof DropColumnEvent drop) {
             if (config.getFence() != null) {
-                throw new SchemaEvolveException(event, "Fenced mode requires precreated schema; DDL evolution disabled",
+                throw new SchemaEvolveException(
+                        event,
+                        "Fenced mode requires precreated schema; DDL evolution disabled",
                         new IllegalStateException("Fenced mode prohibits schema evolution"));
             }
             if (!config.isIgnoreDropColumn()) {
@@ -89,22 +89,30 @@ public class JdbcMetadataApplier implements MetadataApplier {
             if (event instanceof CreateTableEvent create) config.requireWritableSchema(create.getSchema());
             Class.forName(dialect.driverClassName());
         } catch (ClassNotFoundException e) {
-            throw new SchemaEvolveException(
-                    event, "JDBC driver not found: " + dialect.driverClassName(), e);
+            throw new SchemaEvolveException(event, "JDBC driver not found: " + dialect.driverClassName(), e);
         } catch (IllegalArgumentException e) {
             throw new SchemaEvolveException(event, e.getMessage(), e);
         }
 
-        try (Connection conn = DriverManager.getConnection(
-                config.getUrl(), config.getUsername(), config.getPassword())) {
-            if(config.getFence()!=null){
+        try (Connection conn =
+                DriverManager.getConnection(config.getUrl(), config.getUsername(), config.getPassword())) {
+            if (config.getFence() != null) {
                 // Fenced mode deliberately permits no DDL, even a retry of an existing schema change.
-                if(!(event instanceof CreateTableEvent cte))throw new IllegalStateException("Fenced mode requires precreated schema; DDL evolution disabled");
-                if(config.getFence().table().equalsIgnoreCase(cte.tableId().getTableName()))throw new IllegalStateException("Lease table is reserved");
+                if (!(event instanceof CreateTableEvent cte))
+                    throw new IllegalStateException("Fenced mode requires precreated schema; DDL evolution disabled");
+                if (config.getFence().table().equalsIgnoreCase(cte.tableId().getTableName()))
+                    throw new IllegalStateException("Lease table is reserved");
                 conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
                 conn.setAutoCommit(false);
-                try{config.fenceTransaction(conn);JdbcPrimaryKeyGuard.verify(conn,dialect,cte.tableId(),cte.getSchema().primaryKeys());conn.commit();}
-                catch(Exception e){conn.rollback();throw e;}
+                try {
+                    config.fenceTransaction(conn);
+                    JdbcPrimaryKeyGuard.verify(
+                            conn, dialect, cte.tableId(), cte.getSchema().primaryKeys());
+                    conn.commit();
+                } catch (Exception e) {
+                    conn.rollback();
+                    throw e;
+                }
                 return;
             }
             conn.setAutoCommit(true);
@@ -115,7 +123,8 @@ public class JdbcMetadataApplier implements MetadataApplier {
                 }
                 // CREATE IF NOT EXISTS cannot establish that a pre-existing table actually has the intended key.
                 if (!cte.getSchema().primaryKeys().isEmpty()) {
-                    JdbcPrimaryKeyGuard.verify(conn, dialect, cte.tableId(), cte.getSchema().primaryKeys());
+                    JdbcPrimaryKeyGuard.verify(
+                            conn, dialect, cte.tableId(), cte.getSchema().primaryKeys());
                 }
                 LOG.info("[JDBC Sink:{}] Verified target table {}", dialect.name(), cte.tableId());
             } else if (event instanceof AddColumnEvent) {
@@ -127,9 +136,13 @@ public class JdbcMetadataApplier implements MetadataApplier {
                         try {
                             st.execute(sql);
                         } catch (SQLException ex) {
-                            String msg = ex.getMessage() == null ? "" : ex.getMessage().toLowerCase();
+                            String msg = ex.getMessage() == null
+                                    ? ""
+                                    : ex.getMessage().toLowerCase();
                             if (msg.contains("duplicate") || msg.contains("already exists") || msg.contains("已存在")) {
-                                LOG.info("Column already exists in {}, skipping: {}", ace.tableId(),
+                                LOG.info(
+                                        "Column already exists in {}, skipping: {}",
+                                        ace.tableId(),
                                         cwp.getAddColumn().getName());
                             } else {
                                 throw ex;
@@ -139,14 +152,16 @@ public class JdbcMetadataApplier implements MetadataApplier {
                 }
             } else if (event instanceof DropColumnEvent drop) {
                 verifyRetainedColumns(conn, drop);
-                LOG.warn("[JDBC Sink:{}] Skipped DROP COLUMN {} on {} (ignore-drop-column=true)",
-                        dialect.name(), drop.getDroppedColumnNames(), drop.tableId());
+                LOG.warn(
+                        "[JDBC Sink:{}] Skipped DROP COLUMN {} on {} (ignore-drop-column=true)",
+                        dialect.name(),
+                        drop.getDroppedColumnNames(),
+                        drop.tableId());
             } else if (event instanceof AlterColumnTypeEvent) {
                 AlterColumnTypeEvent alte = (AlterColumnTypeEvent) event;
                 try (Statement st = conn.createStatement()) {
                     for (Map.Entry<String, DataType> e : alte.getTypeMapping().entrySet()) {
-                        String sql = dialect.buildAlterColumnTypeSql(
-                                alte.tableId(), e.getKey(), e.getValue());
+                        String sql = dialect.buildAlterColumnTypeSql(alte.tableId(), e.getKey(), e.getValue());
                         LOG.info("[JDBC Sink:{}] Applying DDL: {}", dialect.name(), sql);
                         st.execute(sql);
                     }
@@ -162,8 +177,8 @@ public class JdbcMetadataApplier implements MetadataApplier {
         var table = drop.tableId();
         var retained = new HashSet<String>();
         JdbcPrimaryKeyGuard.TargetTable target;
-        boolean caseInsensitive = dialect instanceof JdbcDialect.MySqlDialect
-                || dialect instanceof JdbcDialect.SqlServerDialect;
+        boolean caseInsensitive =
+                dialect instanceof JdbcDialect.MySqlDialect || dialect instanceof JdbcDialect.SqlServerDialect;
         try (Statement statement = conn.createStatement()) {
             statement.setQueryTimeout(30);
             try (var rows = statement.executeQuery("SELECT * FROM " + dialect.qualifyTable(table) + " WHERE 1=0")) {
@@ -180,17 +195,26 @@ public class JdbcMetadataApplier implements MetadataApplier {
 
         var metadata = conn.getMetaData();
         String escape = metadata.getSearchStringEscape();
-        try (var rows = metadata.getColumns(target.catalog(), metadataPattern(target.schema(), escape),
-                metadataPattern(target.name(), escape), "%")) {
+        try (var rows = metadata.getColumns(
+                target.catalog(),
+                metadataPattern(target.schema(), escape),
+                metadataPattern(target.name(), escape),
+                "%")) {
             if (rows == null) throw new SQLException("Target column metadata is unavailable for " + table);
             while (rows.next()) {
                 String column = rows.getString("COLUMN_NAME");
                 if (!matchesDroppedColumn(drop, column, caseInsensitive)) continue;
                 JdbcPrimaryKeyGuard.requireTable(rows, target.catalog(), target.schema(), target.name(), table);
                 String defaultValue = rows.getString("COLUMN_DEF");
-                boolean hasDefault = defaultValue != null && !defaultValue.isBlank()
-                        && !defaultValue.replace("(", "").replace(")", "").strip().equalsIgnoreCase("NULL");
-                if (rows.getInt("NULLABLE") != DatabaseMetaData.columnNullable && !hasDefault
+                boolean hasDefault = defaultValue != null
+                        && !defaultValue.isBlank()
+                        && !defaultValue
+                                .replace("(", "")
+                                .replace(")", "")
+                                .strip()
+                                .equalsIgnoreCase("NULL");
+                if (rows.getInt("NULLABLE") != DatabaseMetaData.columnNullable
+                        && !hasDefault
                         && !"YES".equalsIgnoreCase(rows.getString("IS_AUTOINCREMENT"))
                         && !"YES".equalsIgnoreCase(rows.getString("IS_GENERATEDCOLUMN"))) {
                     throw new SQLException("Cannot retain target column " + table + "." + column
@@ -201,7 +225,8 @@ public class JdbcMetadataApplier implements MetadataApplier {
             }
         }
         if (!retained.isEmpty()) {
-            throw new SQLException("Cannot verify that new rows can omit retained columns " + retained + " on " + table);
+            throw new SQLException(
+                    "Cannot verify that new rows can omit retained columns " + retained + " on " + table);
         }
     }
 
@@ -220,5 +245,4 @@ public class JdbcMetadataApplier implements MetadataApplier {
         }
         return name.replace(escape, escape + escape).replace("_", escape + "_").replace("%", escape + "%");
     }
-
 }

@@ -2,7 +2,6 @@ package com.dm8.cdc.platform.service;
 
 import com.dm8.cdc.platform.model.PlatformModels;
 import com.dm8.cdc.sink.jdbc.JdbcDialect;
-
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -48,11 +47,11 @@ public class DiagnosticService {
 
     static {
         for (String drv : new String[] {
-                "dm.jdbc.driver.DmDriver",
-                "com.mysql.cj.jdbc.Driver",
-                "org.postgresql.Driver",
-                "com.microsoft.sqlserver.jdbc.SQLServerDriver",
-                "com.kingbase8.Driver"
+            "dm.jdbc.driver.DmDriver",
+            "com.mysql.cj.jdbc.Driver",
+            "org.postgresql.Driver",
+            "com.microsoft.sqlserver.jdbc.SQLServerDriver",
+            "com.kingbase8.Driver"
         }) {
             try {
                 Class.forName(drv);
@@ -69,16 +68,9 @@ public class DiagnosticService {
         public String message;
         public String fixSql;
 
-        public CheckItem() {
-        }
+        public CheckItem() {}
 
-        public CheckItem(
-                String key,
-                String title,
-                String status,
-                String value,
-                String message,
-                String fixSql) {
+        public CheckItem(String key, String title, String status, String value, String message, String fixSql) {
             this.key = key;
             this.title = title;
             this.status = status;
@@ -127,17 +119,39 @@ public class DiagnosticService {
                 return checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password, buildJdbcUrl(ds));
             case "mariadb":
             case "mysql":
-                return checkMySql(ds.host, ds.port, ds.databaseName, ds.username, ds.password, serverTimeZone(ds), buildJdbcUrl(ds));
+                return checkMySql(
+                        ds.host,
+                        ds.port,
+                        ds.databaseName,
+                        ds.username,
+                        ds.password,
+                        serverTimeZone(ds),
+                        buildJdbcUrl(ds));
             case "postgres":
             case "postgresql":
-                return checkPgCompatible("postgres", "PostgreSQL", ds.host, ds.port,
-                        ds.databaseName==null||ds.databaseName.isBlank()?"postgres":ds.databaseName, ds.username, ds.password,serverTimeZone(ds), buildJdbcUrl(ds));
+                return checkPgCompatible(
+                        "postgres",
+                        "PostgreSQL",
+                        ds.host,
+                        ds.port,
+                        ds.databaseName == null || ds.databaseName.isBlank() ? "postgres" : ds.databaseName,
+                        ds.username,
+                        ds.password,
+                        serverTimeZone(ds),
+                        buildJdbcUrl(ds));
             case "sqlserver":
                 return checkSqlServer(ds.host, ds.port, ds.databaseName, ds.username, ds.password, buildJdbcUrl(ds));
             case "kingbase":
-                return checkPgCompatible("kingbase", "人大金仓 KingbaseES", ds.host, ds.port,
+                return checkPgCompatible(
+                        "kingbase",
+                        "人大金仓 KingbaseES",
+                        ds.host,
+                        ds.port,
                         ds.databaseName == null || ds.databaseName.isBlank() ? "test" : ds.databaseName,
-                        ds.username, ds.password, serverTimeZone(ds), buildJdbcUrl(ds));
+                        ds.username,
+                        ds.password,
+                        serverTimeZone(ds),
+                        buildJdbcUrl(ds));
             default:
                 DiagnosticReport r = new DiagnosticReport();
                 r.type = type;
@@ -148,22 +162,30 @@ public class DiagnosticService {
         }
     }
 
-    enum RestoreSlotStatus { RETAINED, MISSING, ACTIVE, INVALID, UNAVAILABLE }
+    enum RestoreSlotStatus {
+        RETAINED,
+        MISSING,
+        ACTIVE,
+        INVALID,
+        UNAVAILABLE
+    }
 
     RestoreSlotStatus restoreSlotStatus(PlatformModels.DataSourceConfig source, String type, String slot) {
         boolean kingbase = "kingbase".equals(type);
         String expectedPlugin = kingbase ? "syslogical_output" : "pgoutput";
-        List<String> catalogs = kingbase ? List.of("sys_replication_slots", "pg_replication_slots")
-                : List.of("pg_replication_slots");
+        List<String> catalogs =
+                kingbase ? List.of("sys_replication_slots", "pg_replication_slots") : List.of("pg_replication_slots");
         try (var connection = DriverManager.getConnection(buildJdbcUrl(source), source.username, source.password)) {
             for (String catalog : catalogs) {
-                try (var statement = connection.prepareStatement("SELECT database = current_database(), plugin, active, "
-                        + "restart_lsn FROM " + catalog + " WHERE slot_name = ?")) {
+                try (var statement =
+                        connection.prepareStatement("SELECT database = current_database(), plugin, active, "
+                                + "restart_lsn FROM " + catalog + " WHERE slot_name = ?")) {
                     statement.setQueryTimeout(5);
                     statement.setString(1, slot);
                     try (var rows = statement.executeQuery()) {
                         if (!rows.next()) return RestoreSlotStatus.MISSING;
-                        if (!rows.getBoolean(1) || !expectedPlugin.equals(rows.getString(2))
+                        if (!rows.getBoolean(1)
+                                || !expectedPlugin.equals(rows.getString(2))
                                 || rows.getString(4) == null) return RestoreSlotStatus.INVALID;
                         return rows.getBoolean(3) ? RestoreSlotStatus.ACTIVE : RestoreSlotStatus.RETAINED;
                     }
@@ -184,9 +206,8 @@ public class DiagnosticService {
             var hello = client.getDatabase("admin").runCommand(new org.bson.Document("hello", 1));
             report.ok = true;
             report.cdcReady = hello.getString("setName") != null;
-            report.summary = report.cdcReady
-                    ? "MongoDB 副本集可连接，Change Streams 权限需在联调作业中确认"
-                    : "MongoDB 可连接，但当前入口未识别为副本集成员";
+            report.summary =
+                    report.cdcReady ? "MongoDB 副本集可连接，Change Streams 权限需在联调作业中确认" : "MongoDB 可连接，但当前入口未识别为副本集成员";
         } catch (com.mongodb.MongoException e) {
             report.summary = "MongoDB 连接或认证失败 (" + e.getClass().getSimpleName() + ")";
         }
@@ -197,7 +218,8 @@ public class DiagnosticService {
         validateDataSourceConfig(ds);
         var settings = com.mongodb.MongoClientSettings.builder()
                 .applyConnectionString(new com.mongodb.ConnectionString("mongodb://" + ds.host.trim() + ":" + ds.port))
-                .applyToClusterSettings(cluster -> cluster.serverSelectionTimeout(5, java.util.concurrent.TimeUnit.SECONDS))
+                .applyToClusterSettings(
+                        cluster -> cluster.serverSelectionTimeout(5, java.util.concurrent.TimeUnit.SECONDS))
                 .applyToSocketSettings(socket -> socket.readTimeout(5, java.util.concurrent.TimeUnit.SECONDS));
         if (ds.username != null && !ds.username.isBlank()) {
             settings.credential(com.mongodb.MongoCredential.createCredential(
@@ -269,16 +291,17 @@ public class DiagnosticService {
             List<ReplicationEndpoint> endpoints = new ArrayList<>();
             if ("maxcompute".equals(type)) {
                 var uri = java.net.URI.create(ds.uri.trim());
-                endpoints.add(new ReplicationEndpoint(uri.getHost(),
+                endpoints.add(new ReplicationEndpoint(
+                        uri.getHost(),
                         uri.getPort() > 0 ? uri.getPort() : ("https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80)));
             } else if (ds.host != null && !ds.host.isBlank()) {
                 endpoints.add(new ReplicationEndpoint(ds.host.trim(), ds.port));
             }
             String failed = unreachable(endpoints);
             report.ok = failed == null;
-            report.summary = failed != null ? "端口不可达: " + failed
-                    : endpoints.isEmpty() ? "配置格式有效（文件系统 Catalog），仓库路径与写入权限在作业运行时验证"
-                    : "服务端口可达，认证与写入权限在作业运行时验证";
+            report.summary = failed != null
+                    ? "端口不可达: " + failed
+                    : endpoints.isEmpty() ? "配置格式有效（文件系统 Catalog），仓库路径与写入权限在作业运行时验证" : "服务端口可达，认证与写入权限在作业运行时验证";
         } catch (Exception e) {
             report.summary = "连接检查失败: " + e.getMessage();
         }
@@ -293,10 +316,11 @@ public class DiagnosticService {
             if (!"kafka".equals(type)) {
                 try (Connection conn = DriverManager.getConnection(buildJdbcUrl(ds), ds.username, ds.password)) {
                     report.ok = conn.isValid(5);
-                    report.summary = !report.ok ? "JDBC 连接验证失败"
-                            : "oracle".equals(type) ? "Oracle JDBC 可连接，尚未验证 LogMiner 权限"
-                            : "db2".equals(type) ? "Db2 JDBC 可连接，CDC 需要已启用 ASN 捕获程序的源表"
-                            : "目标库 JDBC 可连接";
+                    report.summary = !report.ok
+                            ? "JDBC 连接验证失败"
+                            : "oracle".equals(type)
+                                    ? "Oracle JDBC 可连接，尚未验证 LogMiner 权限"
+                                    : "db2".equals(type) ? "Db2 JDBC 可连接，CDC 需要已启用 ASN 捕获程序的源表" : "目标库 JDBC 可连接";
                 }
                 String failed = report.ok ? unreachable(auxiliaryEndpoints(ds, type)) : null;
                 if (failed != null) {
@@ -378,13 +402,17 @@ public class DiagnosticService {
         }
         if (java.util.Set.of("db2", "vitess", "maxcompute").contains(type)
                 && (ds.databaseName == null || ds.databaseName.isBlank())) {
-            throw new IllegalArgumentException("vitess".equals(type) ? "请填写 Vitess Keyspace"
-                    : "maxcompute".equals(type) ? "请填写 MaxCompute 项目名" : "请填写 Db2 数据库名");
+            throw new IllegalArgumentException(
+                    "vitess".equals(type)
+                            ? "请填写 Vitess Keyspace"
+                            : "maxcompute".equals(type) ? "请填写 MaxCompute 项目名" : "请填写 Db2 数据库名");
         }
         if ("maxcompute".equals(type) && (ds.username == null || ds.username.isBlank())) {
             throw new IllegalArgumentException("请填写 MaxCompute AccessKey ID");
         }
-        if ("elasticsearch".equals(type) && ds.databaseName != null && !ds.databaseName.isBlank()
+        if ("elasticsearch".equals(type)
+                && ds.databaseName != null
+                && !ds.databaseName.isBlank()
                 && !java.util.Set.of("6", "7", "8").contains(ds.databaseName.trim())) {
             throw new IllegalArgumentException("Elasticsearch 主版本须为 6、7 或 8");
         }
@@ -425,8 +453,10 @@ public class DiagnosticService {
     /** Warehouse paths and service endpoints are written verbatim into the pipeline definition. */
     static void validateUri(String uri, String type) {
         if (uri == null || !SAFE_URI_PATTERN.matcher(uri.trim()).matches()) {
-            throw new IllegalArgumentException("maxcompute".equals(type)
-                    ? "请填写 MaxCompute Endpoint（http(s):// 开头）" : "请填写仓库路径（本地路径或 hdfs://、s3://、oss:// 等 URI）");
+            throw new IllegalArgumentException(
+                    "maxcompute".equals(type)
+                            ? "请填写 MaxCompute Endpoint（http(s):// 开头）"
+                            : "请填写仓库路径（本地路径或 hdfs://、s3://、oss:// 等 URI）");
         }
         if ("maxcompute".equals(type) && !uri.trim().matches("(?i)https?://.+")) {
             throw new IllegalArgumentException("MaxCompute Endpoint 须以 http:// 或 https:// 开头");
@@ -443,7 +473,9 @@ public class DiagnosticService {
     }
 
     public static void validateDatabaseName(String dbName) {
-        if (dbName != null && !dbName.isBlank() && !SAFE_DB_PATTERN.matcher(dbName.trim()).matches()) {
+        if (dbName != null
+                && !dbName.isBlank()
+                && !SAFE_DB_PATTERN.matcher(dbName.trim()).matches()) {
             throw new IllegalArgumentException("非法数据库名（仅允许字母、数字、下划线、$、-）");
         }
     }
@@ -454,19 +486,29 @@ public class DiagnosticService {
         }
     }
 
-    public static String serverTimeZone(PlatformModels.DataSourceConfig ds){
-        String zone=ds.serverTimeZone==null||ds.serverTimeZone.isBlank()?"Asia/Shanghai":ds.serverTimeZone.trim();
-        if(zone.length()>100||!zone.matches("[A-Za-z0-9_+:/-]+"))throw new IllegalArgumentException("Invalid server time zone");
-        try{java.time.ZoneId.of(zone);}
-        catch(java.time.DateTimeException e){throw new IllegalArgumentException("Invalid server time zone: "+zone,e);}
+    public static String serverTimeZone(PlatformModels.DataSourceConfig ds) {
+        String zone =
+                ds.serverTimeZone == null || ds.serverTimeZone.isBlank() ? "Asia/Shanghai" : ds.serverTimeZone.trim();
+        if (zone.length() > 100 || !zone.matches("[A-Za-z0-9_+:/-]+"))
+            throw new IllegalArgumentException("Invalid server time zone");
+        try {
+            java.time.ZoneId.of(zone);
+        } catch (java.time.DateTimeException e) {
+            throw new IllegalArgumentException("Invalid server time zone: " + zone, e);
+        }
         return zone;
     }
-    private static String jdbcZone(String zone){
-        return "Asia/Shanghai".equals(zone)?zone:java.net.URLEncoder.encode(zone,java.nio.charset.StandardCharsets.UTF_8);
+
+    private static String jdbcZone(String zone) {
+        return "Asia/Shanghai".equals(zone)
+                ? zone
+                : java.net.URLEncoder.encode(zone, java.nio.charset.StandardCharsets.UTF_8);
     }
-    static boolean matchesOffset(String zone,long actualSeconds,java.time.Instant instant){
-        return java.time.ZoneId.of(zone).getRules().getOffset(instant).getTotalSeconds()==actualSeconds;
+
+    static boolean matchesOffset(String zone, long actualSeconds, java.time.Instant instant) {
+        return java.time.ZoneId.of(zone).getRules().getOffset(instant).getTotalSeconds() == actualSeconds;
     }
+
     public static String buildJdbcUrl(PlatformModels.DataSourceConfig ds) {
         validateDataSourceConfig(ds);
         return JdbcConnectionOptions.merge(ds, baseJdbcUrl(ds));
@@ -493,12 +535,12 @@ public class DiagnosticService {
             case "mysql":
                 return String.format(
                         "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false&allowUrlInLocalInfile=false&autoDeserialize=false&rewriteBatchedStatements=true&serverTimezone=%s&characterEncoding=utf8",
-                        host, ds.port, db,jdbcZone(serverTimeZone(ds)));
+                        host, ds.port, db, jdbcZone(serverTimeZone(ds)));
             case "doris":
             case "starrocks":
                 return String.format(
                         "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false&autoDeserialize=false&serverTimezone=%s",
-                        host, ds.port, db,jdbcZone(serverTimeZone(ds)));
+                        host, ds.port, db, jdbcZone(serverTimeZone(ds)));
             case "postgres":
             case "postgresql":
                 return String.format(
@@ -540,19 +582,17 @@ public class DiagnosticService {
             StringBuilder ver = new StringBuilder();
             try (ResultSet rs = st.executeQuery("SELECT BANNER FROM V$VERSION")) {
                 while (rs.next()) {
-                    if (ver.length() > 0)
-                        ver.append(" | ");
+                    if (ver.length() > 0) ver.append(" | ");
                     ver.append(rs.getString(1));
                 }
             }
             report.version = ver.toString();
-            report.checks
-                    .add(new CheckItem("connectivity", "JDBC 连通性与版本", "PASS", report.version, "成功连接达梦 8 数据库", null));
+            report.checks.add(
+                    new CheckItem("connectivity", "JDBC 连通性与版本", "PASS", report.version, "成功连接达梦 8 数据库", null));
 
             String archMode = "N";
             try (ResultSet rs = st.executeQuery("SELECT ARCH_MODE FROM V$DATABASE")) {
-                if (rs.next())
-                    archMode = rs.getString(1);
+                if (rs.next()) archMode = rs.getString(1);
             }
             boolean archOk = "Y".equalsIgnoreCase(archMode);
             report.checks.add(
@@ -569,40 +609,36 @@ public class DiagnosticService {
             Map<String, String> iniParams = new LinkedHashMap<>();
             try (ResultSet rs = st.executeQuery(
                     "SELECT PARA_NAME, PARA_VALUE FROM V$DM_INI WHERE PARA_NAME IN ('ARCH_INI','RLOG_APPEND_LOGIC','COMPATIBLE_MODE','ENABLE_FLASHBACK')")) {
-                while (rs.next())
-                    iniParams.put(rs.getString(1), rs.getString(2));
+                while (rs.next()) iniParams.put(rs.getString(1), rs.getString(2));
             }
             String rlogLogic = iniParams.getOrDefault("RLOG_APPEND_LOGIC", "0");
             boolean rlogOk = "1".equals(rlogLogic) || "2".equals(rlogLogic);
             boolean rlogBest = "2".equals(rlogLogic);
-            report.checks.add(
-                    new CheckItem(
-                            "rlog_append_logic",
-                            "逻辑附加日志 (RLOG_APPEND_LOGIC)",
-                            rlogBest ? "PASS" : (rlogOk ? "WARN" : "FAIL"),
-                            rlogLogic,
-                            rlogBest
-                                    ? "RLOG_APPEND_LOGIC=2（推荐值），完整记录前镜像与行变更，支持 INSERT/UPDATE/DELETE"
-                                    : (rlogOk ? "当前值为 1，建议设为 2 以输出完整前镜像" : "未开启逻辑附加日志！LogMiner 无法解析行级 DML 变更。"),
-                            rlogBest ? null : "SP_SET_PARA_VALUE(1, 'RLOG_APPEND_LOGIC', 2);"));
+            report.checks.add(new CheckItem(
+                    "rlog_append_logic",
+                    "逻辑附加日志 (RLOG_APPEND_LOGIC)",
+                    rlogBest ? "PASS" : (rlogOk ? "WARN" : "FAIL"),
+                    rlogLogic,
+                    rlogBest
+                            ? "RLOG_APPEND_LOGIC=2（推荐值），完整记录前镜像与行变更，支持 INSERT/UPDATE/DELETE"
+                            : (rlogOk ? "当前值为 1，建议设为 2 以输出完整前镜像" : "未开启逻辑附加日志！LogMiner 无法解析行级 DML 变更。"),
+                    rlogBest ? null : "SP_SET_PARA_VALUE(1, 'RLOG_APPEND_LOGIC', 2);"));
 
             // The Debezium DM connector snapshots with SELECT ... AS OF SCN, a flashback query.
             boolean flashbackOn = "1".equals(iniParams.get("ENABLE_FLASHBACK"));
-            report.checks.add(
-                    new CheckItem(
-                            "enable_flashback",
-                            "闪回查询 (ENABLE_FLASHBACK)",
-                            flashbackOn ? "PASS" : "WARN",
-                            iniParams.getOrDefault("ENABLE_FLASHBACK", "未知"),
-                            flashbackOn
-                                    ? "已开启闪回，Debezium 全量快照可按起始 SCN 一致读取"
-                                    : "未开启闪回！Debezium 采集的 initial 全量快照执行 SELECT ... AS OF SCN 会失败；仅用 latest-offset 增量或仅作目标库时不受影响。",
-                            flashbackOn ? null : "SP_SET_PARA_VALUE(1, 'ENABLE_FLASHBACK', 1);"));
+            report.checks.add(new CheckItem(
+                    "enable_flashback",
+                    "闪回查询 (ENABLE_FLASHBACK)",
+                    flashbackOn ? "PASS" : "WARN",
+                    iniParams.getOrDefault("ENABLE_FLASHBACK", "未知"),
+                    flashbackOn
+                            ? "已开启闪回，Debezium 全量快照可按起始 SCN 一致读取"
+                            : "未开启闪回！Debezium 采集的 initial 全量快照执行 SELECT ... AS OF SCN 会失败；仅用 latest-offset 增量或仅作目标库时不受影响。",
+                    flashbackOn ? null : "SP_SET_PARA_VALUE(1, 'ENABLE_FLASHBACK', 1);"));
 
             long curLsn = 0;
             try (ResultSet rs = st.executeQuery("SELECT CUR_LSN FROM V$RLOG")) {
-                if (rs.next())
-                    curLsn = rs.getLong(1);
+                if (rs.next()) curLsn = rs.getLong(1);
             }
             report.extra.put("currentScn", curLsn);
 
@@ -617,23 +653,20 @@ public class DiagnosticService {
             } catch (SQLException ignored) {
             }
             boolean hasArchLog = latestArchName != null;
-            report.checks.add(
-                    new CheckItem(
-                            "archived_log",
-                            "有效归档日志与最新 LSN 覆盖",
-                            hasArchLog ? "PASS" : "FAIL",
-                            hasArchLog
-                                    ? String.format("CUR_LSN=%d, 最新归档=%s (NEXT=%d)", curLsn, latestArchName,
-                                            latestArchNext)
-                                    : "无有效归档日志",
-                            hasArchLog ? "归档日志实时覆盖当前 LSN" : "未检测到有效归档日志",
-                            hasArchLog ? null : "ALTER SYSTEM ARCHIVE LOG CURRENT;"));
+            report.checks.add(new CheckItem(
+                    "archived_log",
+                    "有效归档日志与最新 LSN 覆盖",
+                    hasArchLog ? "PASS" : "FAIL",
+                    hasArchLog
+                            ? String.format("CUR_LSN=%d, 最新归档=%s (NEXT=%d)", curLsn, latestArchName, latestArchNext)
+                            : "无有效归档日志",
+                    hasArchLog ? "归档日志实时覆盖当前 LSN" : "未检测到有效归档日志",
+                    hasArchLog ? null : "ALTER SYSTEM ARCHIVE LOG CURRENT;"));
 
             boolean logmnrValid = false;
             try (ResultSet rs = st.executeQuery(
                     "SELECT COUNT(*) FROM ALL_OBJECTS WHERE OBJECT_NAME = 'DBMS_LOGMNR' AND OBJECT_TYPE = 'PACKAGE' AND STATUS = 'VALID'")) {
-                if (rs.next())
-                    logmnrValid = rs.getInt(1) > 0;
+                if (rs.next()) logmnrValid = rs.getInt(1) > 0;
             }
             boolean logmnrExecOk = false;
             String logmnrMsg = null;
@@ -643,8 +676,8 @@ public class DiagnosticService {
                         cs.setString(1, latestArchName);
                         cs.execute();
                     }
-                    try (CallableStatement cs = conn
-                            .prepareCall("{call DBMS_LOGMNR.START_LOGMNR(STARTSCN => ?, OPTIONS => 2128)}")) {
+                    try (CallableStatement cs =
+                            conn.prepareCall("{call DBMS_LOGMNR.START_LOGMNR(STARTSCN => ?, OPTIONS => 2128)}")) {
                         cs.setLong(1, Math.max(0, curLsn - 10));
                         cs.execute();
                     }
@@ -662,17 +695,15 @@ public class DiagnosticService {
                     }
                 }
             }
-            report.checks.add(
-                    new CheckItem(
-                            "dbms_logmnr",
-                            "DBMS_LOGMNR 系统包与执行权限",
-                            (logmnrValid && logmnrExecOk) ? "PASS" : "FAIL",
-                            logmnrValid ? (logmnrExecOk ? "VALID & EXECUTABLE" : "NO_EXEC_PRIV") : "MISSING",
-                            logmnrMsg != null ? logmnrMsg : "未检测到 DBMS_LOGMNR 系统包",
-                            (logmnrValid && logmnrExecOk)
-                                    ? null
-                                    : "SP_CREATE_SYSTEM_PACKAGES(1, 'DBMS_LOGMNR');\nGRANT DBA TO \"" + username
-                                            + "\";"));
+            report.checks.add(new CheckItem(
+                    "dbms_logmnr",
+                    "DBMS_LOGMNR 系统包与执行权限",
+                    (logmnrValid && logmnrExecOk) ? "PASS" : "FAIL",
+                    logmnrValid ? (logmnrExecOk ? "VALID & EXECUTABLE" : "NO_EXEC_PRIV") : "MISSING",
+                    logmnrMsg != null ? logmnrMsg : "未检测到 DBMS_LOGMNR 系统包",
+                    (logmnrValid && logmnrExecOk)
+                            ? null
+                            : "SP_CREATE_SYSTEM_PACKAGES(1, 'DBMS_LOGMNR');\nGRANT DBA TO \"" + username + "\";"));
 
             finalizeReport(report, "达梦 8 CDC 环境体检全部通过，可作为源库或目标库使用！", "达梦 8 存在未满足 CDC 源库的参数项（如仅作目标库仍可正常写入）。");
         } catch (Exception e) {
@@ -685,44 +716,52 @@ public class DiagnosticService {
     // 2. MySQL Binlog / CDC Diagnostics
     // -------------------------------------------------------------------------
 
-    public DiagnosticReport checkMySql(
-            String host, int port, String dbName, String username, String password) {
-        return checkMySql(host,port,dbName,username,password,"Asia/Shanghai",null);
+    public DiagnosticReport checkMySql(String host, int port, String dbName, String username, String password) {
+        return checkMySql(host, port, dbName, username, password, "Asia/Shanghai", null);
     }
-    private DiagnosticReport checkMySql(String host,int port,String dbName,String username,String password,String zone,String configuredUrl){
+
+    private DiagnosticReport checkMySql(
+            String host, int port, String dbName, String username, String password, String zone, String configuredUrl) {
         DiagnosticReport report = new DiagnosticReport();
         report.type = "mysql";
-        String jdbcUrl = configuredUrl != null ? configuredUrl : String.format(
-                "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=%s",
-                host, port, dbName == null ? "" : dbName.trim(),jdbcZone(zone));
+        String jdbcUrl = configuredUrl != null
+                ? configuredUrl
+                : String.format(
+                        "jdbc:mysql://%s:%d/%s?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=%s",
+                        host, port, dbName == null ? "" : dbName.trim(), jdbcZone(zone));
 
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
                 Statement st = conn.createStatement()) {
             report.ok = true;
             try (ResultSet rs = st.executeQuery("SELECT VERSION()")) {
-                if (rs.next())
-                    report.version = rs.getString(1);
+                if (rs.next()) report.version = rs.getString(1);
             }
-            report.checks.add(new CheckItem("connectivity", "MySQL JDBC 连通性与版本", "PASS", "MySQL " + report.version,
-                    "成功连接 MySQL", null));
+            report.checks.add(new CheckItem(
+                    "connectivity", "MySQL JDBC 连通性与版本", "PASS", "MySQL " + report.version, "成功连接 MySQL", null));
 
-            try(ResultSet tz=st.executeQuery("SELECT @@global.time_zone, @@session.time_zone, @@system_time_zone, TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW())")){
-                if(tz.next()){
-                    long offset=tz.getLong(4);
-                    boolean match=!tz.wasNull()&&matchesOffset(zone,offset,java.time.Instant.now());
-                    report.checks.add(new CheckItem("server_time_zone","MySQL 服务端时区",match?"PASS":"FAIL",
-                            "global="+tz.getString(1)+", session="+tz.getString(2)+", system="+tz.getString(3)+", offset="+offset+"s",
-                            match?"当前偏移与配置 "+zone+" 一致（仍须核实 DST 规则）":"请配置实际数据库时区，不要为适配任务修改生产数据库全局时区",null));
+            try (ResultSet tz = st.executeQuery(
+                    "SELECT @@global.time_zone, @@session.time_zone, @@system_time_zone, TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW())")) {
+                if (tz.next()) {
+                    long offset = tz.getLong(4);
+                    boolean match = !tz.wasNull() && matchesOffset(zone, offset, java.time.Instant.now());
+                    report.checks.add(new CheckItem(
+                            "server_time_zone",
+                            "MySQL 服务端时区",
+                            match ? "PASS" : "FAIL",
+                            "global=" + tz.getString(1) + ", session=" + tz.getString(2) + ", system=" + tz.getString(3)
+                                    + ", offset=" + offset + "s",
+                            match ? "当前偏移与配置 " + zone + " 一致（仍须核实 DST 规则）" : "请配置实际数据库时区，不要为适配任务修改生产数据库全局时区",
+                            null));
                 }
-            }catch(SQLException e){
-                report.checks.add(new CheckItem("server_time_zone","MySQL 服务端时区","WARN","UNKNOWN","无法读取实际时区，启动前请核实配置",null));
+            } catch (SQLException e) {
+                report.checks.add(
+                        new CheckItem("server_time_zone", "MySQL 服务端时区", "WARN", "UNKNOWN", "无法读取实际时区，启动前请核实配置", null));
             }
 
             Map<String, String> vars = new LinkedHashMap<>();
             try (ResultSet rs = st.executeQuery(
                     "SHOW VARIABLES WHERE Variable_name IN ('log_bin','binlog_format','binlog_row_image','server_id','gtid_mode')")) {
-                while (rs.next())
-                    vars.put(rs.getString(1).toLowerCase(Locale.ROOT), rs.getString(2));
+                while (rs.next()) vars.put(rs.getString(1).toLowerCase(Locale.ROOT), rs.getString(2));
             }
 
             boolean logBin = "ON".equalsIgnoreCase(vars.get("log_bin")) || "1".equals(vars.get("log_bin"));
@@ -733,28 +772,27 @@ public class DiagnosticService {
                             logBin ? "PASS" : "FAIL",
                             vars.getOrDefault("log_bin", "OFF"),
                             logBin ? "已开启 Binlog" : "未开启 Binlog！MySQL 作为源库必须开启 log_bin。",
-                            logBin ? null
+                            logBin
+                                    ? null
                                     : "# 在 my.cnf [mysqld] 中添加并重启:\nserver-id = 1\nlog_bin = mysql-bin\nbinlog_format = ROW\nbinlog_row_image = FULL"));
 
             boolean rowFmt = "ROW".equalsIgnoreCase(vars.get("binlog_format"));
-            report.checks.add(
-                    new CheckItem(
-                            "binlog_format",
-                            "Binlog 格式 (binlog_format)",
-                            rowFmt ? "PASS" : "FAIL",
-                            vars.getOrDefault("binlog_format", "UNKNOWN"),
-                            rowFmt ? "ROW 模式，完整捕获行级变更" : "Flink CDC 要求 binlog_format 必须为 ROW！",
-                            rowFmt ? null : "SET GLOBAL binlog_format = 'ROW';"));
+            report.checks.add(new CheckItem(
+                    "binlog_format",
+                    "Binlog 格式 (binlog_format)",
+                    rowFmt ? "PASS" : "FAIL",
+                    vars.getOrDefault("binlog_format", "UNKNOWN"),
+                    rowFmt ? "ROW 模式，完整捕获行级变更" : "Flink CDC 要求 binlog_format 必须为 ROW！",
+                    rowFmt ? null : "SET GLOBAL binlog_format = 'ROW';"));
 
             boolean rowImg = "FULL".equalsIgnoreCase(vars.get("binlog_row_image"));
-            report.checks.add(
-                    new CheckItem(
-                            "binlog_row_image",
-                            "Binlog 行镜像 (binlog_row_image)",
-                            rowImg ? "PASS" : "WARN",
-                            vars.getOrDefault("binlog_row_image", "UNKNOWN"),
-                            rowImg ? "FULL 模式，包含完整前后镜像" : "建议设为 FULL 以保证 UPDATE/DELETE 包含全字段",
-                            rowImg ? null : "SET GLOBAL binlog_row_image = 'FULL';"));
+            report.checks.add(new CheckItem(
+                    "binlog_row_image",
+                    "Binlog 行镜像 (binlog_row_image)",
+                    rowImg ? "PASS" : "WARN",
+                    vars.getOrDefault("binlog_row_image", "UNKNOWN"),
+                    rowImg ? "FULL 模式，包含完整前后镜像" : "建议设为 FULL 以保证 UPDATE/DELETE 包含全字段",
+                    rowImg ? null : "SET GLOBAL binlog_row_image = 'FULL';"));
 
             // Check replication privileges
             boolean hasReplPriv = false;
@@ -768,16 +806,16 @@ public class DiagnosticService {
                 }
             } catch (SQLException ignored) {
             }
-            report.checks.add(
-                    new CheckItem(
-                            "replication_priv",
-                            "Binlog 复制权限 (REPLICATION SLAVE/CLIENT)",
-                            hasReplPriv ? "PASS" : "WARN",
-                            hasReplPriv ? "GRANTED" : "CHECK_REQUIRED",
-                            hasReplPriv ? "当前账号具备 Binlog 读取权限" : "未显式匹配到 REPLICATION SLAVE/CLIENT 授权，如作源库请授权",
-                            hasReplPriv ? null
-                                    : "GRANT SELECT, RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '"
-                                            + username + "'@'%';\nFLUSH PRIVILEGES;"));
+            report.checks.add(new CheckItem(
+                    "replication_priv",
+                    "Binlog 复制权限 (REPLICATION SLAVE/CLIENT)",
+                    hasReplPriv ? "PASS" : "WARN",
+                    hasReplPriv ? "GRANTED" : "CHECK_REQUIRED",
+                    hasReplPriv ? "当前账号具备 Binlog 读取权限" : "未显式匹配到 REPLICATION SLAVE/CLIENT 授权，如作源库请授权",
+                    hasReplPriv
+                            ? null
+                            : "GRANT SELECT, RELOAD, SHOW DATABASES, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '"
+                                    + username + "'@'%';\nFLUSH PRIVILEGES;"));
 
             finalizeReport(report, "MySQL Binlog 环境体检全部通过，可作为源库或目标库使用！", "MySQL 未开启完整 Binlog 参数（仅可作目标库，作源库前请先按提示修复）。");
         } catch (Exception e) {
@@ -790,49 +828,76 @@ public class DiagnosticService {
     // 3. PostgreSQL Logical Replication Diagnostics
     // -------------------------------------------------------------------------
 
-    public DiagnosticReport checkPostgres(
-            String host, int port, String dbName, String username, String password) {
-        return checkPgCompatible("postgres", "PostgreSQL", host, port,
-                dbName == null || dbName.isBlank() ? "postgres" : dbName, username, password);
+    public DiagnosticReport checkPostgres(String host, int port, String dbName, String username, String password) {
+        return checkPgCompatible(
+                "postgres",
+                "PostgreSQL",
+                host,
+                port,
+                dbName == null || dbName.isBlank() ? "postgres" : dbName,
+                username,
+                password);
     }
 
     // -------------------------------------------------------------------------
     // 4. KingbaseES (人大金仓) Logical Replication Diagnostics
     // -------------------------------------------------------------------------
 
-    public DiagnosticReport checkKingbase(
-            String host, int port, String dbName, String username, String password) {
-        return checkPgCompatible("kingbase", "人大金仓 KingbaseES", host, port,
-                dbName == null || dbName.isBlank() ? "test" : dbName, username, password);
+    public DiagnosticReport checkKingbase(String host, int port, String dbName, String username, String password) {
+        return checkPgCompatible(
+                "kingbase",
+                "人大金仓 KingbaseES",
+                host,
+                port,
+                dbName == null || dbName.isBlank() ? "test" : dbName,
+                username,
+                password);
     }
 
     private DiagnosticReport checkPgCompatible(
             String type, String displayName, String host, int port, String dbName, String username, String password) {
-        return checkPgCompatible(type,displayName,host,port,dbName,username,password,"Asia/Shanghai",null);
+        return checkPgCompatible(type, displayName, host, port, dbName, username, password, "Asia/Shanghai", null);
     }
-    private DiagnosticReport checkPgCompatible(String type,String displayName,String host,int port,String dbName,String username,String password,String zone,String configuredUrl){
+
+    private DiagnosticReport checkPgCompatible(
+            String type,
+            String displayName,
+            String host,
+            int port,
+            String dbName,
+            String username,
+            String password,
+            String zone,
+            String configuredUrl) {
         DiagnosticReport report = new DiagnosticReport();
         report.type = type;
-        String jdbcUrl = configuredUrl != null ? configuredUrl : "kingbase".equals(type)
-                ? String.format("jdbc:kingbase8://%s:%d/%s", host, port, dbName)
-                : String.format("jdbc:postgresql://%s:%d/%s", host, port, dbName);
+        String jdbcUrl = configuredUrl != null
+                ? configuredUrl
+                : "kingbase".equals(type)
+                        ? String.format("jdbc:kingbase8://%s:%d/%s", host, port, dbName)
+                        : String.format("jdbc:postgresql://%s:%d/%s", host, port, dbName);
 
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
                 Statement st = conn.createStatement()) {
             report.ok = true;
             try (ResultSet rs = st.executeQuery("SELECT version()")) {
-                if (rs.next())
-                    report.version = rs.getString(1);
+                if (rs.next()) report.version = rs.getString(1);
             }
-            report.checks.add(new CheckItem("connectivity", displayName + " JDBC 连通性与版本", "PASS", report.version,
-                    "成功连接 " + displayName, null));
+            report.checks.add(new CheckItem(
+                    "connectivity", displayName + " JDBC 连通性与版本", "PASS", report.version, "成功连接 " + displayName, null));
 
-            try{
-                String actual=querySingleString(st,"SHOW TimeZone");
-                report.checks.add(new CheckItem("server_time_zone",displayName+" 会话时区","PASS",
-                        actual,"CDC 配置="+zone+"；数据库会话时区为参考信息，需按时间字段语义核对",null));
-            }catch(SQLException e){
-                report.checks.add(new CheckItem("server_time_zone",displayName+" 会话时区","WARN","UNKNOWN","无法读取会话时区",null));
+            try {
+                String actual = querySingleString(st, "SHOW TimeZone");
+                report.checks.add(new CheckItem(
+                        "server_time_zone",
+                        displayName + " 会话时区",
+                        "PASS",
+                        actual,
+                        "CDC 配置=" + zone + "；数据库会话时区为参考信息，需按时间字段语义核对",
+                        null));
+            } catch (SQLException e) {
+                report.checks.add(
+                        new CheckItem("server_time_zone", displayName + " 会话时区", "WARN", "UNKNOWN", "无法读取会话时区", null));
             }
             String walLevel = querySingleString(st, "SHOW wal_level");
             boolean walOk = "logical".equalsIgnoreCase(walLevel);
@@ -850,50 +915,49 @@ public class DiagnosticService {
             int maxSlots = parseIntSafe(querySingleString(st, "SHOW max_replication_slots"), 0);
             int maxSenders = parseIntSafe(querySingleString(st, "SHOW max_wal_senders"), 0);
             boolean slotOk = maxSlots >= 2 && maxSenders >= 2;
-            report.checks.add(
-                    new CheckItem(
-                            "replication_slots",
-                            "复制槽与发送进程配额 (max_replication_slots / max_wal_senders)",
-                            slotOk ? "PASS" : "FAIL",
-                            String.format("slots=%d, senders=%d", maxSlots, maxSenders),
-                            slotOk ? "复制槽与发送进程配额充足" : "配额不足，建议均设置为 >= 10",
-                            slotOk ? null
-                                    : "ALTER SYSTEM SET max_replication_slots = 10;\nALTER SYSTEM SET max_wal_senders = 10;"));
+            report.checks.add(new CheckItem(
+                    "replication_slots",
+                    "复制槽与发送进程配额 (max_replication_slots / max_wal_senders)",
+                    slotOk ? "PASS" : "FAIL",
+                    String.format("slots=%d, senders=%d", maxSlots, maxSenders),
+                    slotOk ? "复制槽与发送进程配额充足" : "配额不足，建议均设置为 >= 10",
+                    slotOk
+                            ? null
+                            : "ALTER SYSTEM SET max_replication_slots = 10;\nALTER SYSTEM SET max_wal_senders = 10;"));
 
             // Check REPLICATION / SUPERUSER role privilege
             boolean hasRepl = false;
-            try (ResultSet rs = st.executeQuery(
-                    "SELECT rolsuper, rolreplication FROM pg_roles WHERE rolname = current_user")) {
+            try (ResultSet rs =
+                    st.executeQuery("SELECT rolsuper, rolreplication FROM pg_roles WHERE rolname = current_user")) {
                 if (rs.next()) {
                     hasRepl = rs.getBoolean(1) || rs.getBoolean(2);
                 }
             } catch (SQLException ignored) {
                 try (ResultSet rs = st.executeQuery(
                         "SELECT rolsuper, rolreplication FROM sys_roles WHERE rolname = current_user")) {
-                    if (rs.next())
-                        hasRepl = rs.getBoolean(1) || rs.getBoolean(2);
+                    if (rs.next()) hasRepl = rs.getBoolean(1) || rs.getBoolean(2);
                 } catch (SQLException ignored2) {
                 }
             }
-            report.checks.add(
-                    new CheckItem(
-                            "replication_role",
-                            "账号逻辑复制权限 (REPLICATION / SUPERUSER)",
-                            hasRepl ? "PASS" : "FAIL",
-                            hasRepl ? "GRANTED" : "MISSING",
-                            hasRepl ? "当前用户具备逻辑复制权限" : "当前用户缺少 REPLICATION 权限，无法创建/读取逻辑复制槽",
-                            hasRepl ? null : "ALTER USER \"" + username + "\" WITH REPLICATION;"));
+            report.checks.add(new CheckItem(
+                    "replication_role",
+                    "账号逻辑复制权限 (REPLICATION / SUPERUSER)",
+                    hasRepl ? "PASS" : "FAIL",
+                    hasRepl ? "GRANTED" : "MISSING",
+                    hasRepl ? "当前用户具备逻辑复制权限" : "当前用户缺少 REPLICATION 权限，无法创建/读取逻辑复制槽",
+                    hasRepl ? null : "ALTER USER \"" + username + "\" WITH REPLICATION;"));
 
-            report.checks.add(
-                    new CheckItem(
-                            "replica_identity",
-                            "表级 REPLICA IDENTITY 提示",
-                            "PASS",
-                            "FULL (推荐)",
-                            "对需要同步 UPDATE/DELETE 完整前镜像的源表，建议执行 ALTER TABLE <table> REPLICA IDENTITY FULL",
-                            null));
+            report.checks.add(new CheckItem(
+                    "replica_identity",
+                    "表级 REPLICA IDENTITY 提示",
+                    "PASS",
+                    "FULL (推荐)",
+                    "对需要同步 UPDATE/DELETE 完整前镜像的源表，建议执行 ALTER TABLE <table> REPLICA IDENTITY FULL",
+                    null));
 
-            finalizeReport(report, displayName + " 逻辑复制环境体检全部通过，可作为源库或目标库使用！",
+            finalizeReport(
+                    report,
+                    displayName + " 逻辑复制环境体检全部通过，可作为源库或目标库使用！",
                     displayName + " 存在未开启的逻辑复制参数（仅可作目标库，作源库前请先修复）。");
         } catch (Exception e) {
             failConnectivity(report, jdbcUrl, "连接 " + displayName + " 失败: " + e.getMessage());
@@ -905,8 +969,7 @@ public class DiagnosticService {
     // 5. SQL Server CDC Diagnostics
     // -------------------------------------------------------------------------
 
-    public DiagnosticReport checkSqlServer(
-            String host, int port, String dbName, String username, String password) {
+    public DiagnosticReport checkSqlServer(String host, int port, String dbName, String username, String password) {
         PlatformModels.DataSourceConfig tmp = new PlatformModels.DataSourceConfig();
         tmp.type = "sqlserver";
         tmp.host = host;
@@ -915,8 +978,8 @@ public class DiagnosticService {
         return checkSqlServer(host, port, dbName, username, password, buildJdbcUrl(tmp));
     }
 
-    private DiagnosticReport checkSqlServer(String host, int port, String dbName, String username, String password,
-                                            String jdbcUrl) {
+    private DiagnosticReport checkSqlServer(
+            String host, int port, String dbName, String username, String password, String jdbcUrl) {
         DiagnosticReport report = new DiagnosticReport();
         report.type = "sqlserver";
 
@@ -924,34 +987,31 @@ public class DiagnosticService {
                 Statement st = conn.createStatement()) {
             report.ok = true;
             try (ResultSet rs = st.executeQuery("SELECT @@VERSION")) {
-                if (rs.next())
-                    report.version = rs.getString(1).split("\\r?\\n")[0];
+                if (rs.next()) report.version = rs.getString(1).split("\\r?\\n")[0];
             }
-            report.checks.add(new CheckItem("connectivity", "SQL Server JDBC 连通性与版本", "PASS", report.version,
-                    "成功连接 SQL Server", null));
+            report.checks.add(new CheckItem(
+                    "connectivity", "SQL Server JDBC 连通性与版本", "PASS", report.version, "成功连接 SQL Server", null));
 
             boolean dbCdc = false;
             String curDb = dbName;
-            try (ResultSet rs = st
-                    .executeQuery("SELECT name, is_cdc_enabled FROM sys.databases WHERE database_id = DB_ID()")) {
+            try (ResultSet rs =
+                    st.executeQuery("SELECT name, is_cdc_enabled FROM sys.databases WHERE database_id = DB_ID()")) {
                 if (rs.next()) {
                     curDb = rs.getString(1);
                     dbCdc = rs.getInt(2) == 1;
                 }
             }
-            report.checks.add(
-                    new CheckItem(
-                            "db_cdc_enabled",
-                            "数据库级 CDC 开关 (sys.databases.is_cdc_enabled)",
-                            dbCdc ? "PASS" : "FAIL",
-                            curDb + " => " + (dbCdc ? "ENABLED (1)" : "DISABLED (0)"),
-                            dbCdc ? "当前数据库已开启 CDC" : "当前数据库未开启 CDC！SQL Server 源库必须先启用库级和表级 CDC。",
-                            dbCdc ? null : "USE [" + curDb + "];\nEXEC sys.sp_cdc_enable_db;"));
+            report.checks.add(new CheckItem(
+                    "db_cdc_enabled",
+                    "数据库级 CDC 开关 (sys.databases.is_cdc_enabled)",
+                    dbCdc ? "PASS" : "FAIL",
+                    curDb + " => " + (dbCdc ? "ENABLED (1)" : "DISABLED (0)"),
+                    dbCdc ? "当前数据库已开启 CDC" : "当前数据库未开启 CDC！SQL Server 源库必须先启用库级和表级 CDC。",
+                    dbCdc ? null : "USE [" + curDb + "];\nEXEC sys.sp_cdc_enable_db;"));
 
             int trackedTables = 0;
             try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM sys.tables WHERE is_tracked_by_cdc = 1")) {
-                if (rs.next())
-                    trackedTables = rs.getInt(1);
+                if (rs.next()) trackedTables = rs.getInt(1);
             }
             report.checks.add(
                     new CheckItem(
@@ -973,22 +1033,25 @@ public class DiagnosticService {
                     "SELECT status_desc FROM sys.dm_server_services WHERE servicename LIKE 'SQL Server Agent%'")) {
                 if (rs.next()) {
                     agentStatus = rs.getString(1);
-                    agentRunning = agentStatus != null && agentStatus.toLowerCase(Locale.ROOT).contains("running");
+                    agentRunning = agentStatus != null
+                            && agentStatus.toLowerCase(Locale.ROOT).contains("running");
                 }
             } catch (SQLException ignored) {
                 agentStatus = "NO_VIEW_SERVER_STATE_PRIV";
             }
-            report.checks.add(
-                    new CheckItem(
-                            "sql_agent",
-                            "SQL Server Agent 捕获服务状态",
-                            agentRunning ? "PASS" : "WARN",
-                            agentStatus,
-                            agentRunning ? "SQL Server Agent 运行正常，可实时捕获事务日志"
-                                    : "请确认 SQL Server Agent 服务已启动（Linux 需开启 mssql-conf set sqlagent.enabled true）",
-                            null));
+            report.checks.add(new CheckItem(
+                    "sql_agent",
+                    "SQL Server Agent 捕获服务状态",
+                    agentRunning ? "PASS" : "WARN",
+                    agentStatus,
+                    agentRunning
+                            ? "SQL Server Agent 运行正常，可实时捕获事务日志"
+                            : "请确认 SQL Server Agent 服务已启动（Linux 需开启 mssql-conf set sqlagent.enabled true）",
+                    null));
 
-            finalizeReport(report, "SQL Server CDC 环境体检通过，可作为源库或目标库使用！",
+            finalizeReport(
+                    report,
+                    "SQL Server CDC 环境体检通过，可作为源库或目标库使用！",
                     "SQL Server 未启用库级 CDC（仅可作目标库，作源库前请启用 sp_cdc_enable_db）。");
         } catch (Exception e) {
             failConnectivity(report, jdbcUrl, "连接 SQL Server 失败: " + e.getMessage());
@@ -1002,13 +1065,19 @@ public class DiagnosticService {
 
     public DiagnosticReport checkStarRocks(
             String host, int queryPort, String loadUrl, String username, String password) {
-        return checkStarRocks(host, queryPort, loadUrl, username, password, String.format(
-                "jdbc:mysql://%s:%d/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai",
-                host, queryPort));
+        return checkStarRocks(
+                host,
+                queryPort,
+                loadUrl,
+                username,
+                password,
+                String.format(
+                        "jdbc:mysql://%s:%d/?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai",
+                        host, queryPort));
     }
 
-    private DiagnosticReport checkStarRocks(String host, int queryPort, String loadUrl, String username,
-                                            String password, String jdbcUrl) {
+    private DiagnosticReport checkStarRocks(
+            String host, int queryPort, String loadUrl, String username, String password, String jdbcUrl) {
         DiagnosticReport report = new DiagnosticReport();
         report.type = "starrocks";
 
@@ -1016,11 +1085,15 @@ public class DiagnosticService {
                 Statement st = conn.createStatement()) {
             report.ok = true;
             try (ResultSet rs = st.executeQuery("SELECT current_version()")) {
-                if (rs.next())
-                    report.version = rs.getString(1);
+                if (rs.next()) report.version = rs.getString(1);
             }
-            report.checks.add(new CheckItem("connectivity", "StarRocks MySQL 协议连通性", "PASS",
-                    "StarRocks " + report.version, "成功连接 StarRocks FE (" + host + ":" + queryPort + ")", null));
+            report.checks.add(new CheckItem(
+                    "connectivity",
+                    "StarRocks MySQL 协议连通性",
+                    "PASS",
+                    "StarRocks " + report.version,
+                    "成功连接 StarRocks FE (" + host + ":" + queryPort + ")",
+                    null));
 
             int aliveBes = 0;
             List<String> beHosts = new ArrayList<>();
@@ -1029,25 +1102,22 @@ public class DiagnosticService {
                     String ip = rs.getString("IP");
                     String httpPort = rs.getString("HttpPort");
                     String alive = rs.getString("Alive");
-                    if ("true".equalsIgnoreCase(alive))
-                        aliveBes++;
+                    if ("true".equalsIgnoreCase(alive)) aliveBes++;
                     beHosts.add(ip + ":" + httpPort + " (Alive=" + alive + ")");
                 }
             }
             int recommendedReplica = Math.min(Math.max(aliveBes, 1), 3);
             report.extra.put("aliveBackends", aliveBes);
             report.extra.put("recommendedReplicationNum", recommendedReplica);
-            report.checks.add(
-                    new CheckItem(
-                            "backends",
-                            "BE 节点状态与副本数建议",
-                            aliveBes > 0 ? "PASS" : "FAIL",
-                            String.join(", ", beHosts),
-                            aliveBes > 0
-                                    ? String.format("共有 %d 个存活 BE 节点，建议表副本数 replication_num=%d", aliveBes,
-                                            recommendedReplica)
-                                    : "未发现存活的 StarRocks BE 节点！",
-                            null));
+            report.checks.add(new CheckItem(
+                    "backends",
+                    "BE 节点状态与副本数建议",
+                    aliveBes > 0 ? "PASS" : "FAIL",
+                    String.join(", ", beHosts),
+                    aliveBes > 0
+                            ? String.format("共有 %d 个存活 BE 节点，建议表副本数 replication_num=%d", aliveBes, recommendedReplica)
+                            : "未发现存活的 StarRocks BE 节点！",
+                    null));
 
             List<String> dbs = new ArrayList<>();
             try (ResultSet rs = st.executeQuery("SHOW DATABASES")) {
@@ -1087,45 +1157,41 @@ public class DiagnosticService {
                 int code = resp.statusCode();
                 String location = resp.headers().firstValue("Location").orElse(null);
 
-                if (code == 307 && location != null
+                if (code == 307
+                        && location != null
                         && (location.contains("127.0.0.1") || location.contains("localhost"))) {
-                    report.checks.add(
-                            new CheckItem(
-                                    "stream_load",
-                                    "Stream Load HTTP 端口检测",
-                                    "WARN",
-                                    normalizedLoadUrl + " -> 307 " + location,
-                                    "检测到 FE HTTP 端口重定向到了 127.0.0.1！跨机器写入会失败。请将 load-url 改为 BE 直连地址（如 " + host
-                                            + ":8040）。",
-                                    null));
+                    report.checks.add(new CheckItem(
+                            "stream_load",
+                            "Stream Load HTTP 端口检测",
+                            "WARN",
+                            normalizedLoadUrl + " -> 307 " + location,
+                            "检测到 FE HTTP 端口重定向到了 127.0.0.1！跨机器写入会失败。请将 load-url 改为 BE 直连地址（如 " + host + ":8040）。",
+                            null));
                 } else if (code == 200 || code == 307) {
-                    report.checks.add(
-                            new CheckItem(
-                                    "stream_load",
-                                    "Stream Load HTTP 端口检测",
-                                    "PASS",
-                                    normalizedLoadUrl + " (HTTP " + code + ")",
-                                    "Stream Load 接口响应正常，可直接承载 Flink CDC 实时写入",
-                                    null));
+                    report.checks.add(new CheckItem(
+                            "stream_load",
+                            "Stream Load HTTP 端口检测",
+                            "PASS",
+                            normalizedLoadUrl + " (HTTP " + code + ")",
+                            "Stream Load 接口响应正常，可直接承载 Flink CDC 实时写入",
+                            null));
                 } else {
-                    report.checks.add(
-                            new CheckItem(
-                                    "stream_load",
-                                    "Stream Load HTTP 端口检测",
-                                    "WARN",
-                                    normalizedLoadUrl + " (HTTP " + code + ")",
-                                    "HTTP 返回状态码 " + code,
-                                    null));
+                    report.checks.add(new CheckItem(
+                            "stream_load",
+                            "Stream Load HTTP 端口检测",
+                            "WARN",
+                            normalizedLoadUrl + " (HTTP " + code + ")",
+                            "HTTP 返回状态码 " + code,
+                            null));
                 }
             } catch (Exception httpEx) {
-                report.checks.add(
-                        new CheckItem(
-                                "stream_load",
-                                "Stream Load HTTP 端口检测",
-                                "FAIL",
-                                normalizedLoadUrl,
-                                "无法访问 Stream Load 接口: " + httpEx.getMessage(),
-                                null));
+                report.checks.add(new CheckItem(
+                        "stream_load",
+                        "Stream Load HTTP 端口检测",
+                        "FAIL",
+                        normalizedLoadUrl,
+                        "无法访问 Stream Load 接口: " + httpEx.getMessage(),
+                        null));
             }
 
             finalizeReport(report, "StarRocks 目标库连接与 Stream Load 检查通过！", "StarRocks 目标库存在异常项，请检查详情。");
@@ -1149,9 +1215,10 @@ public class DiagnosticService {
                     for (var collection : db.listCollections()) {
                         String name = collection.getString("name");
                         if ("collection".equals(collection.getString("type"))
-                                && name != null && name.matches("[A-Za-z0-9_-]+")) {
-                            collections.add(buildTableItem(db.getName(), name, db.getName() + "." + name,
-                                    2, -1, List.of("_id")));
+                                && name != null
+                                && name.matches("[A-Za-z0-9_-]+")) {
+                            collections.add(buildTableItem(
+                                    db.getName(), name, db.getName() + "." + name, 2, -1, List.of("_id")));
                         }
                     }
                     return collections;
@@ -1193,8 +1260,11 @@ public class DiagnosticService {
                     + "AND k.TABNAME = c.TABNAME WHERE c.TYPE = 'P' AND k.TABSCHEMA "
                     + String.format(userSchemas, "k.TABSCHEMA") + " ORDER BY k.TABSCHEMA, k.TABNAME, k.COLSEQ")) {
                 while (rs.next()) {
-                    pkMap.computeIfAbsent(rs.getString(1).trim() + "." + rs.getString(2).trim(),
-                            k -> new ArrayList<>()).add(rs.getString(3).trim());
+                    pkMap.computeIfAbsent(
+                                    rs.getString(1).trim() + "."
+                                            + rs.getString(2).trim(),
+                                    k -> new ArrayList<>())
+                            .add(rs.getString(3).trim());
                 }
             }
             try (ResultSet rs = st.executeQuery("SELECT TABSCHEMA, TABNAME, COLCOUNT, CARD FROM SYSCAT.TABLES "
@@ -1204,21 +1274,21 @@ public class DiagnosticService {
                     String schema = rs.getString(1).trim();
                     String table = rs.getString(2).trim();
                     String full = schema + "." + table;
-                    tables.add(buildTableItem(schema, table, full, rs.getInt(3), rs.getLong(4),
-                            pkMap.getOrDefault(full, List.of())));
+                    tables.add(buildTableItem(
+                            schema, table, full, rs.getInt(3), rs.getLong(4), pkMap.getOrDefault(full, List.of())));
                 }
             }
         }
         return tables;
     }
 
-    public List<Map<String, Object>> listDamengTables(
-            String host, int port, String username, String password) throws SQLException {
+    public List<Map<String, Object>> listDamengTables(String host, int port, String username, String password)
+            throws SQLException {
         return listOracleStyleTables(String.format("jdbc:dm://%s:%d", host, port), username, password);
     }
 
-    private List<Map<String, Object>> listOracleStyleTables(
-            String jdbcUrl, String username, String password) throws SQLException {
+    private List<Map<String, Object>> listOracleStyleTables(String jdbcUrl, String username, String password)
+            throws SQLException {
         List<Map<String, Object>> tables = new ArrayList<>();
         try (Connection conn = DriverManager.getConnection(jdbcUrl, username, password);
                 Statement st = conn.createStatement()) {
@@ -1235,11 +1305,9 @@ public class DiagnosticService {
                 }
             }
             Map<String, Integer> colMap = new LinkedHashMap<>();
-            try (ResultSet rs = st.executeQuery(
-                    "SELECT OWNER, TABLE_NAME, COUNT(*) FROM ALL_TAB_COLUMNS "
-                            + "WHERE OWNER NOT IN ('SYS','SYSAUDITOR','SYSSSO','CTISYS') GROUP BY OWNER, TABLE_NAME")) {
-                while (rs.next())
-                    colMap.put(rs.getString(1) + "." + rs.getString(2), rs.getInt(3));
+            try (ResultSet rs = st.executeQuery("SELECT OWNER, TABLE_NAME, COUNT(*) FROM ALL_TAB_COLUMNS "
+                    + "WHERE OWNER NOT IN ('SYS','SYSAUDITOR','SYSSSO','CTISYS') GROUP BY OWNER, TABLE_NAME")) {
+                while (rs.next()) colMap.put(rs.getString(1) + "." + rs.getString(2), rs.getInt(3));
             }
             // 改用系统统计视图 ALL_TABLES.NUM_ROWS 估算行数，严禁在 100+ 百万级大表上逐表执行 SELECT COUNT(*) 导致超时卡死
             try (ResultSet rs = st.executeQuery(
@@ -1251,8 +1319,8 @@ public class DiagnosticService {
                     String full = owner + "." + tbl;
                     Object numRowsObj = rs.getObject(3);
                     long cnt = numRowsObj == null ? -1L : ((Number) numRowsObj).longValue();
-                    tables.add(buildTableItem(owner, tbl, full, colMap.getOrDefault(full, 0), cnt,
-                            pkMap.getOrDefault(full, List.of())));
+                    tables.add(buildTableItem(
+                            owner, tbl, full, colMap.getOrDefault(full, 0), cnt, pkMap.getOrDefault(full, List.of())));
                 }
             }
         }
@@ -1302,7 +1370,12 @@ public class DiagnosticService {
                         String full = db + "." + tbl;
                         long rows = rs.getLong(3);
                         if (rs.wasNull()) rows = -1;
-                        tables.add(buildTableItem(db, tbl, full, colMap.getOrDefault(full, 0), rows,
+                        tables.add(buildTableItem(
+                                db,
+                                tbl,
+                                full,
+                                colMap.getOrDefault(full, 0),
+                                rows,
                                 pkMap.getOrDefault(full, List.of())));
                     }
                 }
@@ -1338,12 +1411,11 @@ public class DiagnosticService {
                 }
             }
             Map<String, Integer> colMap = new LinkedHashMap<>();
-            try (ResultSet rs = st.executeQuery(
-                    "SELECT table_schema, table_name, COUNT(*) FROM information_schema.columns "
+            try (ResultSet rs =
+                    st.executeQuery("SELECT table_schema, table_name, COUNT(*) FROM information_schema.columns "
                             + "WHERE table_schema NOT IN ('pg_catalog','information_schema','sys','sysmac','sysaudit','anon') "
                             + "GROUP BY table_schema, table_name")) {
-                while (rs.next())
-                    colMap.put(rs.getString(1) + "." + rs.getString(2), rs.getInt(3));
+                while (rs.next()) colMap.put(rs.getString(1) + "." + rs.getString(2), rs.getInt(3));
             }
             // 读取系统统计视图估算行数，避免大表拉取超时
             Map<String, Long> estRows = new LinkedHashMap<>();
@@ -1356,11 +1428,10 @@ public class DiagnosticService {
                 }
             } catch (SQLException ignored) {
             }
-            try (ResultSet rs = st.executeQuery(
-                    "SELECT table_schema, table_name FROM information_schema.tables "
-                            + "WHERE table_type = 'BASE TABLE' "
-                            + "  AND table_schema NOT IN ('pg_catalog','information_schema','sys','sysmac','sysaudit','anon') "
-                            + "ORDER BY table_schema, table_name")) {
+            try (ResultSet rs = st.executeQuery("SELECT table_schema, table_name FROM information_schema.tables "
+                    + "WHERE table_type = 'BASE TABLE' "
+                    + "  AND table_schema NOT IN ('pg_catalog','information_schema','sys','sysmac','sysaudit','anon') "
+                    + "ORDER BY table_schema, table_name")) {
                 while (rs.next()) {
                     String schema = rs.getString(1);
                     String tbl = rs.getString(2);
@@ -1368,8 +1439,8 @@ public class DiagnosticService {
                     // Official Flink CDC postgres connector expects db.schema.table; kingbase expects schema.table
                     String full = includeDbPrefix ? (dbName + "." + schema + "." + tbl) : key;
                     long cnt = estRows.getOrDefault(key, -1L);
-                    tables.add(buildTableItem(schema, tbl, full, colMap.getOrDefault(key, 0), cnt,
-                            pkMap.getOrDefault(key, List.of())));
+                    tables.add(buildTableItem(
+                            schema, tbl, full, colMap.getOrDefault(key, 0), cnt, pkMap.getOrDefault(key, List.of())));
                 }
             }
         }
@@ -1398,8 +1469,7 @@ public class DiagnosticService {
             Map<String, Integer> colMap = new LinkedHashMap<>();
             try (ResultSet rs = st.executeQuery(
                     "SELECT TABLE_SCHEMA, TABLE_NAME, COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS GROUP BY TABLE_SCHEMA, TABLE_NAME")) {
-                while (rs.next())
-                    colMap.put(rs.getString(1) + "." + rs.getString(2), rs.getInt(3));
+                while (rs.next()) colMap.put(rs.getString(1) + "." + rs.getString(2), rs.getInt(3));
             }
             String tblSql = "SELECT s.name, t.name, t.is_tracked_by_cdc, "
                     + "  ISNULL((SELECT SUM(p.row_count) FROM sys.dm_db_partition_stats p WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)), -1) AS est_rows "
@@ -1414,8 +1484,8 @@ public class DiagnosticService {
                     long cnt = rs.getLong(4);
                     String key = schema + "." + tbl;
                     String full = curDb + "." + schema + "." + tbl;
-                    Map<String, Object> item = buildTableItem(schema, tbl, full, colMap.getOrDefault(key, 0), cnt,
-                            pkMap.getOrDefault(key, List.of()));
+                    Map<String, Object> item = buildTableItem(
+                            schema, tbl, full, colMap.getOrDefault(key, 0), cnt, pkMap.getOrDefault(key, List.of()));
                     item.put("cdcEnabled", cdcEnabled);
                     tables.add(item);
                 }
@@ -1440,12 +1510,13 @@ public class DiagnosticService {
 
     static void requireTargetNamespaces(Connection conn, String type, java.util.Set<String> namespaces)
             throws SQLException {
-        String sql = switch (type) {
-            case "starrocks", "mysql", "mariadb", "tidb", "oceanbase", "doris" -> "SHOW DATABASES";
-            case "dameng" -> "SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$ = 'SCH'";
-            case "sqlserver" -> "SELECT name FROM sys.schemas";
-            default -> "SELECT schema_name FROM information_schema.schemata";
-        };
+        String sql =
+                switch (type) {
+                    case "starrocks", "mysql", "mariadb", "tidb", "oceanbase", "doris" -> "SHOW DATABASES";
+                    case "dameng" -> "SELECT NAME FROM SYS.SYSOBJECTS WHERE TYPE$ = 'SCH'";
+                    case "sqlserver" -> "SELECT name FROM sys.schemas";
+                    default -> "SELECT schema_name FROM information_schema.schemata";
+                };
         var missing = new java.util.TreeSet<>(namespaces);
         try (Statement statement = conn.createStatement()) {
             statement.setQueryTimeout(30);
@@ -1456,8 +1527,7 @@ public class DiagnosticService {
             }
         }
         if (!missing.isEmpty()) {
-            throw new IllegalStateException("目标库或 Schema 不存在或不可见，请管理员先创建并授权: "
-                    + String.join(", ", missing));
+            throw new IllegalStateException("目标库或 Schema 不存在或不可见，请管理员先创建并授权: " + String.join(", ", missing));
         }
     }
 
@@ -1471,11 +1541,15 @@ public class DiagnosticService {
         }
         if (ConnectorTypes.NON_JDBC_SINKS.contains(type)) {
             validateDataSourceConfig(ds);
-            return Map.of("databases", List.of("maxcompute".equals(type) ? "default" : "ods"),
-                    "recommendedReplicationNum", 1);
+            return Map.of(
+                    "databases",
+                    List.of("maxcompute".equals(type) ? "default" : "ods"),
+                    "recommendedReplicationNum",
+                    1);
         }
         if ("starrocks".equals(type)) {
-            DiagnosticReport r = checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password, buildJdbcUrl(ds));
+            DiagnosticReport r =
+                    checkStarRocks(ds.host, ds.port, ds.loadUrl, ds.username, ds.password, buildJdbcUrl(ds));
             @SuppressWarnings("unchecked")
             List<String> dbs = (List<String>) r.extra.getOrDefault("databases", List.of());
             list.addAll(dbs);
@@ -1484,14 +1558,18 @@ public class DiagnosticService {
             try (Connection conn = DriverManager.getConnection(buildJdbcUrl(ds), ds.username, ds.password);
                     Statement st = conn.createStatement()) {
                 String sql;
-                if (java.util.Set.of("mysql", "mariadb", "tidb", "oceanbase", "doris").contains(type)) {
+                if (java.util.Set.of("mysql", "mariadb", "tidb", "oceanbase", "doris")
+                        .contains(type)) {
                     sql = "SHOW DATABASES";
                 } else if ("dameng".equals(type)) {
-                    sql = "SELECT DISTINCT NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' AND NAME NOT IN ('SYS','SYSAUDITOR','SYSSSO','CTISYS') ORDER BY NAME";
+                    sql =
+                            "SELECT DISTINCT NAME FROM SYS.SYSOBJECTS WHERE TYPE$='SCH' AND NAME NOT IN ('SYS','SYSAUDITOR','SYSSSO','CTISYS') ORDER BY NAME";
                 } else if ("sqlserver".equals(type)) {
-                    sql = "SELECT name FROM sys.schemas WHERE name NOT IN ('sys','INFORMATION_SCHEMA','guest','cdc') AND name NOT LIKE 'db_%' ORDER BY name";
+                    sql =
+                            "SELECT name FROM sys.schemas WHERE name NOT IN ('sys','INFORMATION_SCHEMA','guest','cdc') AND name NOT LIKE 'db_%' ORDER BY name";
                 } else {
-                    sql = "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('pg_catalog','information_schema','sys','sysmac','sysaudit','anon') AND schema_name NOT LIKE 'pg_%' ORDER BY schema_name";
+                    sql =
+                            "SELECT schema_name FROM information_schema.schemata WHERE schema_name NOT IN ('pg_catalog','information_schema','sys','sysmac','sysaudit','anon') AND schema_name NOT LIKE 'pg_%' ORDER BY schema_name";
                 }
                 try (ResultSet rs = st.executeQuery(sql)) {
                     while (rs.next()) {
@@ -1539,8 +1617,7 @@ public class DiagnosticService {
     }
 
     private static void createMySqlProtocolDatabase(
-            String host, int queryPort, String username, String password, String dbName)
-            throws SQLException {
+            String host, int queryPort, String username, String password, String dbName) throws SQLException {
         String ddl = createDatabaseSql(dbName);
         String jdbcUrl = String.format(
                 "jdbc:mysql://%s:%d/?useSSL=false&allowPublicKeyRetrieval=true&allowLoadLocalInfile=false"
@@ -1566,9 +1643,12 @@ public class DiagnosticService {
                 .contains(type);
         var names = new java.util.TreeSet<String>();
         try (Connection conn = DriverManager.getConnection(buildJdbcUrl(ds), ds.username, ds.password);
-             ResultSet tables = conn.getMetaData().getTables(
-                     catalogNamespace ? namespace : conn.getCatalog(), catalogNamespace ? null : namespace,
-                     "%", new String[]{"TABLE", "BASE TABLE"})) {
+                ResultSet tables = conn.getMetaData()
+                        .getTables(
+                                catalogNamespace ? namespace : conn.getCatalog(),
+                                catalogNamespace ? null : namespace,
+                                "%",
+                                new String[] {"TABLE", "BASE TABLE"})) {
             while (tables.next()) {
                 String owner = tables.getString(catalogNamespace ? "TABLE_CAT" : "TABLE_SCHEM");
                 String table = tables.getString("TABLE_NAME");
@@ -1580,16 +1660,20 @@ public class DiagnosticService {
         return List.copyOf(names);
     }
 
-    public Map<String, Object> previewTargetTable(
-            PlatformModels.DataSourceConfig ds, String namespace, String table) throws SQLException {
-        if (namespace == null || !namespace.matches("[A-Za-z0-9_]+")
-                || table == null || !table.matches("[A-Za-z0-9_]+")) {
+    public Map<String, Object> previewTargetTable(PlatformModels.DataSourceConfig ds, String namespace, String table)
+            throws SQLException {
+        if (namespace == null
+                || !namespace.matches("[A-Za-z0-9_]+")
+                || table == null
+                || !table.matches("[A-Za-z0-9_]+")) {
             throw new IllegalArgumentException("非法库/Schema 名或表名");
         }
         String type = ds.type == null ? "" : ds.type.trim().toLowerCase(Locale.ROOT);
         String qualified;
         String sampleSql;
-        if ("starrocks".equals(type) || java.util.Set.of("mysql", "mariadb", "tidb", "oceanbase", "doris").contains(type)) {
+        if ("starrocks".equals(type)
+                || java.util.Set.of("mysql", "mariadb", "tidb", "oceanbase", "doris")
+                        .contains(type)) {
             qualified = "`" + namespace + "`.`" + table + "`";
             sampleSql = "SELECT * FROM " + qualified + " LIMIT 20";
         } else if ("sqlserver".equals(type)) {
@@ -1607,8 +1691,7 @@ public class DiagnosticService {
         try (Connection conn = DriverManager.getConnection(buildJdbcUrl(ds), ds.username, ds.password);
                 Statement st = conn.createStatement()) {
             try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM " + qualified)) {
-                if (rs.next())
-                    result.put("rowCount", rs.getLong(1));
+                if (rs.next()) result.put("rowCount", rs.getLong(1));
             }
             List<String> columns = new ArrayList<>();
             List<List<Object>> rows = new ArrayList<>();
@@ -1652,8 +1735,7 @@ public class DiagnosticService {
     private static long safeCount(Connection conn, String sql) {
         try (Statement st = conn.createStatement();
                 ResultSet rs = st.executeQuery(sql)) {
-            if (rs.next())
-                return rs.getLong(1);
+            if (rs.next()) return rs.getLong(1);
         } catch (SQLException ignored) {
         }
         return -1L;

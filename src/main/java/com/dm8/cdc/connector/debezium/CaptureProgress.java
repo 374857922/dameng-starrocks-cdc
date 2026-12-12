@@ -1,23 +1,35 @@
 package com.dm8.cdc.connector.debezium;
 
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Live source-reader progress for the Web console's in-process Flink MiniCluster. */
 public final class CaptureProgress {
-    public enum Phase { CONNECTING, SNAPSHOTTING, SNAPSHOT_COMPLETE, STREAMING }
+    public enum Phase {
+        CONNECTING,
+        SNAPSHOTTING,
+        SNAPSHOT_COMPLETE,
+        STREAMING
+    }
 
     public record Status(Phase phase, Long lastCheckpointId) {}
-    public record Activity(long lastEventAt, Long completedCheckpointId, long completedCheckpointAt,
-                           int consecutiveAborts, long lastAbortAt) {}
+
+    public record Activity(
+            long lastEventAt,
+            Long completedCheckpointId,
+            long completedCheckpointAt,
+            int consecutiveAborts,
+            long lastAbortAt) {}
 
     private static final ConcurrentHashMap<String, CaptureProgress> ACTIVE = new ConcurrentHashMap<>();
     private final String jobId;
     private final Map<String, Long> eventsByTable = new TreeMap<>();
     private final Map<String, TableActivity> tableActivity = new TreeMap<>();
     private static final Map<String, Map<String, TableActivity>> RECENT_TABLES = new java.util.LinkedHashMap<>();
+
     public record TableActivity(long lastEventAt, Phase lastEventPhase) {}
+
     public static Map<String, TableActivity> tablesForJob(String jobId) {
         var progress = jobId == null ? null : ACTIVE.get(jobId);
         if (progress == null) {
@@ -29,6 +41,7 @@ public final class CaptureProgress {
             return Map.copyOf(progress.tableActivity);
         }
     }
+
     private final long[] seconds = new long[60];
     private final long[] counts = new long[60];
     private long lastEventSecond = Long.MIN_VALUE;
@@ -119,7 +132,8 @@ public final class CaptureProgress {
         if (jobId == null || ACTIVE.get(jobId) != this) return;
         synchronized (RECENT_TABLES) {
             RECENT_TABLES.put(jobId, Map.copyOf(tableActivity));
-            if (RECENT_TABLES.size() > 64) RECENT_TABLES.remove(RECENT_TABLES.keySet().iterator().next());
+            if (RECENT_TABLES.size() > 64)
+                RECENT_TABLES.remove(RECENT_TABLES.keySet().iterator().next());
         }
         ACTIVE.remove(jobId, this);
     }

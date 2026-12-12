@@ -8,7 +8,13 @@ import java.util.Set;
 
 /** In-process signals from commit acknowledgements, not from the count received by a writer. */
 public final class JdbcSinkObservations {
-    public record Snapshot(long lastCommitAt, long oldestBufferedAt, long lastWriteFailureAt, int activeWriters,long committedEvents) {}
+    public record Snapshot(
+            long lastCommitAt,
+            long oldestBufferedAt,
+            long lastWriteFailureAt,
+            int activeWriters,
+            long committedEvents) {}
+
     private static final int MAX_FINISHED_JOBS = 128;
     private static final LinkedHashMap<String, Job> JOBS = new LinkedHashMap<>();
 
@@ -26,7 +32,8 @@ public final class JdbcSinkObservations {
         job.lastCommitAt = Math.max(job.lastCommitAt, writer.lastCommitAt());
         job.lastFailureAt = Math.max(job.lastFailureAt, writer.lastWriteFailureAt());
         mergeTableCommits(job.tableCommits, writer.tableCommits());
-        if(job.writers.remove(writer)) job.committedEvents+=writer.statistics().committedEvents();
+        if (job.writers.remove(writer))
+            job.committedEvents += writer.statistics().committedEvents();
         int finished = 0;
         for (Job value : JOBS.values()) if (value.writers.isEmpty()) finished++;
         var entries = JOBS.values().iterator();
@@ -41,15 +48,15 @@ public final class JdbcSinkObservations {
     public static synchronized Snapshot snapshot(String id) {
         Job job = JOBS.get(id);
         if (job == null) return null;
-        long commit = job.lastCommitAt, failure = job.lastFailureAt, pending = 0, events=job.committedEvents;
+        long commit = job.lastCommitAt, failure = job.lastFailureAt, pending = 0, events = job.committedEvents;
         for (var writer : job.writers) {
-            events+=writer.statistics().committedEvents();
+            events += writer.statistics().committedEvents();
             commit = Math.max(commit, writer.lastCommitAt());
             failure = Math.max(failure, writer.lastWriteFailureAt());
             long since = writer.oldestBufferedAt();
             if (since > 0 && (pending == 0 || since < pending)) pending = since;
         }
-        return new Snapshot(commit, pending, failure, job.writers.size(),events);
+        return new Snapshot(commit, pending, failure, job.writers.size(), events);
     }
 
     public static synchronized Map<String, Long> tableCommits(String id) {

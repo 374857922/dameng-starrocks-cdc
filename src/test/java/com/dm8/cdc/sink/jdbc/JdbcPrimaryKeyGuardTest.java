@@ -1,9 +1,10 @@
 package com.dm8.cdc.sink.jdbc;
 
-import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.*;
+
 import java.sql.SQLException;
 import java.util.Set;
-import static org.junit.jupiter.api.Assertions.*;
+import org.junit.jupiter.api.Test;
 
 class JdbcPrimaryKeyGuardTest {
     @Test

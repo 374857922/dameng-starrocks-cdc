@@ -1,5 +1,11 @@
 package com.dm8.cdc.flinksource;
 
+import static org.junit.jupiter.api.Assertions.*;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
 import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.DataChangeEvent;
 import org.apache.flink.cdc.common.event.Event;
@@ -13,20 +19,21 @@ import org.apache.flink.cdc.connectors.shaded.org.apache.kafka.connect.source.So
 import org.apache.flink.util.Collector;
 import org.junit.jupiter.api.Test;
 
-import java.math.BigDecimal;
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
-
-import static org.junit.jupiter.api.Assertions.*;
-
 class DebeziumPipelineDeserializerTest {
-    private static final Schema ROW = SchemaBuilder.struct().name("db2.DB2INST1.ORDERS.Value")
+    private static final Schema ROW = SchemaBuilder.struct()
+            .name("db2.DB2INST1.ORDERS.Value")
             .field("ID", Schema.INT64_SCHEMA)
             .field("NAME", Schema.OPTIONAL_STRING_SCHEMA)
-            .field("AMOUNT", Decimal.builder(2).parameter("connect.decimal.precision", "10").optional().build())
-            .optional().build();
-    private static final Schema KEY = SchemaBuilder.struct().field("ID", Schema.INT64_SCHEMA).build();
+            .field(
+                    "AMOUNT",
+                    Decimal.builder(2)
+                            .parameter("connect.decimal.precision", "10")
+                            .optional()
+                            .build())
+            .optional()
+            .build();
+    private static final Schema KEY =
+            SchemaBuilder.struct().field("ID", Schema.INT64_SCHEMA).build();
 
     @Test
     void announcesSchemaOnceThenConvertsSnapshotInsertUpdateDelete() throws Exception {
@@ -50,7 +57,8 @@ class DebeziumPipelineDeserializerTest {
         assertEquals(OperationType.INSERT, snapshot.op());
         assertEquals(1L, snapshot.after().getLong(0));
         assertEquals("a", snapshot.after().getString(1).toString());
-        assertEquals(new BigDecimal("1.50"), snapshot.after().getDecimal(2, 10, 2).toBigDecimal());
+        assertEquals(
+                new BigDecimal("1.50"), snapshot.after().getDecimal(2, 10, 2).toBigDecimal());
 
         assertEquals(OperationType.INSERT, ((DataChangeEvent) events.get(2)).op());
 
@@ -71,11 +79,13 @@ class DebeziumPipelineDeserializerTest {
         List<Event> events = new ArrayList<>();
         Collector<Event> out = collector(events);
 
-        Schema heartbeat = SchemaBuilder.struct().field("ts_ms", Schema.INT64_SCHEMA).build();
-        decoder.deserialize(new SourceRecord(Map.of(), Map.of(), "heartbeat", heartbeat,
-                new Struct(heartbeat).put("ts_ms", 1L)), out);
-        decoder.deserialize(new SourceRecord(Map.of(), Map.of(), "tombstone", KEY, new Struct(KEY).put("ID", 1L),
-                null, null), out);
+        Schema heartbeat =
+                SchemaBuilder.struct().field("ts_ms", Schema.INT64_SCHEMA).build();
+        decoder.deserialize(
+                new SourceRecord(Map.of(), Map.of(), "heartbeat", heartbeat, new Struct(heartbeat).put("ts_ms", 1L)),
+                out);
+        decoder.deserialize(
+                new SourceRecord(Map.of(), Map.of(), "tombstone", KEY, new Struct(KEY).put("ID", 1L), null, null), out);
         decoder.deserialize(record("keyspace", "commerce", "c", null, row(1, "a", "1.00"), true), out);
 
         assertEquals(2, events.size());
@@ -87,8 +97,10 @@ class DebeziumPipelineDeserializerTest {
     void rejectsTablesWithoutPrimaryKey() {
         var decoder = new DebeziumPipelineDeserializer("schema");
         List<Event> events = new ArrayList<>();
-        var error = assertThrows(IllegalStateException.class, () -> decoder.deserialize(
-                record("schema", "DB2INST1", "c", null, row(1, "a", "1.00"), false), collector(events)));
+        var error = assertThrows(
+                IllegalStateException.class,
+                () -> decoder.deserialize(
+                        record("schema", "DB2INST1", "c", null, row(1, "a", "1.00"), false), collector(events)));
         assertTrue(error.getMessage().contains("no primary key"), error.getMessage());
         assertTrue(events.isEmpty());
     }
@@ -97,20 +109,36 @@ class DebeziumPipelineDeserializerTest {
         return new Struct(ROW).put("ID", id).put("NAME", name).put("AMOUNT", new BigDecimal(amount));
     }
 
-    private static SourceRecord record(String namespaceField, String namespace, String op, Struct before,
-                                       Struct after, boolean withKey) {
-        Schema source = SchemaBuilder.struct().field(namespaceField, Schema.STRING_SCHEMA)
-                .field("table", Schema.STRING_SCHEMA).build();
-        Schema envelope = SchemaBuilder.struct().name("db2.DB2INST1.ORDERS.Envelope")
-                .field("before", ROW).field("after", ROW).field("source", source)
-                .field("op", Schema.STRING_SCHEMA).field("ts_ms", Schema.OPTIONAL_INT64_SCHEMA).build();
-        Struct value = new Struct(envelope).put("before", before).put("after", after)
+    private static SourceRecord record(
+            String namespaceField, String namespace, String op, Struct before, Struct after, boolean withKey) {
+        Schema source = SchemaBuilder.struct()
+                .field(namespaceField, Schema.STRING_SCHEMA)
+                .field("table", Schema.STRING_SCHEMA)
+                .build();
+        Schema envelope = SchemaBuilder.struct()
+                .name("db2.DB2INST1.ORDERS.Envelope")
+                .field("before", ROW)
+                .field("after", ROW)
+                .field("source", source)
+                .field("op", Schema.STRING_SCHEMA)
+                .field("ts_ms", Schema.OPTIONAL_INT64_SCHEMA)
+                .build();
+        Struct value = new Struct(envelope)
+                .put("before", before)
+                .put("after", after)
                 .put("source", new Struct(source).put(namespaceField, namespace).put("table", "ORDERS"))
-                .put("op", op).put("ts_ms", 0L);
+                .put("op", op)
+                .put("ts_ms", 0L);
         Struct image = after != null ? after : before;
         return withKey
-                ? new SourceRecord(Map.of(), Map.of(), "orders", KEY, new Struct(KEY).put("ID", image.getInt64("ID")),
-                envelope, value)
+                ? new SourceRecord(
+                        Map.of(),
+                        Map.of(),
+                        "orders",
+                        KEY,
+                        new Struct(KEY).put("ID", image.getInt64("ID")),
+                        envelope,
+                        value)
                 : new SourceRecord(Map.of(), Map.of(), "orders", null, null, envelope, value);
     }
 
@@ -122,8 +150,7 @@ class DebeziumPipelineDeserializerTest {
             }
 
             @Override
-            public void close() {
-            }
+            public void close() {}
         };
     }
 }

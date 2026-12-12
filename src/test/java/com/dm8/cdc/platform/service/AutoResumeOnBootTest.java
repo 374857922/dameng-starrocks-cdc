@@ -1,18 +1,17 @@
 package com.dm8.cdc.platform.service;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import com.dm8.cdc.platform.model.PlatformModels;
 import com.dm8.cdc.platform.store.PlatformStore;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
-
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** 验证开机/服务重启自动恢复（Auto-Resume）、期望运行态持久化及麒麟 V10 ARM64 脚本格式。 */
 class AutoResumeOnBootTest {
@@ -141,7 +140,9 @@ class AutoResumeOnBootTest {
         }
         String startScript = Files.readString(Path.of("deploy", "start-kylin.sh"), StandardCharsets.UTF_8);
         assertTrue(startScript.contains("aarch64"), "start-kylin.sh should support ARM64 (aarch64)");
-        assertTrue(startScript.contains("flink-cdc-runtime-3.7.0-2.2.jar"), "start-kylin.sh must prioritize flink-cdc-runtime jar");
+        assertTrue(
+                startScript.contains("flink-cdc-runtime-3.7.0-2.2.jar"),
+                "start-kylin.sh must prioritize flink-cdc-runtime jar");
     }
 
     private static PlatformModels.SyncTaskConfig newTask(

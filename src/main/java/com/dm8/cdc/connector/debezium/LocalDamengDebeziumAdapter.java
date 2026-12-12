@@ -1,9 +1,16 @@
 package com.dm8.cdc.connector.debezium;
 
+import static com.dm8.cdc.connector.config.DamengDataSourceOptions.*;
+
 import com.dm8.cdc.connector.factory.DamengDataSourceFactory;
 import com.dm8.cdc.connector.schema.DamengSchemaResolver;
 import com.dm8.cdc.connector.schema.DamengTypeMapper;
 import com.dm8.cdc.connector.source.DamengMetadataAccessor;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.Set;
+import java.util.stream.Collectors;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.schema.Schema;
@@ -11,20 +18,23 @@ import org.apache.flink.cdc.common.source.DataSource;
 import org.apache.flink.cdc.common.source.FlinkSourceProvider;
 import org.apache.flink.cdc.common.source.MetadataAccessor;
 
-import java.sql.SQLException;
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
-import java.util.Set;
-import java.util.stream.Collectors;
-
-import static com.dm8.cdc.connector.config.DamengDataSourceOptions.*;
-
 public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
     private final DamengDataSourceFactory standard = new DamengDataSourceFactory();
 
-    @Override public String identifier() { return "dameng-debezium-provider"; }
-    @Override public Set<ConfigOption<?>> requiredOptions() { return standard.requiredOptions(); }
-    @Override public Set<ConfigOption<?>> optionalOptions() { return standard.optionalOptions(); }
+    @Override
+    public String identifier() {
+        return "dameng-debezium-provider";
+    }
+
+    @Override
+    public Set<ConfigOption<?>> requiredOptions() {
+        return standard.requiredOptions();
+    }
+
+    @Override
+    public Set<ConfigOption<?>> optionalOptions() {
+        return standard.optionalOptions();
+    }
 
     /** The enabled DM8 capture worker with its verified RestCloud connector. */
     static CaptureWorker worker() {
@@ -50,11 +60,12 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
     public DataSource createDataSource(Context context) {
         CaptureWorker worker = worker();
         var config = context.getFactoryConfiguration();
-        String mode = switch (config.get(SCAN_STARTUP_MODE)) {
-            case "initial" -> "initial";
-            case "latest-offset" -> "schema_only";
-            default -> throw new IllegalArgumentException("DM8 Debezium 只支持 initial 或 latest-offset");
-        };
+        String mode =
+                switch (config.get(SCAN_STARTUP_MODE)) {
+                    case "initial" -> "initial";
+                    case "latest-offset" -> "schema_only";
+                    default -> throw new IllegalArgumentException("DM8 Debezium 只支持 initial 或 latest-offset");
+                };
         long stringMaxBytes = config.get(DEBEZIUM_STRING_MAX_BYTES);
         if (stringMaxBytes < 0) throw new IllegalArgumentException("debezium.string-max-bytes 不能为负数");
         var sourceConfig = standard.sourceConfig(context);
@@ -70,8 +81,8 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
                     if (!DamengTypeMapper.isDebeziumSupported(type)) unsupported.add(column + "（" + type + "）");
                 });
                 if (!unsupported.isEmpty()) {
-                    throw new IllegalArgumentException("DM8 Debezium 不支持表 " + table + " 的列类型: "
-                            + String.join(", ", unsupported) + "。请取消选择该表");
+                    throw new IllegalArgumentException(
+                            "DM8 Debezium 不支持表 " + table + " 的列类型: " + String.join(", ", unsupported) + "。请取消选择该表");
                 }
                 DamengDebeziumProjection.requireSupported(table, schema);
                 schemas.put(table, schema);
@@ -99,13 +110,34 @@ public final class LocalDamengDebeziumAdapter implements DamengDebeziumAdapter {
             }
             settings.put("snapshot.fetch.size", String.valueOf(fetchSize));
         }
-        settings.put("table.include.list", schemas.keySet().stream().map(LocalDamengDebeziumAdapter::capturePattern).collect(Collectors.joining(",")));
+        settings.put(
+                "table.include.list",
+                schemas.keySet().stream()
+                        .map(LocalDamengDebeziumAdapter::capturePattern)
+                        .collect(Collectors.joining(",")));
         settings.put("database.history.store.only.captured.tables.ddl", "true");
-        var source = new DirectDamengSource(settings, schemas, worker, stringMaxBytes, config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS),config.get(SNAPSHOT_BATCH_DELAY_MS));
+        var source = new DirectDamengSource(
+                settings,
+                schemas,
+                worker,
+                stringMaxBytes,
+                config.get(DEBEZIUM_TRUNCATE_OVERSIZED_STRINGS),
+                config.get(SNAPSHOT_BATCH_DELAY_MS));
         return new DataSource() {
-            @Override public FlinkSourceProvider getEventSourceProvider() { return FlinkSourceProvider.of(source); }
-            @Override public MetadataAccessor getMetadataAccessor() { return metadata; }
-            @Override public boolean isParallelMetadataSource() { return false; }
+            @Override
+            public FlinkSourceProvider getEventSourceProvider() {
+                return FlinkSourceProvider.of(source);
+            }
+
+            @Override
+            public MetadataAccessor getMetadataAccessor() {
+                return metadata;
+            }
+
+            @Override
+            public boolean isParallelMetadataSource() {
+                return false;
+            }
         };
     }
 }

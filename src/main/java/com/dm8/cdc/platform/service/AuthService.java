@@ -2,9 +2,6 @@ package com.dm8.cdc.platform.service;
 
 import com.dm8.cdc.platform.model.PlatformModels;
 import com.dm8.cdc.platform.store.PlatformStore;
-
-import javax.crypto.SecretKeyFactory;
-import javax.crypto.spec.PBEKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -13,8 +10,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 
 /**
  * 平台用户认证与权限管理服务（已加固）。
@@ -49,10 +47,11 @@ public class AuthService {
 
     private final SecureRandom random = new SecureRandom();
     private final PlatformStore store;
-    private final Map<String, SessionInfo> sessions = new ConcurrentHashMap<>();
+    private final SessionStore sessions;
 
     /** Guards every throttling map below; password hashing and SVG rendering run outside it. */
     private final Object throttleLock = new Object();
+
     private final Map<String, CountingWindow> accountFailures = new HashMap<>();
     private final Map<String, CountingWindow> ipFailures = new HashMap<>();
     private final Map<String, CountingWindow> captchaIssuance = new HashMap<>();
@@ -97,8 +96,7 @@ public class AuthService {
         public final String role;
         public final long expiresAt;
 
-        public SessionInfo(
-                String token, String username, String displayName, String role, long expiresAt) {
+        public SessionInfo(String token, String username, String displayName, String role, long expiresAt) {
             this.token = token;
             this.username = username;
             this.displayName = displayName;
@@ -108,7 +106,12 @@ public class AuthService {
     }
 
     public AuthService(PlatformStore store) {
+        this(store, SessionStore.fromEnvironment());
+    }
+
+    public AuthService(PlatformStore store, SessionStore sessions) {
         this.store = store;
+        this.sessions = sessions == null ? new SessionStore.InMemory() : sessions;
     }
 
     /**
@@ -140,9 +143,10 @@ public class AuthService {
         }
 
         PlatformModels.UserAccount account = store.findUser(username.trim());
-        if (account == null || !MessageDigest.isEqual(
-                hashPassword(password, account.salt).getBytes(StandardCharsets.UTF_8),
-                account.passwordHash.getBytes(StandardCharsets.UTF_8))) {
+        if (account == null
+                || !MessageDigest.isEqual(
+                        hashPassword(password, account.salt).getBytes(StandardCharsets.UTF_8),
+                        account.passwordHash.getBytes(StandardCharsets.UTF_8))) {
             synchronized (throttleLock) {
                 count(ipFailures, ip, now, MAX_IP_LOGIN_FAILURES, FAILURE_WINDOW_MS, LOCKOUT_DURATION_MS);
                 count(accountFailures, accountKey, now, MAX_LOGIN_FAILURES, FAILURE_WINDOW_MS, LOCKOUT_DURATION_MS);
@@ -160,13 +164,8 @@ public class AuthService {
         random.nextBytes(tokenBytes);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
         SessionInfo session =
-                new SessionInfo(
-                        token,
-                        account.username,
-                        account.displayName,
-                        account.role,
-                        now + TOKEN_TTL_MS);
-        sessions.put(token, session);
+                new SessionInfo(token, account.username, account.displayName, account.role, now + TOKEN_TTL_MS);
+        sessions.put(session);
         return session;
     }
 
@@ -213,7 +212,7 @@ public class AuthService {
     }
 
     private void purgeExpiredSessions(long now) {
-        sessions.entrySet().removeIf(e -> e.getValue().expiresAt <= now);
+        sessions.purgeExpired(now);
     }
 
     public SessionInfo validateToken(String token) {
@@ -237,8 +236,7 @@ public class AuthService {
         }
     }
 
-    public boolean changePassword(
-            String username, String oldPassword, String newPassword, String currentToken) {
+    public boolean changePassword(String username, String oldPassword, String newPassword, String currentToken) {
         if (newPassword == null || newPassword.length() < 12) {
             throw new IllegalArgumentException("新密码长度不能少于 12 位");
         }
@@ -248,8 +246,7 @@ public class AuthService {
         }
         String oldHash = hashPassword(oldPassword == null ? "" : oldPassword, account.salt);
         if (!MessageDigest.isEqual(
-                oldHash.getBytes(StandardCharsets.UTF_8),
-                account.passwordHash.getBytes(StandardCharsets.UTF_8))) {
+                oldHash.getBytes(StandardCharsets.UTF_8), account.passwordHash.getBytes(StandardCharsets.UTF_8))) {
             return false;
         }
         String newSalt = generateSalt();
@@ -257,16 +254,11 @@ public class AuthService {
         account.passwordHash = hashPassword(newPassword, newSalt);
         store.saveUser(account);
         // 吊销该用户的全部历史会话（保留当前正在操作的会话或全部踢下线）
-        sessions.entrySet()
-                .removeIf(
-                        e ->
-                                e.getValue().username.equalsIgnoreCase(username)
-                                        && !e.getKey().equals(currentToken));
+        sessions.revokeUserExcept(username, currentToken);
         return true;
     }
 
-    public PlatformModels.UserAccount createUser(
-            String username, String displayName, String role, String password) {
+    public PlatformModels.UserAccount createUser(String username, String displayName, String role, String password) {
         if (username == null || !username.matches("[A-Za-z0-9_.-]{3,32}")) {
             throw new IllegalArgumentException("用户名需为 3-32 位字母、数字或下划线");
         }
@@ -278,8 +270,7 @@ public class AuthService {
         }
         PlatformModels.UserAccount acc = new PlatformModels.UserAccount();
         acc.username = username;
-        acc.displayName =
-                (displayName == null || displayName.isBlank()) ? username : displayName.trim();
+        acc.displayName = (displayName == null || displayName.isBlank()) ? username : displayName.trim();
         acc.role = "ADMIN".equalsIgnoreCase(role) ? "ADMIN" : "OPERATOR";
         acc.salt = generateSalt();
         acc.passwordHash = hashPassword(password, acc.salt);
@@ -297,21 +288,22 @@ public class AuthService {
         }
         boolean deleted = store.deleteUser(username);
         if (deleted) {
-            sessions.entrySet().removeIf(e -> e.getValue().username.equalsIgnoreCase(username));
+            sessions.revokeUserExcept(username, null);
         }
         return deleted;
     }
 
     public List<Map<String, Object>> listSafeUsers() {
         return store.listUsers().stream()
-                .map(
-                        u ->
-                                Map.<String, Object>of(
-                                        "username", u.username,
-                                        "displayName",
-                                                u.displayName == null ? u.username : u.displayName,
-                                        "role", u.role == null ? "OPERATOR" : u.role,
-                                        "createdAt", u.createdAt))
+                .map(u -> Map.<String, Object>of(
+                        "username",
+                        u.username,
+                        "displayName",
+                        u.displayName == null ? u.username : u.displayName,
+                        "role",
+                        u.role == null ? "OPERATOR" : u.role,
+                        "createdAt",
+                        u.createdAt))
                 .collect(Collectors.toList());
     }
 
@@ -357,8 +349,13 @@ public class AuthService {
             if (!hasCapacity(captchaIssuance, ip, now)) {
                 throw new ThrottledException("验证码请求过多，请稍后再试");
             }
-            count(captchaIssuance, ip, now, MAX_CAPTCHAS_PER_IP_PER_MINUTE,
-                    CAPTCHA_RATE_WINDOW_MS, CAPTCHA_RATE_WINDOW_MS);
+            count(
+                    captchaIssuance,
+                    ip,
+                    now,
+                    MAX_CAPTCHAS_PER_IP_PER_MINUTE,
+                    CAPTCHA_RATE_WINDOW_MS,
+                    CAPTCHA_RATE_WINDOW_MS);
             captchas.put(captchaId, new CaptchaChallenge(String.valueOf(ans), ip, now + CAPTCHA_TTL_MS));
         }
 
@@ -420,10 +417,22 @@ public class AuthService {
                 .append("</linearGradient></defs>")
                 .append("<rect width='136' height='40' rx='8' fill='url(#g)'/>");
         for (int i = 0; i < 3; i++) {
-            svg.append("<path d='M").append(num(random.nextDouble() * 10)).append(' ').append(num(4 + random.nextDouble() * 32))
-                    .append(" C").append(num(30 + random.nextDouble() * 20)).append(' ').append(num(random.nextDouble() * 40))
-                    .append(' ').append(num(80 + random.nextDouble() * 20)).append(' ').append(num(random.nextDouble() * 40))
-                    .append(' ').append(num(126 + random.nextDouble() * 10)).append(' ').append(num(4 + random.nextDouble() * 32))
+            svg.append("<path d='M")
+                    .append(num(random.nextDouble() * 10))
+                    .append(' ')
+                    .append(num(4 + random.nextDouble() * 32))
+                    .append(" C")
+                    .append(num(30 + random.nextDouble() * 20))
+                    .append(' ')
+                    .append(num(random.nextDouble() * 40))
+                    .append(' ')
+                    .append(num(80 + random.nextDouble() * 20))
+                    .append(' ')
+                    .append(num(random.nextDouble() * 40))
+                    .append(' ')
+                    .append(num(126 + random.nextDouble() * 10))
+                    .append(' ')
+                    .append(num(4 + random.nextDouble() * 32))
                     .append("' fill='none' stroke='rgba(56,189,248,0.4)' stroke-width='")
                     .append(num(1 + random.nextDouble()))
                     .append("' stroke-linecap='round'/>");
@@ -442,9 +451,12 @@ public class AuthService {
             first = false;
         }
         for (int i = 0; i < 24; i++) {
-            svg.append("<circle cx='").append(num(random.nextDouble() * 136))
-                    .append("' cy='").append(num(random.nextDouble() * 40))
-                    .append("' r='").append(num(0.6 + random.nextDouble()))
+            svg.append("<circle cx='")
+                    .append(num(random.nextDouble() * 136))
+                    .append("' cy='")
+                    .append(num(random.nextDouble() * 40))
+                    .append("' r='")
+                    .append(num(0.6 + random.nextDouble()))
                     .append("' fill='rgba(226,232,240,0.45)'/>");
         }
         return svg.append("</svg>").toString();
@@ -462,11 +474,17 @@ public class AuthService {
                 double gy = (stroke[p + 1] - 8) * scale + (random.nextDouble() - 0.5) * 1.2;
                 double px = originX + 6 + gx * cos - gy * sin;
                 double py = originY + 12 + gx * sin + gy * cos;
-                d.append(p == 0 ? 'M' : 'L').append(num(px)).append(' ').append(num(py)).append(' ');
+                d.append(p == 0 ? 'M' : 'L')
+                        .append(num(px))
+                        .append(' ')
+                        .append(num(py))
+                        .append(' ');
             }
         }
-        svg.append("<path d='").append(d.toString().trim())
-                .append("' fill='none' stroke='").append(CAPTCHA_INK[random.nextInt(CAPTCHA_INK.length)])
+        svg.append("<path d='")
+                .append(d.toString().trim())
+                .append("' fill='none' stroke='")
+                .append(CAPTCHA_INK[random.nextInt(CAPTCHA_INK.length)])
                 .append("' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/>");
     }
 
@@ -498,8 +516,7 @@ public class AuthService {
     public static String hashPassword(String password, String saltBase64) {
         try {
             byte[] salt = Base64.getDecoder().decode(saltBase64);
-            PBEKeySpec spec =
-                    new PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH);
+            PBEKeySpec spec = new PBEKeySpec(password.toCharArray(), salt, PBKDF2_ITERATIONS, KEY_LENGTH);
             SecretKeyFactory skf = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
             byte[] hash = skf.generateSecret(spec).getEncoded();
             return Base64.getEncoder().encodeToString(hash);

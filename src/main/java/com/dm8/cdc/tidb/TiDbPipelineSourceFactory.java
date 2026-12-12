@@ -2,6 +2,12 @@ package com.dm8.cdc.tidb;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.math.BigInteger;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import org.apache.flink.cdc.common.configuration.ConfigOption;
 import org.apache.flink.cdc.common.configuration.ConfigOptions;
 import org.apache.flink.cdc.common.event.TableId;
@@ -14,13 +20,6 @@ import org.apache.flink.cdc.common.source.MetadataAccessor;
 import org.apache.flink.cdc.common.types.DataType;
 import org.apache.flink.cdc.common.types.DataTypes;
 
-import java.io.IOException;
-import java.math.BigInteger;
-import java.util.LinkedHashMap;
-import java.util.List;
-import java.util.Map;
-import java.util.Set;
-
 /** Pipeline entry point for a TiCDC handoff with a frozen source schema. */
 public final class TiDbPipelineSourceFactory implements DataSourceFactory {
     private static final ConfigOption<String> BROKERS = stringOption("kafka.bootstrap.servers");
@@ -28,13 +27,15 @@ public final class TiDbPipelineSourceFactory implements DataSourceFactory {
     private static final ConfigOption<String> HANDOFF_ID = stringOption("handoff.id");
     private static final ConfigOption<String> TSO = stringOption("handoff.tso");
     private static final ConfigOption<String> SCHEMAS = stringOption("handoff.schemas");
-    private static final ConfigOption<Long> OFFSET = ConfigOptions.key("handoff.offset").longType().noDefaultValue();
+    private static final ConfigOption<Long> OFFSET =
+            ConfigOptions.key("handoff.offset").longType().noDefaultValue();
 
     private static ConfigOption<String> stringOption(String key) {
         return ConfigOptions.key(key).stringType().noDefaultValue();
     }
 
     public record ColumnSpec(String name, String type, boolean nullable, int precision, int scale, String sourceType) {}
+
     public record TableSpec(String database, String table, List<ColumnSpec> columns, List<String> primaryKeys) {}
 
     @Override
@@ -62,8 +63,13 @@ public final class TiDbPipelineSourceFactory implements DataSourceFactory {
         if (handoffId.isBlank() || offset < 0) {
             throw new IllegalArgumentException("Invalid TiDB handoff identity or offset");
         }
-        var source = new TiDbKafkaSource(config.get(BROKERS), config.get(TOPIC), handoffId, offset,
-                new BigInteger(TiDbHandoff.validTso(config.get(TSO))), schemas);
+        var source = new TiDbKafkaSource(
+                config.get(BROKERS),
+                config.get(TOPIC),
+                handoffId,
+                offset,
+                new BigInteger(TiDbHandoff.validTso(config.get(TSO))),
+                schemas);
         return new DataSource() {
             @Override
             public FlinkSourceProvider getEventSourceProvider() {
@@ -80,19 +86,24 @@ public final class TiDbPipelineSourceFactory implements DataSourceFactory {
 
                     @Override
                     public List<String> listSchemas(String namespace) {
-                        return schemas.keySet().stream().map(TableId::getSchemaName).distinct().toList();
+                        return schemas.keySet().stream()
+                                .map(TableId::getSchemaName)
+                                .distinct()
+                                .toList();
                     }
 
                     @Override
                     public List<TableId> listTables(String namespace, String schemaName) {
-                        return schemas.keySet().stream().filter(id ->
-                                schemaName == null || schemaName.equals(id.getSchemaName())).toList();
+                        return schemas.keySet().stream()
+                                .filter(id -> schemaName == null || schemaName.equals(id.getSchemaName()))
+                                .toList();
                     }
 
                     @Override
                     public Schema getTableSchema(TableId tableId) {
                         var schema = schemas.get(tableId);
-                        if (schema == null) throw new IllegalArgumentException("TiDB table is not in the handoff: " + tableId);
+                        if (schema == null)
+                            throw new IllegalArgumentException("TiDB table is not in the handoff: " + tableId);
                         return schema;
                     }
                 };
@@ -110,9 +121,14 @@ public final class TiDbPipelineSourceFactory implements DataSourceFactory {
         if (tables == null || tables.isEmpty()) throw new IllegalArgumentException("No TiDB tables in handoff");
         var output = new LinkedHashMap<TableId, Schema>();
         for (var table : tables) {
-            if (table.database() == null || table.database().isBlank() || table.table() == null || table.table().isBlank()
-                    || table.primaryKeys() == null || table.primaryKeys().isEmpty()
-                    || table.columns() == null || table.columns().isEmpty()) {
+            if (table.database() == null
+                    || table.database().isBlank()
+                    || table.table() == null
+                    || table.table().isBlank()
+                    || table.primaryKeys() == null
+                    || table.primaryKeys().isEmpty()
+                    || table.columns() == null
+                    || table.columns().isEmpty()) {
                 throw new IllegalArgumentException("TiDB handoff requires tables with columns and primary keys");
             }
             var id = TableId.tableId(table.database(), table.table());
@@ -123,14 +139,17 @@ public final class TiDbPipelineSourceFactory implements DataSourceFactory {
                     throw new IllegalArgumentException("Invalid or duplicated TiDB column in " + id);
                 }
                 var type = columnType(column);
-                if (table.primaryKeys().contains(column.name()) && type.getTypeRoot()
-                        == org.apache.flink.cdc.common.types.DataTypeRoot.BOOLEAN) {
+                if (table.primaryKeys().contains(column.name())
+                        && type.getTypeRoot() == org.apache.flink.cdc.common.types.DataTypeRoot.BOOLEAN) {
                     throw new IllegalArgumentException("Unsupported TiDB primary key type: " + column.name());
                 }
-                builder.physicalColumn(column.name(),
+                builder.physicalColumn(
+                        column.name(),
                         column.nullable() && !table.primaryKeys().contains(column.name()) ? type : type.notNull());
             }
-            if (!names.containsAll(table.primaryKeys()) || Set.copyOf(table.primaryKeys()).size() != table.primaryKeys().size()) {
+            if (!names.containsAll(table.primaryKeys())
+                    || Set.copyOf(table.primaryKeys()).size()
+                            != table.primaryKeys().size()) {
                 throw new IllegalArgumentException("Invalid TiDB primary key in " + id);
             }
             if (output.putIfAbsent(id, builder.primaryKey(table.primaryKeys()).build()) != null) {
