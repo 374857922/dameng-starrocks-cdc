@@ -1,0 +1,8 @@
+# Preserve deploy script compatibility on all checkout platforms.
+*.sh text eol=lf
+*.service text eol=lf
+*.service.example text eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.jar binary
+*.zip binary

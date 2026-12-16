@@ -4,6 +4,9 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/windows-portable-release.yml'
+      - '.gitattributes'
+      - 'deploy/package-windows.py'
+      - 'deploy/windows/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,6 +20,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Preserve repository line endings on Windows
+        shell: pwsh
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -43,8 +49,14 @@ jobs:
         run: |
           $archive = Get-ChildItem target/dist/datasyncpilot-windows-x64*.zip | Select-Object -First 1
           $dst = Join-Path $env:RUNNER_TEMP 'dsp portable test'
+          $expected = ((Get-Content -LiteralPath ($archive.FullName + '.sha256') -Raw).Trim() -split '\s+')[0]
+          if ((Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash -ne $expected) { throw 'ZIP hash mismatch' }
           Expand-Archive -LiteralPath $archive.FullName -DestinationPath $dst
           $root = Join-Path $dst 'datasyncpilot'
+          $tokens = $null
+          $parseErrors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'manage.ps1'),[ref]$tokens,[ref]$parseErrors)
+          if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
           $env:CDC_ADMIN_INITIAL_PASSWORD = [guid]::NewGuid().ToString('N')
           $env:CDC_WEB_BIND = '127.0.0.1'
           Push-Location $root
