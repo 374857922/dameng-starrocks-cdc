@@ -1,0 +1,83 @@
+name: Windows portable release
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-portable-release.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-portable-v0.5.0-beta.1
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          architecture: x64
+          cache: maven
+      - name: Build and verify
+        shell: pwsh
+        run: mvn -B -ntp clean verify
+      - name: Build portable ZIP
+        shell: pwsh
+        env:
+          PRIVATE_REPO: ${{ github.event.repository.private }}
+        run: |
+          $packArgs = @('deploy/package-windows.py','--jdk',$env:JAVA_HOME)
+          if ($env:PRIVATE_REPO -eq 'true') { $packArgs += '--include-vendor' }
+          python @packArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test extracted bundle using bundled Java
+        shell: pwsh
+        run: |
+          $archive = Get-ChildItem target/dist/datasyncpilot-windows-x64*.zip | Select-Object -First 1
+          $dst = Join-Path $env:RUNNER_TEMP 'dsp portable test'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $dst
+          $root = Join-Path $dst 'datasyncpilot'
+          $env:CDC_ADMIN_INITIAL_PASSWORD = [guid]::NewGuid().ToString('N')
+          $env:CDC_WEB_BIND = '127.0.0.1'
+          Push-Location $root
+          $p = $null
+          try {
+            $java = Join-Path $root 'jre/bin/java.exe'
+            & $java -version
+            if ($LASTEXITCODE -ne 0) { throw 'Bundled Java failed' }
+            $cp = 'target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar;target/runtime-libs/flink-cdc-flink2-compat-3.7.0-2.2.jar;target/runtime-libs/flink-cdc-runtime-3.7.0-2.2.jar;target/runtime-libs/*'
+            $p = Start-Process -FilePath $java -ArgumentList @('-Xmx1g','-cp',$cp,'com.dm8.cdc.app.DamengToStarRocksApp','--web','--port','18080','--data-dir','data') -PassThru
+            $healthy = $false
+            for ($i=0; $i -lt 60; $i++) {
+              if ($p.HasExited) { throw 'Platform exited before readiness' }
+              try { if ((Invoke-RestMethod http://127.0.0.1:18080/api/health -TimeoutSec 2).status -eq 'UP') { $healthy=$true; break } } catch {}
+              Start-Sleep -Seconds 1
+            }
+            if (!$healthy) { throw 'Platform not healthy' }
+          } finally {
+            if ($p -and !$p.HasExited) { Stop-Process -Id $p.Id -Force }
+            Pop-Location
+            Remove-Item Env:CDC_ADMIN_INITIAL_PASSWORD -ErrorAction SilentlyContinue
+          }
+      - name: Publish verified prerelease and tag
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          $tag = 'v0.5.0-windows-beta.1'
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { throw 'Release already exists; do not overwrite an immutable release' }
+          $assets = @(Get-ChildItem target/dist/datasyncpilot-windows-x64*.zip* | ForEach-Object FullName)
+          gh release create $tag @assets --target $env:RELEASE_SHA --title 'DataSyncPilot Windows x64 beta.1' --prerelease --notes 'Portable Java 17, embedded Flink, Windows launch and startup scripts. Public build excludes licensed DM/Kingbase connectors; see README-Windows.txt for authorized full builds. Windows startup smoke test only.'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
