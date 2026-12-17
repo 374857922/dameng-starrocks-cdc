@@ -44,15 +44,23 @@ function initMonitorLogTools() {
     if (!logBox) return;
 
     let rawLogText = logBox.textContent || '';
-    let applying = false;
+    const observer = new MutationObserver(() => {
+        rawLogText = logBox.textContent || '';
+        renderFiltered();
+    });
+
+    const displayLog = text => {
+        if (logBox.textContent === text) return;
+        logBox.textContent = text;
+        // MutationObserver delivers asynchronously. Discard only this render's records.
+        observer.takeRecords();
+    };
 
     const renderFiltered = () => {
         const keyword = (searchInput?.value || '').trim().toLowerCase();
         const level = (levelSelect?.value || '').toUpperCase();
         if (!keyword && !level) {
-            applying = true;
-            logBox.textContent = rawLogText;
-            applying = false;
+            displayLog(rawLogText);
             return;
         }
         const lines = rawLogText.split(/\r?\n/);
@@ -62,16 +70,10 @@ function initMonitorLogTools() {
             if (keyword && !line.toLowerCase().includes(keyword)) return false;
             return true;
         });
-        applying = true;
-        logBox.textContent = filtered.length ? filtered.join('\n') : '当前筛选条件无匹配日志';
-        applying = false;
+        displayLog(filtered.length ? filtered.join('\n') : '当前筛选条件无匹配日志');
     };
 
-    new MutationObserver(() => {
-        if (applying) return;
-        rawLogText = logBox.textContent || '';
-        renderFiltered();
-    }).observe(logBox, { childList: true, characterData: true, subtree: true });
+    observer.observe(logBox, { childList: true, characterData: true, subtree: true });
 
     searchInput?.addEventListener('input', renderFiltered);
     levelSelect?.addEventListener('change', renderFiltered);

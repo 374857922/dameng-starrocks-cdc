@@ -43,9 +43,12 @@ export function removeFromStack(modal) {
 
 function handleModalMutation(modal) {
     const isHidden = modal.classList.contains('hidden');
+    // Ignore class changes caused by our own stack updates.
+    const inStack = openStack.includes(modal);
+    if (isHidden !== inStack) return;
     if (isHidden) {
         removeFromStack(modal);
-    } else if (!openStack.includes(modal)) {
+    } else {
         bringToFront(modal);
     }
 }
