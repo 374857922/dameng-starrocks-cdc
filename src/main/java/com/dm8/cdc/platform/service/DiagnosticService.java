@@ -971,23 +971,13 @@ public class DiagnosticService {
 
     // Localized display names vary. The executable and SCM status code are language independent.
     static boolean isSqlServerAgent(String name, String filename) {
-        if (filename != null) {
-            String path = filename.replace('\\', '/').replace("\"", "").strip();
-            String executable = path.substring(path.lastIndexOf('/') + 1);
-            if ("sqlagent.exe".equalsIgnoreCase(executable) || "sqlagent".equalsIgnoreCase(executable)) {
-                return true;
-            }
-        }
-        if (name == null) return false;
-        String service = name.split("[(（]", 2)[0].strip().replaceAll("\\s+", " ").toLowerCase(Locale.ROOT);
-        return switch (service) {
-            case "sql server agent", "sql server 代理", "sql server 代理程式" -> true;
-            default -> false;
-        };
+        return org.apache.flink.cdc.connectors.sqlserver.utils.SqlServerSchemaUtils.isSqlServerAgentService(
+                name, filename);
     }
 
     static boolean isAgentRunning(int status) {
-        return status == 4;
+        return org.apache.flink.cdc.connectors.sqlserver.utils.SqlServerSchemaUtils.isSqlServerAgentRunningStatus(
+                status, null);
     }
 
     public DiagnosticReport checkSqlServer(String host, int port, String dbName, String username, String password) {
@@ -1050,8 +1040,8 @@ public class DiagnosticService {
             // Check SQL Server Agent running state
             String agentStatus = "UNKNOWN";
             boolean agentRunning = false;
-            try (ResultSet rs = st.executeQuery(
-                    "SELECT servicename, filename, status, status_desc FROM sys.dm_server_services")) {
+            try (ResultSet rs =
+                    st.executeQuery("SELECT servicename, filename, status, status_desc FROM sys.dm_server_services")) {
                 while (rs.next()) {
                     if (!isSqlServerAgent(rs.getString("servicename"), rs.getString("filename"))) continue;
                     agentRunning = isAgentRunning(rs.getInt("status"));
