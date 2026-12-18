@@ -47,8 +47,14 @@ Error: "(unexpected_message) SQL Server did not return a response. The connectio
    - 客户端默认发起 **TLS 1.3** ClientHello，老 SQL Server 2012 的 SChannel 无法解析扩展会直接断开连接；
    - `java.security` 中 `jdk.tls.disabledAlgorithms` 禁用了 `TLSv1`、`TLSv1.1`、`3DES_EDE_CBC`、`TLS_RSA_*` 和 `rsa_pkcs1_sha1 usage HandshakeSignature`。
 
-### 解决方案（宿主机挂载持久化，仅限内网老库）
-在宿主机创建 `/opt/datasyncpilot/legacy.security`（权限 `644`），**禁用 `TLSv1.3`** 并放开 `TLSv1` / `TLS_RSA_*` / `rsa_pkcs1_sha1`（保留 `TLSv1.2` 供现代库使用）：
+### 解决方案（镜像已内置，一键开启，仅限内网老库）
+最新镜像已内置 `/opt/datasyncpilot/deploy/legacy.security`，只需在 `master.env`（或 `docker-compose.yaml`）中开启一个环境变量即可，无需手工挂载文件或配置 `JAVA_TOOL_OPTIONS`：
+```env
+CDC_ALLOW_LEGACY_TLS=true
+```
+（默认 `false`，保持 JDK 21 默认安全策略不受影响。）
+
+若使用旧版镜像且暂不升级，也可在宿主机创建 `/opt/datasyncpilot/legacy.security`（权限 `644`），**禁用 `TLSv1.3`** 并放开 `TLSv1` / `TLS_RSA_*` / `rsa_pkcs1_sha1`（保留 `TLSv1.2` 供现代库使用）：
 ```properties
 jdk.tls.disabledAlgorithms=SSLv3, TLSv1.3, DTLSv1.0, RC4, DES, \
     MD5withRSA, DH keySize < 1024, EC keySize < 224, anon, NULL, \

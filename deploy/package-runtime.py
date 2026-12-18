@@ -17,6 +17,7 @@ files = [
     root / "README.md",
     *sorted((root / "deploy").glob("compose*.yaml")),
     root / "deploy/Dockerfile", root / "deploy/container-entrypoint.sh",
+    root / "deploy/legacy.security",
     root / "deploy/worker-container-nginx.conf",
     root / "deploy/docker-config.example.env",
     root / "deploy/container-nodes.example.json",

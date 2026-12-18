@@ -1,0 +1,5 @@
+# Legacy TLS policy for connecting to older intranet databases (e.g. SQL Server 2012)
+# Enabled only when CDC_ALLOW_LEGACY_TLS=true is set on the container.
+jdk.tls.disabledAlgorithms=SSLv3, TLSv1.3, DTLSv1.0, RC4, DES, \
+    MD5withRSA, DH keySize < 1024, EC keySize < 224, anon, NULL, \
+    ECDH, ecdsa_sha1 usage HandshakeSignature, dsa_sha1 usage HandshakeSignature
