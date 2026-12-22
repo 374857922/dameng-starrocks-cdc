@@ -8,10 +8,20 @@ on:
       - 'deploy/package-windows.py'
       - 'deploy/windows/**'
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to publish (e.g. v0.5.0-windows-beta.2)'
+        default: 'v0.5.0-windows-beta.2'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as prerelease'
+        default: true
+        type: boolean
 permissions:
   contents: read
 concurrency:
-  group: windows-portable-v0.5.0-beta.1
+  group: windows-portable-${{ inputs.release_tag || 'v0.5.0-windows-beta.2' }}
   cancel-in-progress: false
 jobs:
   build:
@@ -79,17 +89,28 @@ jobs:
             Pop-Location
             Remove-Item Env:CDC_ADMIN_INITIAL_PASSWORD -ErrorAction SilentlyContinue
           }
-      - name: Publish verified prerelease and tag
+      - name: Publish verified release and tag
         if: github.ref == 'refs/heads/main'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_SHA: ${{ github.sha }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'v0.5.0-windows-beta.2' }}
+          IS_PRERELEASE: ${{ inputs.prerelease != false }}
         run: |
-          $tag = 'v0.5.0-windows-beta.1'
+          $tag = $env:RELEASE_TAG.Trim()
+          if (-not $tag) { throw 'Release tag must not be empty' }
           gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) { throw 'Release already exists; do not overwrite an immutable release' }
+          if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists; do not overwrite an immutable release" }
           $assets = @(Get-ChildItem target/dist/datasyncpilot-windows-x64*.zip* | ForEach-Object FullName)
-          gh release create $tag @assets --target $env:RELEASE_SHA --title 'DataSyncPilot Windows x64 beta.1' --prerelease --notes 'Portable Java 17, embedded Flink, Windows launch and startup scripts. Public build excludes licensed DM/Kingbase connectors; see README-Windows.txt for authorized full builds. Windows startup smoke test only.'
+          $createArgs = @(
+            'release', 'create', $tag
+          ) + $assets + @(
+            '--target', $env:RELEASE_SHA,
+            '--title', "DataSyncPilot Windows x64 ($tag)",
+            '--notes', "Portable Java 17, embedded Flink 2.2.0 / Flink CDC 3.7.0, Windows launch and service scripts. Includes localized SQL Server 2012 Agent support, persistent exponential-backoff auto-heal for transient network/target failures, and patched runtime dependencies. Public build excludes licensed DM/Kingbase connectors; see README-Windows.txt for authorized full builds."
+          )
+          if ($env:IS_PRERELEASE -eq 'true') { $createArgs += '--prerelease' }
+          gh @createArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
