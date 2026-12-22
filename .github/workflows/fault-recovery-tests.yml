@@ -1,0 +1,181 @@
+name: Fault Recovery & Exception Matrix Tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_live_outage_e2e:
+        description: 'Run live Docker PostgreSQL outage & recovery E2E simulation'
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fault-recovery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fault-recovery-unit-matrix:
+    name: Exception & Auto-Heal Matrix (Java 21)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            capture-worker/pom.xml
+
+      - name: Run fault-recovery & resilience test matrix
+        env:
+          CDC_ADMIN_INITIAL_PASSWORD: CiFaultRecoveryPassword!2026
+        run: |
+          mvn -B -ntp -Dinvoker.skip=true test \
+            -Dtest=TaskAutoHealPolicyTest,FaultRecoveryMatrixTest,TaskLifecycleTest,AutoResumeOnBootTest,FlinkCheckpointIntervalTest,FlinkJobDiagnosticsTest,SqlServerAgentTest,JdbcDeadLetterReplayTest,JdbcPrimaryKeyGuardTest,StarRocksFencingTest,ControllerLeaderElectionTest,WebMetricsAndStaticSecurityTest
+
+      - name: Publish fault test summary
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, os, xml.etree.ElementTree as ET
+          rows = []
+          total = failed = errors = skipped = 0
+          for path in sorted(glob.glob("target/surefire-reports/TEST-*.xml")):
+              root = ET.parse(path).getroot()
+              t = int(root.attrib.get("tests", 0))
+              f = int(root.attrib.get("failures", 0))
+              e = int(root.attrib.get("errors", 0))
+              s = int(root.attrib.get("skipped", 0))
+              total += t; failed += f; errors += e; skipped += s
+              rows.append((root.attrib.get("name", path), t, f, e, s))
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as out:
+                  out.write("## Fault Recovery & Exception Test Matrix\n\n")
+                  out.write(f"**Total**: {total} | **Failures**: {failed} | **Errors**: {errors} | **Skipped**: {skipped}\n\n")
+                  out.write("| Test Suite | Tests | Failures | Errors | Skipped |\n|---|---:|---:|---:|---:|\n")
+                  for name, t, f, e, s in rows:
+                      out.write(f"| `{name.rsplit('.', 1)[-1]}` | {t} | {f} | {e} | {s} |\n")
+          EOF
+
+  live-outage-recovery-e2e:
+    name: Live DB Outage & Auto-Heal E2E (Docker PG16)
+    if: ${{ inputs.run_live_outage_e2e != false }}
+    needs: fault-recovery-unit-matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: |
+            pom.xml
+            capture-worker/pom.xml
+
+      - name: Compile platform & runtime dependencies
+        run: mvn -B -ntp -Dinvoker.skip=true -DskipTests package
+
+      - name: Simulate overnight DB outage and verify auto-heal classification & reconnection
+        env:
+          CDC_ADMIN_INITIAL_PASSWORD: CiFaultRecoveryPassword!2026
+        run: |
+          set -euo pipefail
+          cname="dsp-ci-fault-pg"
+          trap 'docker rm -fv "$cname" >/dev/null 2>&1 || true' EXIT
+          docker run -d --name "$cname" \
+            -e POSTGRES_USER=dsp \
+            -e POSTGRES_PASSWORD=dsp_test_pass \
+            -e POSTGRES_DB=dsp_fault_db \
+            -p 127.0.0.1:25439:5432 \
+            postgres:16-alpine
+
+          for i in $(seq 1 30); do
+            if docker exec "$cname" pg_isready -U dsp -d dsp_fault_db >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          cat <<'JAVA' > /tmp/LiveOutageProbe.java
+          import com.dm8.cdc.platform.service.TaskAutoHealPolicy;
+          import java.sql.Connection;
+          import java.sql.DriverManager;
+          import java.sql.ResultSet;
+          import java.sql.Statement;
+
+          public class LiveOutageProbe {
+              public static void main(String[] args) throws Exception {
+                  String mode = args[0];
+                  String url = "jdbc:postgresql://127.0.0.1:25439/dsp_fault_db?connectTimeout=3&socketTimeout=3";
+                  TaskAutoHealPolicy policy = new TaskAutoHealPolicy(true, 60_000L, 1_800_000L, 600_000L);
+                  if ("online".equals(mode)) {
+                      try (Connection c = DriverManager.getConnection(url, "dsp", "dsp_test_pass");
+                              Statement st = c.createStatement();
+                              ResultSet rs = st.executeQuery("SELECT 1")) {
+                          if (!rs.next() || rs.getInt(1) != 1) throw new AssertionError("Unexpected query result");
+                          System.out.println("[E2E] Live PostgreSQL connection OK");
+                      }
+                  } else if ("outage".equals(mode)) {
+                      try (Connection ignored = DriverManager.getConnection(url, "dsp", "dsp_test_pass")) {
+                          throw new AssertionError("Expected connection failure during outage");
+                      } catch (Exception e) {
+                          boolean recoverable = policy.isRecoverable(e, e.getMessage());
+                          System.out.println("[E2E] Captured outage error=" + e.getClass().getSimpleName()
+                                  + ": " + e.getMessage() + " -> recoverable=" + recoverable);
+                          if (!recoverable) {
+                              throw new AssertionError("Outage error MUST be classified as recoverable!", e);
+                          }
+                      }
+                  } else if ("wrong-auth".equals(mode)) {
+                      try (Connection ignored = DriverManager.getConnection(url, "dsp", "wrong_password_123")) {
+                          throw new AssertionError("Expected auth failure");
+                      } catch (Exception e) {
+                          boolean recoverable = policy.isRecoverable(e, e.getMessage());
+                          System.out.println("[E2E] Captured auth error=" + e.getClass().getSimpleName()
+                                  + ": " + e.getMessage() + " -> recoverable=" + recoverable);
+                          if (recoverable) {
+                              throw new AssertionError("Auth error MUST NOT be classified as recoverable!", e);
+                          }
+                      }
+                  }
+              }
+          }
+          JAVA
+
+          CP="target/flink-cdc-pipeline-connector-dameng-3.7.0-SNAPSHOT.jar:target/runtime-libs/*"
+          echo "=== Phase 1: Baseline healthy connection ==="
+          java -cp "$CP" /tmp/LiveOutageProbe.java online
+
+          echo "=== Phase 2: Bad credentials must be classified as FATAL (no blind retry) ==="
+          java -cp "$CP" /tmp/LiveOutageProbe.java wrong-auth
+
+          echo "=== Phase 3: Simulate overnight DB outage (docker stop) ==="
+          docker stop "$cname"
+          java -cp "$CP" /tmp/LiveOutageProbe.java outage
+
+          echo "=== Phase 4: Simulate DB recovery (docker start) ==="
+          docker start "$cname"
+          for i in $(seq 1 30); do
+            if docker exec "$cname" pg_isready -U dsp -d dsp_fault_db >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          java -cp "$CP" /tmp/LiveOutageProbe.java online
+          echo "=== ALL LIVE OUTAGE & RECOVERY PHASES PASSED ==="

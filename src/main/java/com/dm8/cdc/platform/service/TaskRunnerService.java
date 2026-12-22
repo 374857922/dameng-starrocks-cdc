@@ -100,6 +100,23 @@ public class TaskRunnerService {
     private WorkerDispatch workers;
     private volatile boolean closing;
     private volatile Thread autoResumeThread;
+    private final TaskAutoHealPolicy autoHealPolicy = TaskAutoHealPolicy.fromEnvironment();
+    private final Map<String, AutoHealState> autoHealStates = new ConcurrentHashMap<>();
+    private final java.util.concurrent.ScheduledExecutorService autoHealScheduler =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "cdc-auto-heal");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final ThreadLocal<Boolean> IN_AUTO_HEAL_LAUNCH = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    private static final class AutoHealState {
+        int attempts;
+        boolean scheduled;
+        long nextRetryAt;
+        String reason;
+        java.util.concurrent.ScheduledFuture<?> future;
+    }
 
     /**
      * 服务启动完成后在后台异步扫描并自动恢复标记了 {@code autoResumeOnBoot=true} 且上次处于运行态
@@ -998,6 +1015,11 @@ public class TaskRunnerService {
 
     private Map<String, Object> startTask(String taskId, boolean requireCheckpoint) throws Exception {
         if (closing) throw new IllegalStateException("Runtime is shutting down");
+        if (!Boolean.TRUE.equals(IN_AUTO_HEAL_LAUNCH.get())) {
+            cancelAutoHeal(taskId, true);
+        } else {
+            cancelAutoHeal(taskId, false);
+        }
         checkpointDirectory(taskId);
         PlatformModels.SyncTaskConfig task = store.findTask(taskId);
         if (task == null) {
@@ -1275,6 +1297,7 @@ public class TaskRunnerService {
                         rt.appendLog("[INFO] 作业已提交，等待 Flink 启动。JobID = " + rt.flinkJobId);
                         LOG.info("Task {} started with Flink JobID {}", task.name, rt.flinkJobId);
                     } catch (Throwable e) {
+                        boolean shouldAutoHeal = false;
                         synchronized (rt) {
                             if (remote != null && workers != null && workers.remoteGuarded(taskId)) {
                                 rt.status = "UNKNOWN";
@@ -1288,9 +1311,13 @@ public class TaskRunnerService {
                                 rt.failureStage = "LAUNCH";
                                 rt.failureAt = System.currentTimeMillis();
                                 rt.appendLog("[ERROR] 启动失败: " + rt.errorMessage);
+                                shouldAutoHeal = true;
                             }
                         }
                         LOG.error("Failed to start task {}", task.name, e);
+                        if (shouldAutoHeal) {
+                            maybeScheduleAutoHeal(rt, positionManaged, e);
+                        }
                     } finally {
                         rt.launcherFinished = true;
                         if (rt.jobClient == null && rt.starRocksRun != null)
@@ -1366,6 +1393,162 @@ public class TaskRunnerService {
             rt.appendLog("[ERROR] 作业异常终止: " + rt.errorMessage);
             LOG.error("Task {} failed", taskName, error);
         }
+        maybeScheduleAutoHeal(rt, positionManaged, error);
+    }
+
+    /**
+     * 当作业因临时网络或目的库故障失败（含达到 Flink 内部 10 次重启上限）后，
+     * 自动按指数退避持续调度断点续传，直至故障恢复或运维显式停止任务。
+     */
+    void maybeScheduleAutoHeal(RunningTask rt, boolean positionManaged, Throwable error) {
+        if (closing || !autoHealPolicy.enabled() || !positionManaged || rt == null || rt.cancelRequested.get()) {
+            return;
+        }
+        PlatformModels.SyncTaskConfig latest = store.findTask(rt.taskId);
+        if (latest == null || !latest.desiredRunning) {
+            return;
+        }
+        String errMsg = rt.errorMessage;
+        if (!autoHealPolicy.isRecoverable(error, errMsg)) {
+            return;
+        }
+        scheduleAutoHealAttempt(rt.taskId, rt, errMsg, rt.startedAt);
+    }
+
+    private void scheduleAutoHealAttempt(String taskId, RunningTask rt, String reason, long lastStartedAt) {
+        if (closing) return;
+        AutoHealState state = autoHealStates.computeIfAbsent(taskId, k -> new AutoHealState());
+        long delayMs;
+        int attempt;
+        long nextRetryAt;
+        synchronized (state) {
+            if (closing) return;
+            if (state.future != null) {
+                state.future.cancel(false);
+                state.future = null;
+            }
+            long now = System.currentTimeMillis();
+            if (lastStartedAt > 0 && now - lastStartedAt >= autoHealPolicy.stableResetMs()) {
+                state.attempts = 0;
+            }
+            attempt = ++state.attempts;
+            delayMs = autoHealPolicy.nextDelayMs(attempt);
+            nextRetryAt = now + delayMs;
+            state.scheduled = true;
+            state.nextRetryAt = nextRetryAt;
+            state.reason = reason;
+            int scheduledAttempt = attempt;
+            state.future = autoHealScheduler.schedule(
+                    () -> executeAutoHeal(taskId, scheduledAttempt), delayMs, TimeUnit.MILLISECONDS);
+        }
+        long delaySec = Math.max(1L, (delayMs + 999L) / 1000L);
+        String nextAtStr = TIME_FMT.format(Instant.ofEpochMilli(nextRetryAt));
+        if (rt != null) {
+            synchronized (rt) {
+                rt.appendLog("[WARN] 检测到可恢复的网络/目标库故障，已进入持续自动退避恢复（第 "
+                        + attempt
+                        + " 次），将于 "
+                        + delaySec
+                        + " 秒后（"
+                        + nextAtStr
+                        + "）自动断点续传");
+            }
+        }
+        LOG.warn(
+                "[AutoHeal] Scheduled attempt #{} for task {} in {}s (at {}), reason={}",
+                attempt,
+                taskId,
+                delaySec,
+                nextAtStr,
+                reason);
+    }
+
+    private void executeAutoHeal(String taskId, int scheduledAttempt) {
+        if (closing) return;
+        AutoHealState state = autoHealStates.get(taskId);
+        if (state != null) {
+            synchronized (state) {
+                if (state.attempts != scheduledAttempt || !state.scheduled) {
+                    return;
+                }
+                state.scheduled = false;
+                state.nextRetryAt = 0L;
+                state.future = null;
+            }
+        }
+        PlatformModels.SyncTaskConfig latest = store.findTask(taskId);
+        if (latest == null || !latest.desiredRunning) {
+            cancelAutoHeal(taskId, true);
+            return;
+        }
+        try {
+            boolean hasCheckpoint = hasRetainedCheckpoint(taskId);
+            IN_AUTO_HEAL_LAUNCH.set(Boolean.TRUE);
+            try {
+                synchronized (this) {
+                    if (closing) return;
+                    PlatformModels.SyncTaskConfig rechecked = store.findTask(taskId);
+                    if (rechecked == null || !rechecked.desiredRunning) {
+                        cancelAutoHeal(taskId, true);
+                        return;
+                    }
+                    RunningTask existing = runningTasks.get(taskId);
+                    if (existing != null && isActive(existing.status)) {
+                        return;
+                    }
+                    LOG.info(
+                            "[AutoHeal] Executing attempt #{} for task {} ({}, hasCheckpoint={})",
+                            scheduledAttempt,
+                            taskId,
+                            rechecked.name,
+                            hasCheckpoint);
+                    requestStart(taskId, hasCheckpoint);
+                }
+            } finally {
+                IN_AUTO_HEAL_LAUNCH.set(Boolean.FALSE);
+            }
+        } catch (Throwable e) {
+            String msg = rootCauseMessage(e);
+            LOG.warn("[AutoHeal] Attempt #{} for task {} failed synchronously: {}", scheduledAttempt, taskId, msg);
+            if (autoHealPolicy.isRecoverable(e, msg)) {
+                scheduleAutoHealAttempt(taskId, runningTasks.get(taskId), msg, 0L);
+            }
+        }
+    }
+
+    boolean isAutoHealScheduled(String taskId) {
+        AutoHealState state = autoHealStates.get(taskId);
+        if (state == null) return false;
+        synchronized (state) {
+            return state.scheduled;
+        }
+    }
+
+    int autoHealAttempt(String taskId) {
+        AutoHealState state = autoHealStates.get(taskId);
+        if (state == null) return 0;
+        synchronized (state) {
+            return state.attempts;
+        }
+    }
+
+    void cancelAutoHeal(String taskId, boolean resetAttempts) {
+        if (taskId == null) return;
+        AutoHealState state = autoHealStates.get(taskId);
+        if (state == null) return;
+        synchronized (state) {
+            if (state.future != null) {
+                state.future.cancel(false);
+                state.future = null;
+            }
+            state.scheduled = false;
+            state.nextRetryAt = 0L;
+            if (resetAttempts) {
+                state.attempts = 0;
+                state.reason = null;
+                autoHealStates.remove(taskId, state);
+            }
+        }
     }
 
     /**
@@ -1393,6 +1576,7 @@ public class TaskRunnerService {
     }
 
     public synchronized Map<String, Object> stopTask(String taskId) {
+        cancelAutoHeal(taskId, true);
         if (queuedStarts.remove(taskId) != null) return getRuntimeStatus(taskId);
         queueFailures.remove(taskId);
         if (workerPinned(taskId)) return workers.stop(taskId);
@@ -1486,6 +1670,7 @@ public class TaskRunnerService {
 
     /** 管理员重置同步位点：删除任务的全部保留检查点，下次启动按启动模式重新开始。 */
     public void discardPosition(String taskId) throws IOException {
+        cancelAutoHeal(taskId, true);
         var lock = taskLock(taskId);
         lock.lock();
         try {
@@ -1873,6 +2058,29 @@ public class TaskRunnerService {
         m.put("flinkJobId", rt.flinkJobId);
         m.put("startedAt", rt.startedAt);
         m.put("errorMessage", rt.errorMessage);
+        AutoHealState heal = autoHealStates.get(taskId);
+        if (heal != null) {
+            synchronized (heal) {
+                m.put("autoHealScheduled", heal.scheduled);
+                m.put("autoHealAttempt", heal.attempts);
+                m.put("autoHealNextRetryAt", heal.nextRetryAt);
+                if (heal.scheduled && "FAILED".equals(rt.status) && heal.nextRetryAt > 0) {
+                    long remainSec = Math.max(1L, (heal.nextRetryAt - System.currentTimeMillis() + 999L) / 1000L);
+                    m.put(
+                            "errorMessage",
+                            (rt.errorMessage == null ? "" : rt.errorMessage + " ")
+                                    + "（已开启持续自动退避恢复：第 "
+                                    + heal.attempts
+                                    + " 次重试将于约 "
+                                    + remainSec
+                                    + " 秒后自动断点续传）");
+                }
+            }
+        } else {
+            m.put("autoHealScheduled", false);
+            m.put("autoHealAttempt", 0);
+            m.put("autoHealNextRetryAt", 0L);
+        }
         m.put("logs", rt.snapshotLogs());
         m.putAll(nextStartPosition(taskId));
         m.put("timeline", timeline(rt, m, capture));
@@ -2098,6 +2306,10 @@ public class TaskRunnerService {
             resume.interrupt();
         }
         queuedStarts.clear();
+        for (String id : new ArrayList<>(autoHealStates.keySet())) {
+            cancelAutoHeal(id, true);
+        }
+        autoHealScheduler.shutdownNow();
         startScheduler.shutdownNow();
         positionCache.close();
         for (String id : new ArrayList<>(runningTasks.keySet())) {
