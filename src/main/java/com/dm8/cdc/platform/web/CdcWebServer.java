@@ -8,6 +8,8 @@ import com.dm8.cdc.platform.service.ParityService;
 import com.dm8.cdc.platform.service.PipelineYamlBuilder;
 import com.dm8.cdc.platform.service.QualityCenter;
 import com.dm8.cdc.platform.service.TaskRunnerService;
+import com.dm8.cdc.platform.service.TiDbMapping;
+import com.dm8.cdc.platform.service.TiDbMappingService;
 import com.dm8.cdc.platform.service.WorkerDispatch;
 import com.dm8.cdc.platform.store.PlatformStore;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -939,6 +941,21 @@ public class CdcWebServer implements WebContext {
                 sendJson(ex, 200, result);
                 return;
             }
+            if ("POST".equals(method) && path.startsWith("/api/tasks/tidb-mapping/")) {
+                if (!preflightSlots.tryAcquire()) {
+                    sendJson(ex, 429, Map.of("error", "TiDB 映射预检繁忙，请稍后重试"));
+                    return;
+                }
+                try {
+                    String action = path.substring("/api/tasks/tidb-mapping/".length());
+                    int limit = "import".equals(action) ? 16 * MAX_BODY_BYTES : 4 * MAX_BODY_BYTES;
+                    var input = mapper.readValue(readBoundedBody(ex, limit), TiDbMapping.Input.class);
+                    sendJson(ex, 200, TiDbMappingService.prepare(store, input, action));
+                } finally {
+                    preflightSlots.release();
+                }
+                return;
+            }
             if ("POST".equals(method) && "/api/tasks/batch-table-configuration".equals(path)) {
                 if (!preflightSlots.tryAcquire()) {
                     sendJson(ex, 429, Map.of("error", "批量配置预览繁忙，请稍后重试"));
@@ -1737,6 +1754,8 @@ public class CdcWebServer implements WebContext {
             copy.tablePrefix = tpl.tablePrefix;
         }
         copy.lowerCaseTableName = tpl.lowerCaseTableName;
+        copy.tiDbTablePattern = tpl.tiDbTablePattern;
+        copy.tiDbColumnPattern = tpl.tiDbColumnPattern;
         copy.allowSharedTarget = "true".equals(overrides.get("allowSharedTarget"));
         copy.dlqEnabled = tpl.dlqEnabled;
         copy.allowKeyless = false; // every new task must explicitly accept unsafe keyless writes
@@ -1892,7 +1911,9 @@ public class CdcWebServer implements WebContext {
 
     @Override
     public <T> T readJson(HttpExchange ex, Class<T> clazz) throws IOException {
-        return mapper.readValue(readBoundedBody(ex), clazz);
+        // Explicit mappings for a hundred wide tables can exceed the default 1 MiB.
+        int limit = clazz == PlatformModels.SyncTaskConfig.class ? 4 * MAX_BODY_BYTES : MAX_BODY_BYTES;
+        return mapper.readValue(readBoundedBody(ex, limit), clazz);
     }
 
     @Override

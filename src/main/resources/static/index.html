@@ -768,6 +768,9 @@
                                 重新拉取源表</button>
                         </div>
                     </div>
+                    <div class="tidb-direct-note hidden" data-task-scope="tidb-direct">
+                        <strong>TiKV 直连</strong> · 同一源库最多选 100 张表，每张表都必须有主键。所有选表共用一个 Flink 作业，每张表使用一个独立的 Source。仅同步数据，不同步 DDL 变更。
+                    </div>
                     <button type="button" class="btn btn-outline btn-sm" data-action="open-batch-table-config">批量配置所选表</button>
                     <div id="task-table-picker" class="table-picker">正在加载源库表...</div>
                     <div class="picker-footer">已选择 <strong id="selected-table-count">0</strong> 张表</div>
@@ -805,7 +808,15 @@
                     </div>
                 </div>
 
-                <details class="config-panel">
+                <div class="config-panel tidb-mapping-entry hidden" data-task-scope="tidb-mapping">
+                    <button type="button" id="open-tidb-mapping" class="btn btn-secondary" data-action="open-tidb-mapping">TiDB 批量命名与 Excel 映射</button>
+                    <div>
+                        <div>按规则生成表名和字段名，或导出 Excel 编辑后再导入。显式路由优先于默认目标库、表名前缀和自动小写设置。</div>
+                        <small id="task-tidb-patterns"></small>
+                    </div>
+                </div>
+
+                <details id="task-mapping-panel" class="config-panel">
                     <summary>字段映射与路由</summary>
                 <div class="section-box">
                     <div class="section-box-header">
@@ -935,6 +946,70 @@
                     <button type="submit" class="btn btn-primary">保存同步任务</button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <div id="tidb-mapping-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="tidb-mapping-title">
+        <div class="modal-box modal-xl">
+            <div class="modal-header">
+                <h3 id="tidb-mapping-title">TiDB 批量命名与 Excel 映射</h3>
+                <button type="button" class="close-btn" data-action="close-modal" data-modal="tidb-mapping-modal" aria-label="关闭">×</button>
+            </div>
+            <div id="tidb-mapping-scope"></div>
+            <form id="tidb-mapping-options" autocomplete="off">
+                <div class="config-panel">
+                    <div class="form-row task-fields">
+                        <label class="form-group">去掉源表名前缀<input type="text" id="tidb-mapping-strip" maxlength="64" placeholder="如 T_，区分大小写"></label>
+                        <label class="form-group">加上目标表名前缀<input type="text" id="tidb-mapping-prefix" maxlength="64" placeholder="如 ods_，原样添加"></label>
+                        <label class="form-group">表名与字段名大小写
+                            <select id="tidb-mapping-case">
+                                <option value="lower">转小写</option>
+                                <option value="upper">转大写</option>
+                                <option value="keep">保留大小写</option>
+                            </select>
+                        </label>
+                    </div>
+                    <div class="checkbox-row">
+                        <label class="inline-check"><input type="checkbox" id="tidb-mapping-snake" checked>驼峰转下划线（OrderId → order_id）</label>
+                        <label class="inline-check"><input type="checkbox" id="tidb-mapping-preserve" checked>生成时保留已有路由与字段映射</label>
+                    </div>
+                    <div class="form-row task-fields">
+                        <label class="form-group">通用字段改名字典
+                            <textarea id="tidb-mapping-renames" rows="3" spellcheck="false" placeholder="CreateTime=created_at&#10;UpdateTime=updated_at"></textarea>
+                            <small>每行写「源字段=目标字段」。精确匹配源字段，原样使用目标名。</small>
+                        </label>
+                        <div>
+                            <label class="form-group">目标表名正则（不含库名）
+                                <input type="text" id="tidb-mapping-table-pattern" maxlength="256" spellcheck="false" value="^[a-z][a-z0-9_]*$">
+                            </label>
+                            <label class="form-group">目标字段名正则
+                                <input type="text" id="tidb-mapping-column-pattern" maxlength="256" spellcheck="false" value="^[a-z][a-z0-9_]*$">
+                            </label>
+                        </div>
+                    </div>
+                    <details class="tidb-mapping-help">
+                        <summary>正则整名匹配，留空取消该项限制。应用后随任务保存，手动修改的最终名称也要通过校验。</summary>
+                        <p>例如 <code>^ods_[a-z][a-z0-9_]*$</code> 要求表名以 ods_ 开头。支持字母、数字、下划线、<code>.</code>、<code>[a-z]</code>、<code>\d</code>、<code>\w</code> 和量词 <code>? * + {n} {n,} {n,m}</code>，不支持分组与分支。</p>
+                    </details>
+                </div>
+            </form>
+            <div class="form-row tidb-mapping-actions">
+                <button type="button" class="btn btn-secondary" data-action="preview-tidb-mapping">按规则预览</button>
+                <button type="button" class="btn btn-outline" data-action="export-tidb-mapping">按规则导出 Excel</button>
+                <button type="button" class="btn btn-outline" data-action="import-tidb-mapping">导入 Excel 并预览</button>
+                <input type="file" id="tidb-mapping-file" accept=".xlsx" class="hidden" aria-label="导入映射工作簿">
+            </div>
+            <details class="tidb-mapping-help">
+                <summary>Excel 编辑说明 · 仅限 .xlsx，最大 8 MiB。导入以文件中的目标名为准，仅校验命名规范，不重复转换。</summary>
+                <p>在「表映射」修改目标表（库名.表名），在「字段映射」修改目标字段或是否同步（是 / 否）。保留两张工作表、表头、所有源行和主键序号，主键必须同步。请粘贴为值，不使用公式。</p>
+            </details>
+            <p id="tidb-mapping-status" role="status"></p>
+            <div id="tidb-mapping-rows" class="task-incident-list"></div>
+            <div class="modal-footer">
+                <label id="tidb-mapping-overwrite" class="inline-check hidden"><input type="checkbox" id="tidb-mapping-confirm"><span id="tidb-mapping-warning"></span></label>
+                <button type="button" class="btn btn-outline" data-action="close-modal" data-modal="tidb-mapping-modal">取消</button>
+                <button type="button" class="btn btn-primary" id="tidb-mapping-apply" data-action="apply-tidb-mapping" disabled>应用到草稿</button>
+            </div>
         </div>
     </div>
 

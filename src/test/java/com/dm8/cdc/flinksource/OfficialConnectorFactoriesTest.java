@@ -117,8 +117,12 @@ class OfficialConnectorFactoriesTest {
                         getClass().getClassLoader())));
 
         Map<String, String> tidb = Map.of("pd-addresses", "pd:2379", "database-name", "app", "tables", "app.orders");
-        assertThrows(
-                IllegalArgumentException.class, () -> source("tidb-cdc", with(tidb, "tables", "app.orders,app.items")));
+        var multi = source("tidb-cdc", with(tidb, "tables", "app.orders,app.items"));
+        assertEquals(List.of(TableId.tableId("app", "orders"), TableId.tableId("app", "items")),
+                multi.getMetadataAccessor().listTables(null, "app"));
+        for (String bad : List.of("app.orders,other.items", "app.orders,app.Orders", "app.*", "app.a,")) {
+            assertThrows(IllegalArgumentException.class, () -> source("tidb-cdc", with(tidb, "tables", bad)), bad);
+        }
         assertThrows(IllegalArgumentException.class, () -> source("tidb-cdc", with(tidb, "tables", "other.orders")));
 
         assertThrows(

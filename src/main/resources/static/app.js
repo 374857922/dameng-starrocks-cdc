@@ -125,6 +125,7 @@ function showApp() {
 }
 
 function logoutLocal() {
+    closeModal('task-modal');
     state.token = '';
     state.user = null;
     selectedTaskIds.clear();
@@ -285,7 +286,7 @@ const DB_META = {
 
 const CAPTURE_ENGINES = {
     dameng: [['debezium', 'Debezium（需安装 DM8 适配器）']],
-    tidb: [['', 'TiCDC + Kafka 全量交接'], ['tidb-cdc', '官方 TiDB CDC（TiKV 直连，单表）']]
+    tidb: [['', 'TiCDC + Kafka 全量交接'], ['tidb-cdc', '官方 TiDB CDC（TiKV 直连，多表）']]
 };
 const SINK_ONLY_TYPES = ['starrocks', 'kafka', 'doris', 'paimon', 'iceberg', 'hudi', 'fluss', 'elasticsearch', 'maxcompute'];
 const SOURCE_ONLY_TYPES = ['oracle', 'mongodb', 'db2', 'vitess'];
@@ -1314,6 +1315,32 @@ async function refreshWorkers(){
         target.append(block);
     }
 }
+
+const MAX_TIDB_TABLES = 100;
+
+function taskEndpoint(role) {
+    const id = document.getElementById(`task-${role}-id`).value;
+    return state.dataSources.find(ds => ds.id === id);
+}
+
+function isTiDbDirect(source = taskEndpoint('source')) {
+    return source?.type === 'tidb' && source.captureEngine === 'tidb-cdc';
+}
+
+function isTiDbMappingTask() {
+    return isTiDbDirect() && taskEndpoint('sink')?.type === 'tidb';
+}
+
+function setNewTaskDefaults(opening) {
+    const direct = isTiDbDirect();
+    for (const [key, value] of [['name', direct ? 'TiDB 实时同步任务' : '达梦8实时同步任务'],
+                                ['prefix', direct ? 'ods_' : 'dm8_']]) {
+        const input = document.getElementById('task-' + key);
+        if (opening || input.value === input.defaultValue) input.value = value;
+        input.defaultValue = value;
+    }
+}
+
 async function openTaskModal(taskId) {
     const validSources = state.dataSources.filter(d => !SINK_ONLY_TYPES.includes(d.type) && (d.type !== 'oceanbase' || d.loadUrl));
     const validSinks = state.dataSources.filter(d => !SOURCE_ONLY_TYPES.includes(d.type));
@@ -1324,18 +1351,30 @@ async function openTaskModal(taskId) {
 
     const srcSel = document.getElementById('task-source-id');
     const sinkSel = document.getElementById('task-sink-id');
-    srcSel.innerHTML = validSources.map(d => `<option value="${esc(d.id)}">[${esc(d.type.toUpperCase())}] ${esc(d.name)}</option>`).join('');
+    srcSel.replaceChildren(...validSources.map(d => {
+        const engine = d.type === 'tidb' ? (isTiDbDirect(d) ? ' · TiKV 直连' : ' · TiCDC + Kafka') : '';
+        return new Option(`[${d.type.toUpperCase()}${engine}] ${d.name}`, d.id);
+    }));
     sinkSel.innerHTML = validSinks.map(d => `<option value="${esc(d.id)}">[${esc(d.type.toUpperCase())}] ${esc(d.name)}</option>`).join('');
 
     const existing = taskId ? state.tasks.find(t => t.id === taskId) : null;
     document.querySelectorAll('#task-form details').forEach(panel => { panel.open = false; });
     document.getElementById('task-modal-title').textContent = existing ? '编辑同步任务' : '新建实时同步任务';
     document.getElementById('task-id').value = existing ? existing.id : '';
-    document.getElementById('task-name').value = existing ? existing.name : '达梦8实时同步任务';
     if (existing) {
         srcSel.value = existing.sourceId;
         sinkSel.value = existing.sinkId;
+        document.getElementById('task-name').value = existing.name;
+        document.getElementById('task-prefix').value = existing.tablePrefix || '';
+    } else {
+        setNewTaskDefaults(true);
     }
+    state.tiDbNaming = null;
+    state.tiDbPatterns = existing && isTiDbMappingTask() ? {
+        tablePattern: existing.tiDbTablePattern || '', columnPattern: existing.tiDbColumnPattern || ''
+    } : null;
+    state.discoveredTables = [];
+    document.getElementById('table-search').value = '';
     state.tableColumns = new Map(Object.entries(existing?.tableColumns || {}));
     state.customMappings = new Map(Object.entries(existing?.customMappings || {}));
     state.mappingList = [];
@@ -1352,7 +1391,6 @@ async function openTaskModal(taskId) {
     state.selectedTables = new Set(existing ? (existing.tables || []) : []);
     state.batchTableKeys = {};
     state.editingTablePrimaryKeys = existing && existing.tablePrimaryKeys ? { ...existing.tablePrimaryKeys } : {};
-    document.getElementById('task-prefix').value = existing ? (existing.tablePrefix || '') : 'dm8_';
     document.getElementById('task-allow-shared-target').checked = !!existing?.allowSharedTarget;
     document.getElementById('task-startup-mode').value = existing ? (existing.startupMode || 'initial') : 'initial';
     document.getElementById('task-specific-scn').value = existing && existing.specificScn >= 0 ? existing.specificScn : '';
@@ -1372,7 +1410,9 @@ async function openTaskModal(taskId) {
     remoteFlink.disabled = state.user?.role !== 'ADMIN';
     const workerSelect=document.getElementById('task-worker-node');
     workerSelect.replaceChildren(new Option('控制台内置 / 远程 Flink',''),new Option('自动选择 Worker','AUTO'));
+    const taskRequest = state.taskOpenRequest = {};
     const nodes=await api('/api/workers').catch(()=>[]);
+    if (state.taskOpenRequest !== taskRequest) return;
     for(const n of nodes)workerSelect.add(new Option(n.id+' / '+(n.maintenance?'维护中':n.status)+' / '+n.active+'/'+n.capacity,n.id));
     const selected=existing?.workerNode||'';
     if(selected&&!Array.from(workerSelect.options).some(o=>o.value===selected))workerSelect.add(new Option(selected+'（未配置）',selected));
@@ -1400,7 +1440,7 @@ async function openTaskModal(taskId) {
     document.getElementById('task-modal').classList.remove('hidden');
     await Promise.all([
         loadSourceTablesForTask(),
-        loadSinkDatabasesForTask(existing ? existing.targetDatabase : 'ods_test', !!existing)
+        loadSinkDatabasesForTask(existing ? existing.targetDatabase : isTiDbMappingTask() ? null : 'ods_test', !!existing)
     ]);
 }
 
@@ -1415,13 +1455,16 @@ function updateStarRocksTextOption(value) {
 }
 
 function updateTaskParameterVisibility() {
-    const source = state.dataSources.find(d => d.id === document.getElementById('task-source-id').value);
-    const sink = state.dataSources.find(d => d.id === document.getElementById('task-sink-id').value);
+    const source = taskEndpoint('source');
+    const sink = taskEndpoint('sink');
+    const direct = isTiDbDirect(source);
     const dameng = source?.type === 'dameng';
     const starrocks = sink?.type === 'starrocks';
     const jdbc = !!sink && !['starrocks', 'doris', ...NON_JDBC_SINKS].includes(sink.type);
     const scopes = {
         dameng, starrocks, jdbc,
+        'tidb-direct': direct,
+        'tidb-mapping': direct && sink?.type === 'tidb',
         'direct-snapshot': source?.type === 'kingbase' || (dameng && source.captureEngine === 'debezium'),
         kingbase: source?.type === 'kingbase',
         postgres: sink?.type === 'postgres',
@@ -1435,6 +1478,10 @@ function updateTaskParameterVisibility() {
         const number = field.querySelector('input[type="number"]');
         if (number) number.disabled = !visible;
     });
+    const keyless = document.getElementById('task-allow-keyless');
+    keyless.disabled = direct || !jdbc || sink.type === 'oceanbase';
+    if (keyless.disabled) keyless.checked = false;
+    showTiDbPatterns();
     const startup = document.getElementById('task-startup-mode');
     const specific = startup.querySelector('[value="specific-offset"]');
     specific.hidden = specific.disabled = !dameng;
@@ -1452,35 +1499,49 @@ function toggleSpecificScn() {
 }
 
 async function loadSourceTablesForTask() {
+    const request = state.taskSourceRequest = {};
     const sourceId = document.getElementById('task-source-id').value;
     const picker = document.getElementById('task-table-picker');
-    picker.innerHTML = '正在连接达梦 8 实时拉取 Schema、表行数与主键信息...';
+    document.getElementById('selected-table-count').textContent = state.selectedTables.size;
+    picker.textContent = '正在拉取源表、表行数与主键信息…';
     try {
-        const tables = await api(`/api/datasources/${sourceId}/tables`);
-        if (document.getElementById('task-source-id').value !== sourceId) return;
+        const tables = await api(`/api/datasources/${encodeURIComponent(sourceId)}/tables`);
+        if (state.taskSourceRequest !== request) return;
         state.discoveredTables = tables;
         renderTaskTablePicker();
     } catch (e) {
-        picker.innerHTML = `<div class="alert-error">拉取源表失败: ${esc(e.message)}</div>`;
+        if (state.taskSourceRequest === request) picker.innerHTML = `<div class="alert-error">拉取源表失败: ${esc(e.message)}</div>`;
     }
+}
+
+function filteredTaskTables() {
+    const q = document.getElementById('table-search').value.trim().toLowerCase();
+    return q ? state.discoveredTables.filter(t => t.fullName.toLowerCase().includes(q)) : state.discoveredTables;
+}
+
+function selectedTiDbDatabase() {
+    return state.selectedTables.values().next().value?.split('.')[0];
 }
 
 function renderTaskTablePicker() {
     refreshMappingTables();
-    const q = (document.getElementById('table-search').value || '').trim().toLowerCase();
     const picker = document.getElementById('task-table-picker');
-    const filtered = state.discoveredTables.filter(t => !q || t.fullName.toLowerCase().includes(q));
+    const filtered = filteredTaskTables();
+    const direct = isTiDbDirect();
+    const database = direct && selectedTiDbDatabase();
     if (filtered.length === 0) {
         picker.innerHTML = '<div style="padding:12px;color:var(--muted)">未匹配到表</div>';
     } else {
         picker.innerHTML = filtered.map(t => {
             const checked = state.selectedTables.has(t.fullName);
+            const blocked = direct && !checked && (!t.hasPrimaryKey || state.selectedTables.size >= MAX_TIDB_TABLES
+                || (database && t.schema !== database));
             const pkBadge = t.hasPrimaryKey
                 ? `<span class="badge badge-PASS">PK: ${esc(t.primaryKeys.join(','))}</span>`
                 : `<span class="badge badge-WARN">无主键</span>`;
             return `
             <label class="picker-item ${checked ? 'selected' : ''}">
-                <input type="checkbox" ${checked ? 'checked' : ''} data-action="toggle-table" data-table="${esc(t.fullName)}">
+                <input type="checkbox" ${checked ? 'checked' : ''} ${blocked ? 'disabled' : ''} data-action="toggle-table" data-table="${esc(t.fullName)}">
                 <div>
                     <div class="tbl-name">${esc(t.fullName)}</div>
                     <div class="tbl-sub">${t.columnCount} 列 · ${t.rowCount >= 0 ? t.rowCount + ' 行' : '-'} ${pkBadge}</div>
@@ -1488,7 +1549,8 @@ function renderTaskTablePicker() {
             </label>`;
         }).join('');
     }
-    document.getElementById('selected-table-count').textContent = state.selectedTables.size;
+    document.getElementById('selected-table-count').textContent = direct
+        ? `${state.selectedTables.size} / ${MAX_TIDB_TABLES}` : state.selectedTables.size;
 }
 
 function toggleTablePick(fullName, checked) {
@@ -1498,11 +1560,24 @@ function toggleTablePick(fullName, checked) {
 }
 
 function selectTablesWithPk() {
-    state.discoveredTables.forEach(t => {
-        if (t.hasPrimaryKey && t.table !== 'LOG_MINING_FLUSH') {
-            state.selectedTables.add(t.fullName);
+    if (isTiDbDirect()) {
+        let database = selectedTiDbDatabase();
+        const additions = [];
+        for (const table of filteredTaskTables()) {
+            if (!table.hasPrimaryKey || state.selectedTables.has(table.fullName)) continue;
+            database ??= table.schema;
+            if (database !== table.schema) return showToast('TiKV 直连仅支持同一源库，请搜索「库名.」后再批量选择');
+            additions.push(table.fullName);
+            if (state.selectedTables.size + additions.length > MAX_TIDB_TABLES) {
+                return showToast(`最多选择 ${MAX_TIDB_TABLES} 张表，请缩小搜索范围或分任务同步`);
+            }
         }
-    });
+        for (const name of additions) state.selectedTables.add(name);
+    } else {
+        for (const t of state.discoveredTables) {
+            if (t.hasPrimaryKey && t.table !== 'LOG_MINING_FLUSH') state.selectedTables.add(t.fullName);
+        }
+    }
     renderTaskTablePicker();
 }
 
@@ -1523,9 +1598,6 @@ async function loadSinkDatabasesForTask(preferredDb = null, preserveReplica = fa
     document.getElementById('mapping-target').disabled = kafka;
     const dlq = document.getElementById('task-dlq');
     dlq.disabled = ['starrocks', 'doris', 'oceanbase', ...NON_JDBC_SINKS].includes(sinkType);
-    const keyless = document.getElementById('task-allow-keyless');
-    keyless.disabled = dlq.disabled;
-    if (keyless.disabled) keyless.checked = false;
     if (dlq.disabled) dlq.checked = false;
     const sel = document.getElementById('task-target-db');
     sel.replaceChildren(new Option('加载中…', ''));
@@ -1534,7 +1606,8 @@ async function loadSinkDatabasesForTask(preferredDb = null, preserveReplica = fa
         if (state.taskSinkRequest !== request) return;
         const dbs = res.databases || [];
         sel.replaceChildren(...dbs.map(db => new Option(db, db)));
-        if (preferredDb && dbs.includes(preferredDb)) sel.value = preferredDb;
+        const preferred = preferredDb || (isTiDbMappingTask() && taskEndpoint('sink').databaseName);
+        if (preferred && dbs.includes(preferred)) sel.value = preferred;
         if (!dbs.length) sel.replaceChildren(new Option('暂无可选目标', ''));
         if (!preserveReplica && res.recommendedReplicationNum) {
             document.getElementById('task-replica').value = res.recommendedReplicationNum;
@@ -1572,6 +1645,7 @@ function collectTaskForm() {
     const chunkSleepRaw = parseInt(document.getElementById('task-chunk-sleep-ms').value, 10);
     const sinkBatchRaw = parseInt(document.getElementById('task-sink-batch-size').value, 10);
     const tables = Array.from(state.selectedTables);
+    const patterns = isTiDbMappingTask() && state.tiDbPatterns;
     const tablePrimaryKeys = {};
     const discoveredMap = new Map(state.discoveredTables.map(t => [t.fullName, t.primaryKeys || []]));
     tables.forEach(tbl => {
@@ -1592,6 +1666,8 @@ function collectTaskForm() {
         tablePrimaryKeys,
         tableColumns: Object.fromEntries([...state.tableColumns].filter(([table]) => state.selectedTables.has(table))),
         customMappings: Object.fromEntries([...state.customMappings].filter(([table]) => state.selectedTables.has(table))),
+        tiDbTablePattern: patterns?.tablePattern || '',
+        tiDbColumnPattern: patterns?.columnPattern || '',
         dlqEnabled: document.getElementById('task-dlq').checked,
         allowKeyless: document.getElementById('task-allow-keyless').checked,
         postgresFencing: document.getElementById('task-postgres-fence').checked,
@@ -1646,6 +1722,248 @@ function inspectionFindingsMarkup(findings) {
     return (findings || []).map(item => `<p>${esc({BLOCKING: '需处理', WARNING: '风险', VERIFY: '待核实'}[item.severity] || item.severity)}
         ${item.field ? ' · ' + esc(item.field) : ''} · ${esc(item.message)}</p>`).join('');
 }
+
+const tiDbMappingField = name => document.getElementById('tidb-mapping-' + name);
+
+function showTiDbPatterns() {
+    const rules = state.tiDbPatterns;
+    document.getElementById('task-tidb-patterns').textContent = rules?.tablePattern || rules?.columnPattern
+        ? `保存时校验 · 表名 ${rules.tablePattern || '不限'} · 字段名 ${rules.columnPattern || '不限'}`
+        : '尚未设置额外的命名正则';
+}
+
+function openTiDbMapping() {
+    if (!isTiDbMappingTask()) return;
+    const draft = collectTaskForm();
+    if (!draft.tables.length) return showToast('请先勾选源表');
+    if (!draft.targetDatabase) return showToast('请先选择目标数据库');
+    state.tiDbMapping = {draft, snapshot: JSON.stringify(draft)};
+    tiDbMappingField('options').reset();
+    tiDbMappingField('prefix').value = draft.tablePrefix;
+    if (state.tiDbPatterns) {
+        tiDbMappingField('table-pattern').value = draft.tiDbTablePattern;
+        tiDbMappingField('column-pattern').value = draft.tiDbColumnPattern;
+    }
+    if (state.tiDbNaming) {
+        const naming = state.tiDbNaming;
+        tiDbMappingField('strip').value = naming.stripPrefix;
+        tiDbMappingField('prefix').value = naming.prefix;
+        tiDbMappingField('case').value = naming.letterCase;
+        tiDbMappingField('snake').checked = naming.snakeCase;
+        tiDbMappingField('renames').value = Object.entries(naming.renames).map(([src, target]) => `${src}=${target}`).join('\n');
+    }
+    tiDbMappingField('scope').textContent = `已选 ${draft.tables.length} 张表 · ${selectedTiDbDatabase()} → ${draft.targetDatabase}`;
+    invalidateTiDbMapping('请预览命名结果，或导入已编辑的映射工作簿。');
+    document.getElementById('task-modal').inert = true;
+    tiDbMappingField('modal').classList.remove('hidden');
+    tiDbMappingField('modal').querySelector('.modal-box').scrollTop = 0;
+    tiDbMappingField('strip').focus({preventScroll:true});
+}
+
+function tiDbMappingOptions(importing) {
+    const renames = Object.create(null);
+    if (!importing) {
+        for (const line of tiDbMappingField('renames').value.split('\n')) {
+            if (!line.trim()) continue;
+            const [source, target, extra] = line.split('=').map(part => part.trim());
+            if (!source || !target || extra !== undefined) throw new Error('字段字典每行须为「源字段=目标字段」');
+            if (Object.hasOwn(renames, source)) throw new Error(`字段字典重复指定了 ${source}`);
+            renames[source] = target;
+        }
+    }
+    return {
+        stripPrefix: tiDbMappingField('strip').value,
+        prefix: tiDbMappingField('prefix').value,
+        letterCase: tiDbMappingField('case').value,
+        snakeCase: tiDbMappingField('snake').checked,
+        preserveExisting: tiDbMappingField('preserve').checked,
+        renames,
+        tablePattern: tiDbMappingField('table-pattern').value.trim(),
+        columnPattern: tiDbMappingField('column-pattern').value.trim()
+    };
+}
+
+function updateTiDbMappingActions() {
+    const view = state.tiDbMapping;
+    for (const button of document.querySelectorAll('#tidb-mapping-modal .tidb-mapping-actions button')) {
+        button.disabled = !!view?.request;
+    }
+    tiDbMappingField('apply').disabled = !view?.rows || !!view.request
+        || (view.overwrite && !tiDbMappingField('confirm').checked);
+}
+
+function invalidateTiDbMapping(message) {
+    const view = state.tiDbMapping;
+    if (!view) return;
+    view.request?.abort();
+    view.request = view.rows = null;
+    tiDbMappingField('rows').replaceChildren();
+    tiDbMappingField('confirm').checked = false;
+    tiDbMappingField('overwrite').classList.add('hidden');
+    tiDbMappingField('status').textContent = message;
+    updateTiDbMappingActions();
+}
+
+function tiDbDraftCurrent(view) {
+    return isTiDbMappingTask() && view.snapshot === JSON.stringify(collectTaskForm());
+}
+
+function readTiDbWorkbook(file) {
+    if (!/\.xlsx$/i.test(file.name) || !file.size || file.size > 8 * 1024 * 1024) {
+        throw new Error('请选择非空的 .xlsx 工作簿，文件不能超过 8 MiB');
+    }
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
+        reader.onerror = () => reject(new Error('读取工作簿失败，请检查文件是否可用'));
+        reader.readAsDataURL(file);
+    });
+}
+
+function downloadTiDbWorkbook(workbook) {
+    const binary = atob(workbook);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([bytes], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+    link.download = 'tidb-mapping.xlsx';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+function renderTiDbMapping(view, result, options, file) {
+    const {draft} = view;
+    const pending = new Set(draft.tables);
+    let changes = 0;
+    let errors = 0;
+    const list = document.createDocumentFragment();
+    for (const row of result.rows) {
+        if (!pending.delete(row.table)) throw new Error('预览与当前选表不一致，请重新预览');
+        const oldTarget = draft.customMappings[row.table];
+        const oldColumns = draft.tableColumns[row.table];
+        const changed = (oldTarget && oldTarget !== row.target)
+            || (oldColumns && JSON.stringify(oldColumns) !== JSON.stringify(row.columns));
+        if (changed) changes++;
+        if (row.issues.length) errors++;
+        const card = document.createElement('article');
+        card.className = 'task-incident';
+        const fields = Object.keys(row.columns);
+        card.innerHTML = `<strong>${esc(row.table)} → ${esc(row.target)}</strong>
+            <p>源主键 ${esc(row.keys.join('、') || '未识别')} · 同步 ${fields.length} 个字段${changed ? ' · 将替换已有映射' : ''}</p>
+            ${row.issues.map(issue => `<p class="tidb-mapping-issue">${esc(issue)}</p>`).join('')}`;
+        if (fields.length) {
+            const detail = document.createElement('details');
+            detail.innerHTML = '<summary>查看字段映射</summary>';
+            detail.addEventListener('toggle', () => {
+                if (!detail.open) return;
+                const table = document.createElement('table');
+                table.className = 'data-table';
+                table.innerHTML = `<thead><tr><th>源字段</th><th>目标字段</th></tr></thead><tbody>${fields.map(name =>
+                    `<tr><td>${esc(name)}${row.keys.includes(name) ? '（主键）' : ''}</td><td>${esc(row.columns[name])}</td></tr>`
+                ).join('')}</tbody>`;
+                detail.append(table);
+            }, {once:true});
+            card.append(detail);
+        }
+        list.append(card);
+    }
+    if (pending.size) throw new Error('预览缺少部分选表，请重新预览');
+    const valid = result.valid && !errors;
+    const status = tiDbMappingField('status');
+    const source = file ? `Excel 导入 · ${file.name}` : '规则预览';
+    status.textContent = `${source} · 共 ${result.rows.length} 张表 · ` + (valid ? '校验通过，可应用到草稿。' : `${errors} 张表需修正，请核对后重新预览。`);
+    tiDbMappingField('rows').replaceChildren(list);
+    if (valid) {
+        view.rows = result.rows;
+        view.options = options;
+        view.importing = !!file;
+        view.overwrite = changes > 0 || !!draft.customProjection;
+        if (view.overwrite) {
+            tiDbMappingField('warning').textContent = '确认' + [changes ? `替换 ${changes} 张表已有的映射` : '',
+                draft.customProjection ? '所选表使用字段映射覆盖自定义投影' : ''].filter(Boolean).join('，');
+            tiDbMappingField('overwrite').classList.remove('hidden');
+        }
+    }
+    status.scrollIntoView({block:'start'});
+}
+
+async function requestTiDbMapping(operation, file) {
+    const view = state.tiDbMapping;
+    if (!view || view.request) return;
+    const exporting = operation === 'export';
+    const status = tiDbMappingField('status');
+    const previous = status.textContent;
+    if (exporting) status.textContent = '正在生成工作簿…';
+    else invalidateTiDbMapping(file ? '正在读取工作簿并校验映射…' : '正在读取源表结构并检查命名和路由…');
+    const request = view.request = new AbortController();
+    updateTiDbMappingActions();
+    try {
+        const options = tiDbMappingOptions(!!file);
+        const payload = {draft:view.draft, ...options};
+        if (file) payload.workbook = await readTiDbWorkbook(file);
+        if (request.signal.aborted) return;
+        if (!tiDbDraftCurrent(view)) return invalidateTiDbMapping('任务草稿已变化，请关闭后重新打开映射。');
+        const result = await api(`/api/tasks/tidb-mapping/${operation}`, {
+            method:'POST', body:JSON.stringify(payload), signal:request.signal
+        });
+        if (request.signal.aborted) return;
+        if (!tiDbDraftCurrent(view)) return invalidateTiDbMapping('任务草稿已变化，请关闭后重新打开映射。');
+        if (exporting) {
+            downloadTiDbWorkbook(result.workbook);
+            status.textContent = previous;
+            showToast('已按命名规则导出工作簿');
+        } else {
+            renderTiDbMapping(view, result, options, file);
+        }
+    } catch (error) {
+        if (request.signal.aborted) return;
+        if (exporting) {
+            status.textContent = previous;
+            showToast('导出失败 · ' + error.message);
+        } else {
+            status.textContent = error.message;
+            status.scrollIntoView({block:'nearest'});
+        }
+    } finally {
+        if (view.request === request) {
+            view.request = null;
+            updateTiDbMappingActions();
+        }
+    }
+}
+
+function applyTiDbMapping() {
+    const view = state.tiDbMapping;
+    if (!view?.rows || tiDbMappingField('apply').disabled) return;
+    if (!tiDbDraftCurrent(view) || JSON.stringify(view.options) !== JSON.stringify(tiDbMappingOptions(view.importing))) {
+        invalidateTiDbMapping('任务草稿或命名规则已变化，请重新打开映射并预览。');
+        return;
+    }
+    const rows = view.rows;
+    for (const row of rows) {
+        state.batchTableKeys[row.table] = row.keys;
+        state.customMappings.set(row.table, row.target);
+        state.tableColumns.set(row.table, row.columns);
+    }
+    const {tablePattern, columnPattern} = view.options;
+    state.tiDbPatterns = {tablePattern, columnPattern};
+    if (!view.importing) state.tiDbNaming = view.options;
+    showTiDbPatterns();
+    refreshMappingTables();
+    displayMapping();
+    closeModal('tidb-mapping-modal');
+    document.getElementById('task-mapping-panel').open = true;
+    document.getElementById('mapping-table').focus();
+    showToast(`已将 ${rows.length} 张表的映射应用到草稿，请核对后保存同步任务`);
+}
+
+tiDbMappingField('options').addEventListener('input', () => invalidateTiDbMapping('规则已修改，请重新预览或导入。'));
+tiDbMappingField('confirm').addEventListener('change', updateTiDbMappingActions);
+tiDbMappingField('file').addEventListener('change', event => {
+    const file = event.target.files[0];
+    event.target.value = '';
+    if (file) requestTiDbMapping('import', file);
+});
 
 function openBatchTableConfig() {
     const draft = collectTaskForm();
@@ -3313,6 +3631,7 @@ function refreshMappingTables() {
 }
 
 function displayMapping() {
+    state.mappingColumnRequest = null;
     const table = document.getElementById('mapping-table').value;
     document.getElementById('mapping-target').value = state.customMappings.get(table) || '';
     state.mappingList = Object.keys(state.tableColumns.get(table) || {});
@@ -3323,7 +3642,7 @@ function renderMappingColumns(table) {
     const container = document.getElementById('mapping-columns');
     container.replaceChildren();
     const mapped = state.tableColumns.get(table);
-    const keys = state.discoveredTables.find(item => item.fullName === table)?.primaryKeys
+    const keys = state.batchTableKeys[table] || state.discoveredTables.find(item => item.fullName === table)?.primaryKeys
         || state.editingTablePrimaryKeys[table] || [];
     for (const source of state.mappingList) {
         const line = document.createElement('div');
@@ -3336,7 +3655,7 @@ function renderMappingColumns(table) {
         label.append(included, ' ' + source + (included.disabled ? '（主键）' : ''));
         const target = document.createElement('input');
         target.type = 'text';
-        target.value = mapped?.[source] ?? source;
+        target.value = mapped && Object.hasOwn(mapped, source) ? mapped[source] : source;
         target.disabled = !included.checked;
         target.setAttribute('aria-label', source + ' 的目标字段名');
         const save = () => {
@@ -3361,9 +3680,10 @@ async function loadMappingColumns() {
     const sourceId = document.getElementById('task-source-id').value;
     const table = select.value;
     if (!table) throw new Error('请先选择源表');
+    const request = state.mappingColumnRequest = {};
     const columns = await api('/api/datasources/' + encodeURIComponent(sourceId)
         + '/columns?table=' + encodeURIComponent(table));
-    if (select.value !== table || document.getElementById('task-source-id').value !== sourceId) return;
+    if (state.mappingColumnRequest !== request || select.value !== table || document.getElementById('task-source-id').value !== sourceId) return;
     state.mappingList = columns;
     renderMappingColumns(table);
 }
@@ -4158,6 +4478,16 @@ function closeModal(id) {
     if (id === 'task-trends-modal') state.taskTrends = null;
     if (id === 'task-wal-modal') state.taskWal = null;
     if (id === 'batch-table-config-modal') state.batchTableConfig = null;
+    if (id === 'task-modal') {
+        state.taskOpenRequest = state.taskSourceRequest = state.taskSinkRequest = state.mappingColumnRequest = null;
+        if (state.tiDbMapping) closeModal('tidb-mapping-modal');
+    }
+    if (id === 'tidb-mapping-modal') {
+        invalidateTiDbMapping('');
+        state.tiDbMapping = null;
+        document.getElementById('task-modal').inert = false;
+        document.getElementById('open-tidb-mapping').focus({preventScroll:true});
+    }
     if (id === 'task-group-modal') state.taskGrouping = null;
     if (id === 'task-change-modal') state.taskChange = null;
     if (id === 'task-schema-modal') state.taskSchema = null;
@@ -4234,7 +4564,7 @@ document.addEventListener('click', e => {
         case 'clear-tables': clearSelectedTables(); break;
         case 'reload-source-tables': loadSourceTablesForTask(); break;
         case 'create-target-db': promptCreateSrDb(); break;
-        case 'preview-yaml': previewTaskYaml(); break;
+        case 'preview-yaml': previewTaskYaml().catch(error => showToast(error.message)); break;
         case 'copy-text-modal': copyTextModal(); break;
         case 'diag-ds': runDataSourceDiagnostic(id); break;
         case 'edit-ds': editDataSource(id); break;
@@ -4261,6 +4591,11 @@ document.addEventListener('click', e => {
         case 'clear-task-selection': selectedTaskIds.clear(); updateTaskSelection(); break;
         case 'batch-start-tasks': operateSelectedTasks(true).catch(error => showToast(error.message)); break;
         case 'batch-stop-tasks': operateSelectedTasks(false).catch(error => showToast(error.message)); break;
+        case 'open-tidb-mapping': openTiDbMapping(); break;
+        case 'preview-tidb-mapping': requestTiDbMapping('preview'); break;
+        case 'export-tidb-mapping': requestTiDbMapping('export'); break;
+        case 'import-tidb-mapping': tiDbMappingField('file').click(); break;
+        case 'apply-tidb-mapping': applyTiDbMapping(); break;
         case 'open-batch-table-config': openBatchTableConfig(); break;
         case 'preview-batch-table-config': previewBatchTableConfig().catch(error => showToast(error.message)); break;
         case 'apply-batch-table-config': applyBatchTableConfig(); break;
@@ -4434,6 +4769,9 @@ document.getElementById('ds-type').addEventListener('change', () => onDataSource
 document.getElementById('ds-capture-engine').addEventListener('change',
     () => refreshEndpointFields(!!document.getElementById('ds-id').value));
 document.getElementById('task-source-id').addEventListener('change', () => {
+    state.tiDbPatterns = state.tiDbNaming = null;
+    if (!document.getElementById('task-id').value) setNewTaskDefaults(false);
+    document.getElementById('table-search').value = '';
     updateStarRocksTextOption();
     updateTaskParameterVisibility();
     state.selectedTables.clear();

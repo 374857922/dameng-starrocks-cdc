@@ -6,6 +6,8 @@
 
 ## 近期新增功能
 
+[TiDB 多表同步架构、开发与使用指南](docs/TIDB_MULTI_TABLE.md) · 一个 Flink 作业采集同库 1～100 张表，按数据中心规范批量改名，支持 Excel 复核和逐表检查点恢复。请使用完整版镜像。
+
 | 功能 | 使用方式与能力 |
 |---|---|
 | 任务上线与批量启停 | 任务列表支持批量启停、全量启动排队和逐表进度；「更多操作」提供上线体检、启动预检与目标路由冲突检查，任务编辑时可预览配置变更。 |
@@ -60,7 +62,7 @@ Doris 联调环境需设置 `CDC_ENABLE_DORIS=true` 后启动控制台，配置 
 |---|---|---|
 | Db2 源 | 主机、端口（默认 50000）、数据库名、账号密码 | 源表须启用 ASN 捕获，并有主键。启动模式为 `initial` 或 `latest-offset`。不同步 DDL。 |
 | Vitess 源 | VTGate MySQL 主机和端口（用于选表）、Keyspace、VTGate gRPC 地址 | 只支持 `latest-offset`，并行度 1，表须属于该 Keyspace 并有主键。不同步 DDL。 |
-| TiDB 源（采集方式选「官方 TiDB CDC」） | SQL 主机和端口（用于选表）、PD 地址（多个用逗号分隔） | 每个任务一张表，启动模式为 `initial` 或 `latest-offset`，表须有主键。不同步 DDL。 |
+| TiDB 源（采集方式选「官方 TiDB CDC」） | SQL 主机和端口（用于选表）、PD 地址（多个用逗号分隔） | 每个任务支持同库 1–100 张有主键的表，使用 `initial` 或 `latest-offset`。不同步 DDL。TiDB 目标可[批量生成和导入数据中心映射](docs/CONSOLE_OPERATIONS_MANUAL.md#tidb-直连与数据中心映射)。 |
 | Paimon / Iceberg 目标 | 仓库路径；Hive Metastore 主机和端口可留空 | 主机留空时 Paimon 使用 `filesystem`，Iceberg 使用 `hadoop` Catalog；填写后使用 Hive Metastore。 |
 | Hudi 目标 | 表根路径 | 写入 MERGE_ON_READ 表。 |
 | Fluss 目标 | 主机和端口（默认 9123） | 填写账号后使用 SASL/PLAIN。 |

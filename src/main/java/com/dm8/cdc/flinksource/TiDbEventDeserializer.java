@@ -1,14 +1,10 @@
 package com.dm8.cdc.flinksource;
 
-import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.cdc.common.data.RecordData;
 import org.apache.flink.cdc.common.event.CreateTableEvent;
 import org.apache.flink.cdc.common.event.DataChangeEvent;
 import org.apache.flink.cdc.common.event.Event;
 import org.apache.flink.cdc.common.event.TableId;
-import org.apache.flink.cdc.connectors.tidb.TiKVChangeEventDeserializationSchema;
-import org.apache.flink.cdc.connectors.tidb.TiKVSnapshotEventDeserializationSchema;
-import org.apache.flink.cdc.runtime.typeutils.EventTypeInfo;
 import org.apache.flink.util.Collector;
 import org.tikv.common.TiConfiguration;
 import org.tikv.common.TiSession;
@@ -30,33 +26,21 @@ import org.tikv.shade.com.google.protobuf.ByteString;
  * with a non-integer primary key are not supported. DDL is not observed: the cached table definition is used until
  * the job restarts.
  */
-final class TiDbEventDeserializer
-        implements TiKVSnapshotEventDeserializationSchema<Event>, TiKVChangeEventDeserializationSchema<Event> {
-    private static final long serialVersionUID = 1L;
-
-    private final TiConfiguration tiConf;
+final class TiDbEventDeserializer {
     private final TableId tableId;
-    private transient TiDbTableConverter converter;
-    private transient boolean announced;
+    private final TiDbTableConverter converter;
+    private boolean announced;
 
-    TiDbEventDeserializer(TiConfiguration tiConf, TableId tableId) {
-        this.tiConf = tiConf;
-        this.tableId = tableId;
-    }
-
-    /** Uses an already known table definition instead of reading it from PD. */
     TiDbEventDeserializer(TableId tableId, TiTableInfo table) {
-        this(null, tableId);
+        this.tableId = tableId;
         this.converter = new TiDbTableConverter(tableId, table);
     }
 
-    @Override
-    public void deserialize(Kvrpcpb.KvPair pair, Collector<Event> out) throws Exception {
+    void deserialize(Kvrpcpb.KvPair pair, Collector<Event> out) throws Exception {
         emit(DataChangeEvent.insertEvent(tableId, decode(pair.getKey(), pair.getValue())), out);
     }
 
-    @Override
-    public void deserialize(Cdcpb.Event.Row row, Collector<Event> out) throws Exception {
+    void deserialize(Cdcpb.Event.Row row, Collector<Event> out) throws Exception {
         boolean hasOldValue = row.getOldValue() != null && !row.getOldValue().isEmpty();
         switch (row.getOpType()) {
             case DELETE -> {
@@ -72,7 +56,7 @@ final class TiDbEventDeserializer
                     return;
                 }
                 RecordData before = decode(row.getKey(), row.getOldValue());
-                if (converter().samePrimaryKey(before, after)) {
+                if (converter.samePrimaryKey(before, after)) {
                     emit(DataChangeEvent.updateEvent(tableId, before, after), out);
                 } else {
                     // Same row handle, new primary key (non-clustered table): upsert sinks write only after().
@@ -86,24 +70,16 @@ final class TiDbEventDeserializer
     }
 
     private RecordData decode(ByteString key, ByteString value) throws Exception {
-        TiDbTableConverter table = converter();
         long handle = RowKey.decode(key.toByteArray()).getHandle();
-        return table.toRecord(TableCodec.decodeObjects(value.toByteArray(), handle, table.tableInfo()));
+        return converter.toRecord(TableCodec.decodeObjects(value.toByteArray(), handle, converter.tableInfo()));
     }
 
     private void emit(DataChangeEvent event, Collector<Event> out) {
         if (!announced) {
-            out.collect(new CreateTableEvent(tableId, converter().schema()));
+            out.collect(new CreateTableEvent(tableId, converter.schema()));
             announced = true;
         }
         out.collect(event);
-    }
-
-    private TiDbTableConverter converter() {
-        if (converter == null) {
-            converter = new TiDbTableConverter(tableId, readTable(tiConf, tableId));
-        }
-        return converter;
     }
 
     static TiTableInfo readTable(TiConfiguration tiConf, TableId tableId) {
@@ -118,10 +94,5 @@ final class TiDbEventDeserializer
         } catch (Exception e) {
             throw new IllegalStateException("Cannot read TiDB table definition of " + tableId, e);
         }
-    }
-
-    @Override
-    public TypeInformation<Event> getProducedType() {
-        return new EventTypeInfo();
     }
 }

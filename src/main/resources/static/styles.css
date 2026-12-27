@@ -1554,7 +1554,83 @@ textarea:focus {
     margin-bottom: 12px;
 }
 
-.task-config .modal-footer {
+#mapping-columns .form-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: center;
+    margin-top: 5px;
+    overflow-wrap: anywhere;
+}
+
+#task-table-picker .picker-item:has(input:disabled) {
+    cursor: not-allowed;
+    opacity: 0.65;
+}
+
+.tidb-direct-note {
+    padding: 8px 12px;
+    color: var(--code-text);
+    font-size: 13px;
+}
+
+.tidb-mapping-entry {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 13px;
+}
+
+.tidb-mapping-entry > div {
+    flex: 1 1 300px;
+    overflow-wrap: anywhere;
+}
+
+#task-tidb-patterns,
+#tidb-mapping-modal small,
+.tidb-mapping-help {
+    font-size: 12px;
+    color: var(--muted);
+}
+
+#tidb-mapping-modal .form-group {
+    min-width: 0;
+    font-size: 13px;
+}
+
+#tidb-mapping-modal summary {
+    cursor: pointer;
+}
+
+.tidb-mapping-actions {
+    margin-bottom: 10px;
+}
+
+#tidb-mapping-status,
+#tidb-mapping-scope {
+    overflow-wrap: anywhere;
+}
+
+#tidb-mapping-rows .tidb-mapping-issue,
+#tidb-mapping-overwrite {
+    color: var(--danger);
+}
+
+#tidb-mapping-rows .data-table td {
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+#tidb-mapping-modal .modal-footer {
+    align-items: center;
+}
+
+#tidb-mapping-overwrite {
+    margin-right: auto;
+}
+
+.task-config .modal-footer,
+#tidb-mapping-modal .modal-footer {
     position: sticky;
     bottom: -20px;
     padding: 12px 0;

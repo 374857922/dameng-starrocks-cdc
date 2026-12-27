@@ -1,5 +1,6 @@
 package com.dm8.cdc.platform.service;
 
+import com.dm8.cdc.flinksource.TiDbSelection;
 import com.dm8.cdc.platform.model.PlatformModels;
 import com.dm8.cdc.sink.starrocks.SqlServerStarRocksSinkFactory;
 import java.util.ArrayList;
@@ -145,6 +146,7 @@ public final class PipelineYamlBuilder {
                 .append("\n");
         if (ConnectorTypes.isTiDbCdc(src)) {
             appendTiDbCdcSource(sb, src, sourceTables, startupMode);
+            if ("tidb".equals(sinkType)) TiDbMappingService.validateTargets(src, sink, task);
         } else if ("tidb".equals(srcType)) {
             appendTiDbSource(sb, task, sinkType, handoffKafka);
         } else if ("db2".equals(srcType)) {
@@ -419,7 +421,7 @@ public final class PipelineYamlBuilder {
                     .append(task.sinkEventMaxMiB * 1048576L)
                     .append("\n");
             sb.append("  auto-create-table: ")
-                    .append(!"tidb".equals(srcType) && task.autoCreateTable)
+                    .append(!ConnectorTypes.isTiDbHandoffSource(src) && task.autoCreateTable)
                     .append("\n");
             if (task.dlqEnabled) {
                 sb.append("  sink.dlq-enabled: true\n");
@@ -430,7 +432,7 @@ public final class PipelineYamlBuilder {
         }
 
         // -------- TRANSFORM (地市标识注入 / 字段改写 / 联合主键 / 行过滤) --------
-        appendTransformSection(sb, sourceTables, task);
+        appendTransformSection(sb, sourceTables, task, ConnectorTypes.isTiDbCdc(src));
 
         // -------- ROUTE --------
         if (!"kafka".equals(sinkType) && !sourceTables.isEmpty()) {
@@ -507,21 +509,12 @@ public final class PipelineYamlBuilder {
             StringBuilder sb, PlatformModels.DataSourceConfig src, List<String> tables, String startupMode) {
         DiagnosticService.validateDataSourceConfig(src);
         requireStartupMode(startupMode, Set.of("initial", "latest-offset"), "TiDB CDC");
-        if (tables.size() != 1) {
-            throw new IllegalArgumentException("TiDB CDC 每个任务只能选择一张表");
-        }
-        String table = tables.get(0).trim();
-        int dot = table.indexOf('.');
-        if (dot < 1 || dot == table.length() - 1 || table.indexOf('.', dot + 1) >= 0) {
-            throw new IllegalArgumentException("TiDB CDC 源表须为 库名.表名");
-        }
+        String database = TiDbSelection.database(tables);
         sb.append("  pd-addresses: ")
                 .append(yamlScalar(DiagnosticService.tiDbPdAddresses(src.loadUrl)))
                 .append("\n");
-        sb.append("  database-name: ")
-                .append(yamlScalar(table.substring(0, dot)))
-                .append("\n");
-        sb.append("  tables: ").append(yamlScalar(table)).append("\n");
+        sb.append("  database-name: ").append(yamlScalar(database)).append("\n");
+        sb.append("  tables: ").append(yamlScalar(String.join(",", tables))).append("\n");
         sb.append("  scan.startup.mode: ").append(yamlScalar(startupMode)).append("\n");
     }
 
@@ -740,7 +733,7 @@ public final class PipelineYamlBuilder {
      * 自定义 SQL 投影表达式及行级过滤条件（{@code filter}）。
      */
     private static void appendTransformSection(
-            StringBuilder sb, List<String> sourceTables, PlatformModels.SyncTaskConfig task) {
+            StringBuilder sb, List<String> sourceTables, PlatformModels.SyncTaskConfig task, boolean tiKv) {
         boolean hasCityCol = !isBlank(task.cityTagColumn);
         boolean hasCityNameCol = !isBlank(task.cityNameColumn);
         boolean hasCustomProj = !isBlank(task.customProjection);
@@ -796,7 +789,9 @@ public final class PipelineYamlBuilder {
                     if (!names.add(target.toLowerCase(Locale.ROOT))) {
                         throw new IllegalArgumentException("目标字段重复: " + target);
                     }
-                    entries.add("`" + source + "` AS `" + target + "`");
+                    // TiColumnInfo uses CIStr.getL(), whereas information_schema preserves spelling.
+                    String input = tiKv ? source.toLowerCase(Locale.ROOT) : source;
+                    entries.add("`" + input + "` AS `" + target + "`");
                 });
                 projection.remove(0);
                 projection.addAll(0, entries);

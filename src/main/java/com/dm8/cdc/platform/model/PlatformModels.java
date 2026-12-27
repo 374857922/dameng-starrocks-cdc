@@ -49,6 +49,8 @@ public final class PlatformModels {
         public boolean allowSharedTarget;
         public Map<String, String> customMappings = new LinkedHashMap<>();
         public Map<String, Map<String, String>> tableColumns = new LinkedHashMap<>();
+        public String tiDbTablePattern = "";
+        public String tiDbColumnPattern = "";
         public boolean dlqEnabled;
         public Boolean truncateOversizedStarRocksText; // null uses the route default
         public boolean postgresFencing; // opt-in managed PostgreSQL lease, fixed schema only

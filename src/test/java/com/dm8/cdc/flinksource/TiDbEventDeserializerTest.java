@@ -15,6 +15,8 @@ import org.apache.flink.cdc.common.event.TableId;
 import org.apache.flink.cdc.common.types.DataTypes;
 import org.apache.flink.util.Collector;
 import org.junit.jupiter.api.Test;
+import org.tikv.common.codec.Codec;
+import org.tikv.common.codec.CodecDataInput;
 import org.tikv.common.codec.TableCodec;
 import org.tikv.common.key.RowKey;
 import org.tikv.common.meta.CIStr;
@@ -89,6 +91,44 @@ class TiDbEventDeserializerTest {
         var delete = (DataChangeEvent) events.get(4);
         assertEquals(OperationType.DELETE, delete.op());
         assertEquals(8L, delete.before().getLong(0));
+    }
+
+    @Test
+    void wireBoundsPreserveTableIdsWhoseLowByteLooksLikeAPaddingMarker() {
+        for (long tableId : new long[] {248, 250, 252, 254, 256}) {
+            var range = org.apache.flink.cdc.connectors.tidb.table.utils.TableKeyRangeUtils.getTableKeyRange(tableId);
+            for (var raw : List.of(range.getStart(), range.getEnd())) {
+                var input = new CodecDataInput(TiKvJobSession.encodeBound(raw));
+                assertArrayEquals(raw.toByteArray(), Codec.BytesCodec.readBytes(input));
+            }
+        }
+    }
+
+    @Test
+    void checkpointsOnlyResolvedTransactionsAndReplaysDeletesOnce() throws Exception {
+        var decoder = new TiDbEventDeserializer(ORDERS, table(true, COLUMNS));
+        var changes = new TiKvChanges();
+        List<Event> events = new ArrayList<>();
+        var out = collector(events);
+        var put = change(Cdcpb.Event.Row.OpType.PUT, 7, value(7, "alice", "12.34"), null)
+                .toBuilder().setType(Cdcpb.Event.LogType.PREWRITE).setStartTs(5).build();
+        var delete = change(Cdcpb.Event.Row.OpType.DELETE, 8, null, value(8, "bob", "1.00"))
+                .toBuilder().setType(Cdcpb.Event.LogType.COMMITTED).setStartTs(5).setCommitTs(10).build();
+        changes.accept(delete, 4);
+        changes.accept(put, 4);
+        changes.accept(put.toBuilder().setType(Cdcpb.Event.LogType.COMMIT).setCommitTs(10).clearValue().build(), 4);
+        changes.emitThrough(9, decoder, out);
+        assertTrue(events.isEmpty());
+        changes.emitThrough(10, decoder, out);
+        changes.accept(delete, 10);
+        changes.emitThrough(11, decoder, out);
+        assertEquals(List.of(OperationType.INSERT, OperationType.DELETE), events.stream()
+                .filter(DataChangeEvent.class::isInstance).map(e -> ((DataChangeEvent) e).op()).toList());
+        assertEquals(8L, ((DataChangeEvent) events.get(2)).before().getLong(0));
+        changes.accept(put.toBuilder().setStartTs(12).build(), 11);
+        changes.accept(put.toBuilder().setStartTs(12).setType(Cdcpb.Event.LogType.ROLLBACK).build(), 11);
+        changes.emitThrough(15, decoder, out);
+        assertEquals(3, events.size());
     }
 
     @Test
