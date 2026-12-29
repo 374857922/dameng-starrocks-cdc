@@ -65,6 +65,13 @@
               small
               background
             />
+            <div class="backup-box">
+              <h3>跨环境配置迁移向导（推荐）</h3>
+              <p>面向开发 → 测试 → 生产迁移：支持批量替换主机网段/库名、按需勾选任务、补填生产密码与 Dry-Run 差异预检。</p>
+              <el-button type="primary" plain :disabled="auth.isStandby" @click="migrationOpen = true">
+                打开跨环境迁移向导
+              </el-button>
+            </div>
           </div>
         </el-tab-pane>
 
@@ -136,6 +143,13 @@
               small
               background
             />
+            <div class="backup-box">
+              <h3>跨环境配置迁移向导（推荐）</h3>
+              <p>面向开发 → 测试 → 生产迁移：支持批量替换主机网段/库名、按需勾选任务、补填生产密码与 Dry-Run 差异预检。</p>
+              <el-button type="primary" plain :disabled="auth.isStandby" @click="migrationOpen = true">
+                打开跨环境迁移向导
+              </el-button>
+            </div>
           </div>
         </el-tab-pane>
 
@@ -165,6 +179,13 @@
                 </el-button>
               </div>
               <pre v-if="backupPreviewText" class="backup-preview mono">{{ backupPreviewText }}</pre>
+            </div>
+            <div class="backup-box">
+              <h3>跨环境配置迁移向导（推荐）</h3>
+              <p>面向开发 → 测试 → 生产迁移：支持批量替换主机网段/库名、按需勾选任务、补填生产密码与 Dry-Run 差异预检。</p>
+              <el-button type="primary" plain :disabled="auth.isStandby" @click="migrationOpen = true">
+                打开跨环境迁移向导
+              </el-button>
             </div>
           </div>
         </el-tab-pane>
@@ -209,6 +230,8 @@
         <el-button type="primary" :loading="creatingUser" @click="submitCreateUser">创建</el-button>
       </template>
     </el-dialog>
+
+    <ConfigMigrationWizard v-model="migrationOpen" />
   </div>
 </template>
 
@@ -218,9 +241,11 @@ import { ElMessage } from 'element-plus';
 import { AuditEntry, platformApi, SafeUserItem } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
 import PlatformGovernancePanel from '@/components/PlatformGovernancePanel.vue';
+import ConfigMigrationWizard from '@/components/ConfigMigrationWizard.vue';
 
 const auth = useAuthStore();
 const activeTab = ref('users');
+const migrationOpen = ref(false);
 
 // Users
 const usersLoading = ref(false);

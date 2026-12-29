@@ -1,6 +1,7 @@
 package com.dm8.cdc.platform.web;
 
 import com.dm8.cdc.platform.model.PlatformModels;
+import com.dm8.cdc.platform.service.AlertCenterService;
 import com.dm8.cdc.platform.service.AuditLog;
 import com.dm8.cdc.platform.service.AuthService;
 import com.dm8.cdc.platform.service.DiagnosticService;
@@ -99,6 +100,7 @@ public class CdcWebServer implements WebContext {
     private final WebMetricsHandler metricsHandler;
     private final AuthWebHandler authHandler;
     private final TiDbMirrorService mirror;
+    private final AlertCenterService alerts;
     private final JdbcBatchWebHandler jdbcBatchHandler;
     private final NonCdcScheduleWebHandler nonCdcScheduleHandler;
     private final StarRocksLoadOpsWebHandler starRocksLoadOpsHandler;
@@ -140,6 +142,7 @@ public class CdcWebServer implements WebContext {
             this.historyRetention =
                     new com.dm8.cdc.platform.service.HistoryRetention(dataPath, quality, tableResync, syncTrends);
             this.mirror = new TiDbMirrorService(dataPath, store);
+            this.alerts = new AlertCenterService(dataPath, store, taskRunnerService, quality, mirror);
             this.jdbcBatch = new com.dm8.cdc.platform.service.JdbcBatchSyncService(dataPath, store, taskRunnerService);
             this.leaderElection = com.dm8.cdc.platform.service.ControllerLeaderElection.fromEnvironment(
                     this::activateAsLeader, this::deactivateFromLeadership);
@@ -220,6 +223,7 @@ public class CdcWebServer implements WebContext {
         workers.startHeartbeat();
         taskRunnerService.startAutoResume();
         if (!leaderElection.haEnabled()) mirror.start();
+        alerts.start();
         jdbcBatch.start();
         inboxWatch.start();
     }
@@ -248,6 +252,7 @@ public class CdcWebServer implements WebContext {
         if (server != null) server.stop(1);
         if (httpExecutor != null) httpExecutor.shutdownNow();
         leaderElection.close();
+        alerts.close();
         mirror.close();
         jdbcBatch.close();
         inboxWatch.close();
@@ -493,12 +498,44 @@ public class CdcWebServer implements WebContext {
             if (nonCdcScheduleHandler.handle(ex, method, path, session)) {
                 return;
             }
+            if (path.startsWith("/api/alerts/")) {
+                String action = path.substring("/api/alerts/".length());
+                if ("GET".equals(method) && "config".equals(action)) {
+                    sendJson(ex, 200, alerts.configView());
+                    return;
+                }
+                if ("PUT".equals(method) && "config".equals(action)) {
+                    requireAdmin(session);
+                    var cfg = readJson(ex, AlertCenterService.Config.class);
+                    sendJson(ex, 200, alerts.updateConfig(cfg));
+                    return;
+                }
+                if ("POST".equals(method) && "test".equals(action)) {
+                    requireAdmin(session);
+                    var req = readJson(ex, AlertCenterService.TestRequest.class);
+                    sendJson(ex, 200, alerts.testChannel(req));
+                    return;
+                }
+                if ("GET".equals(method) && "history".equals(action)) {
+                    sendJson(ex, 200, alerts.history());
+                    return;
+                }
+                sendJson(ex, 404, Map.of("error", "未知告警接口"));
+                return;
+            }
             if (path.startsWith("/api/tidb-mirror/")) {
                 requireAdmin(session);
                 if (leaderElection.haEnabled()) throw new IllegalStateException("TiDB 跨库同步仅支持单控制器");
                 String action = path.substring("/api/tidb-mirror/".length());
                 if (method.equals("GET") && action.equals("tasks")) sendJson(ex, 200, mirror.list());
-                else if (method.equals("POST") && action.matches("ddl|export|preview|tasks")) {
+                else if (method.equals("POST") && action.equals("bulk-action")) {
+                    var req = readJson(ex, TiDbMirrorService.BulkRequest.class);
+                    sendJson(ex, 200, mirror.bulkAction(req));
+                } else if (method.equals("PUT") && action.matches("tasks/[0-9a-f-]{36}")) {
+                    var parts = action.split("/");
+                    var req = readJson(ex, TiDbMirrorService.UpdateInput.class);
+                    sendJson(ex, 200, mirror.update(parts[1], req));
+                } else if (method.equals("POST") && action.matches("ddl|export|preview|tasks")) {
                     try {
                         sendJson(
                                 ex,

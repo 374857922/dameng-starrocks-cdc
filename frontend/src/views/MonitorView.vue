@@ -174,9 +174,11 @@
                 <el-tag size="small" effect="plain">{{ row.incident?.operation || '-' }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="处理状态" width="120">
+            <el-table-column label="处理状态" width="140">
               <template #default="{ row }">
-                <el-tag size="small" type="warning" effect="plain">{{ row.handling?.state || row.handling || '-' }}</el-tag>
+                <el-tag size="small" :type="row.handling ? 'success' : 'warning'" effect="plain">
+                  {{ row.handling ? `已核验 (${row.handling.actor || 'admin'})` : '待处理' }}
+                </el-tag>
               </template>
             </el-table-column>
             <el-table-column label="失败原因" min-width="230" show-overflow-tooltip>
@@ -295,6 +297,11 @@
           </el-table>
           <el-empty v-else description="选择目标数据源、库与表后点击「查询前 N 行」实时抽样核验落库数据" />
         </el-tab-pane>
+
+        <!-- 5. Alert Notification Center -->
+        <el-tab-pane label="告警通知中心" name="alerts">
+          <AlertCenterPanel v-if="activeTab === 'alerts'" />
+        </el-tab-pane>
       </el-tabs>
     </div>
 
@@ -318,6 +325,7 @@ import { ElMessage } from 'element-plus';
 import { Refresh, Search } from '@element-plus/icons-vue';
 import { DataSourceItem, platformApi, SyncTaskSummary } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
+import AlertCenterPanel from '@/components/AlertCenterPanel.vue';
 
 const auth = useAuthStore();
 

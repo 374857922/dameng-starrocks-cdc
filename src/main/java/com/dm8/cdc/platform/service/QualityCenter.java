@@ -687,10 +687,16 @@ public final class QualityCenter implements AutoCloseable {
                 .toList();
     }
 
+    static boolean requireFourEyesApproval() {
+        String raw = System.getenv("CDC_REPAIR_REQUIRE_FOUR_EYES");
+        return raw == null || !Set.of("false", "0", "no", "off").contains(raw.trim().toLowerCase(java.util.Locale.ROOT));
+    }
+
     public synchronized PlanView approve(String taskId, String id, String actor, boolean approved) {
         var p = get(taskId, id);
         if (!"PENDING".equals(view(p).state)) throw new IllegalStateException("计划已失效或已审批");
-        if (p.requester.equalsIgnoreCase(actor)) throw new SecurityException("申请人与审批人必须不同");
+        if (requireFourEyesApproval() && p.requester.equalsIgnoreCase(actor))
+            throw new SecurityException("四眼审批原则：申请人与审批人必须不同（单管理员请使用一键直接补数，或配置 CDC_REPAIR_REQUIRE_FOUR_EYES=false）");
         if (approved && !context(taskId).fingerprint.equals(p.fingerprint)) throw new IllegalStateException("任务配置已变化");
         p = transition(p, approved ? "APPROVED" : "REJECTED", actor, null);
         replace(p);

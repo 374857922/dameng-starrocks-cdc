@@ -565,6 +565,34 @@ export const platformApi = {
 
   // TiDB Same-Cluster SQL Incremental Mirror (mapped upserts + guarded reconciliation)
   listTiDbMirrorTasks: () => apiRequest<any[]>('/api/tidb-mirror/tasks'),
+  updateTiDbMirrorTask: (
+    id: string,
+    payload: {
+      intervalSeconds: number;
+      pageSize: number;
+      delaySeconds: number;
+      lookbackSeconds: number;
+      deleteMode: 'REPORT' | 'DELETE';
+      constants?: Record<string, string>;
+    }
+  ) =>
+    apiRequest<any>(`/api/tidb-mirror/tasks/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: payload,
+    }),
+  bulkTiDbMirrorAction: (ids: string[], action: 'resume' | 'pause' | 'audit' | 'run') =>
+    apiRequest<Record<string, any>>('/api/tidb-mirror/bulk-action', {
+      method: 'POST',
+      body: { ids, action },
+    }),
+
+  // Alert Notification Center
+  getAlertConfig: () => apiRequest<Record<string, any>>('/api/alerts/config'),
+  updateAlertConfig: (payload: Record<string, any>) =>
+    apiRequest<Record<string, any>>('/api/alerts/config', { method: 'PUT', body: payload }),
+  testAlertChannel: (payload: { channelId?: string; channel?: Record<string, any> }) =>
+    apiRequest<Record<string, any>>('/api/alerts/test', { method: 'POST', body: payload }),
+  listAlertHistory: () => apiRequest<any[]>('/api/alerts/history'),
   configureTiDbMirror: (
     action: 'ddl' | 'export' | 'preview' | 'tasks',
     payload: {

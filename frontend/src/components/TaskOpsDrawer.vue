@@ -226,15 +226,21 @@
             <el-table-column label="操作" width="220" align="right">
               <template #default="{ row }">
                 <div class="dsp-action-row">
-                  <el-button
+                  <el-tooltip
                     v-if="auth.isAdmin && row.state === 'PENDING'"
-                    link
-                    size="small"
-                    class="dsp-action-btn-start"
-                    @click="approvePlan(row.id, true)"
+                    :disabled="row.requester !== auth.user?.username"
+                    content="四眼审批原则：由您发起的计划默认需另一管理员审批（单人可直接点上方「一键直接补数修复」）"
+                    placement="top"
                   >
-                    审批通过
-                  </el-button>
+                    <el-button
+                      link
+                      size="small"
+                      class="dsp-action-btn-start"
+                      @click="approvePlan(row.id, true)"
+                    >
+                      审批通过
+                    </el-button>
+                  </el-tooltip>
                   <el-button
                     v-if="auth.isAdmin && row.state === 'PENDING'"
                     link

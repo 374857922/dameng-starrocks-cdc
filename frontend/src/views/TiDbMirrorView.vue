@@ -78,6 +78,18 @@
           </el-select>
         </div>
         <div class="dsp-toolbar-right">
+          <template v-if="selectedJobIds.length > 0">
+            <span class="muted-meta tabular-nums">已选 {{ selectedJobIds.length }} 项</span>
+            <el-button size="small" plain :loading="bulkBusy" :disabled="auth.isStandby" @click="runBulk('resume')">
+              批量启动
+            </el-button>
+            <el-button size="small" plain :loading="bulkBusy" :disabled="auth.isStandby" @click="runBulk('pause')">
+              批量暂停
+            </el-button>
+            <el-button size="small" plain :loading="bulkBusy" :disabled="auth.isStandby" @click="runBulk('audit')">
+              批量对账
+            </el-button>
+          </template>
           <el-segmented v-model="viewMode" :options="viewOptions" size="small" />
         </div>
       </div>
@@ -93,6 +105,11 @@
           <div class="tm-job-top">
             <div class="tm-job-title-block">
               <div class="tm-job-route mono" :title="`${job.row?.table || '-'} → ${job.row?.target || '-'}`">
+                <el-checkbox
+                  :model-value="selectedJobIds.includes(job.id)"
+                  style="margin-right: 6px; vertical-align: middle"
+                  @change="toggleJobSelect(job.id, Boolean($event))"
+                />
                 <span>{{ job.row?.table || '-' }}</span>
                 <span class="route-arrow">→</span>
                 <span>{{ job.row?.target || '-' }}</span>
@@ -206,6 +223,9 @@
                 </el-button>
                 <template #dropdown>
                   <el-dropdown-menu>
+                    <el-dropdown-item command="edit" :disabled="auth.isStandby || job.status === 'RUNNING'">
+                      在线编辑参数
+                    </el-dropdown-item>
                     <el-dropdown-item
                       command="repair"
                       :disabled="isJobActionDisabled(job, 'repair')"
@@ -229,7 +249,8 @@
       </div>
 
       <!-- High-Density Table View -->
-      <el-table v-else :data="pagedJobs" stripe style="width: 100%">
+      <el-table v-else :data="pagedJobs" stripe style="width: 100%" @selection-change="onTableSelect">
+        <el-table-column type="selection" width="44" />
         <el-table-column label="源表 → 目标表" min-width="240" show-overflow-tooltip>
           <template #default="{ row }">
             <div class="tbl-route-cell">
@@ -328,6 +349,9 @@
                 </el-button>
                 <template #dropdown>
                   <el-dropdown-menu>
+                    <el-dropdown-item command="edit" :disabled="auth.isStandby || row.status === 'RUNNING'">
+                      在线编辑参数
+                    </el-dropdown-item>
                     <el-dropdown-item command="repair" :disabled="isJobActionDisabled(row, 'repair')">
                       全量修复写入
                     </el-dropdown-item>
@@ -415,17 +439,50 @@
             :title="`当前源库：${selectedSource.databaseName || '(未设置)'} ｜ 固定增量时间列：sync_update_time ｜ 仅用于独占的目标物理表`"
           />
 
-          <el-form-item label="源表列表（每行或逗号/空格分隔，不带库名前缀，单次 1–100 张）" required>
+          <el-form-item label="源表列表（可拉取源库表勾选，或每行/逗号手工填写 1–100 张，不带库名前缀）" required>
+            <div class="dsp-toolbar" style="width: 100%; margin-bottom: 8px">
+              <div class="dsp-toolbar-left">
+                <el-button
+                  size="small"
+                  type="primary"
+                  plain
+                  :loading="loadingSrcTables"
+                  :disabled="!form.sourceId"
+                  @click="loadTiDbSourceTables"
+                >
+                  从源 TiDB 拉取表清单
+                </el-button>
+                <el-input
+                  v-if="srcTables.length > 0"
+                  v-model="srcTableSearch"
+                  size="small"
+                  clearable
+                  placeholder="过滤源表名..."
+                  style="width: 180px"
+                />
+              </div>
+              <span class="muted-meta tabular-nums">已选 {{ parsedTables.length }} / 100 张表</span>
+            </div>
+
+            <div v-if="filteredSrcTables.length > 0" class="src-table-picker">
+              <label v-for="tbl in filteredSrcTables" :key="tbl" class="src-table-chip mono">
+                <el-checkbox
+                  :model-value="parsedTables.includes(tbl)"
+                  size="small"
+                  @change="toggleSrcTable(tbl, Boolean($event))"
+                >
+                  {{ tbl }}
+                </el-checkbox>
+              </label>
+            </div>
+
             <el-input
               v-model="form.tablesText"
               type="textarea"
-              :rows="4"
+              :rows="3"
               placeholder="orders&#10;order_items"
               @input="invalidatePreview"
             />
-            <div class="field-foot">
-              <span class="muted-meta tabular-nums">已输入 {{ parsedTables.length }} / 100 张表</span>
-            </div>
           </el-form-item>
 
           <el-form-item label="字段映射工作簿（.xlsx，可选；不传则默认同名映射）">
@@ -655,6 +712,16 @@
           style="margin-bottom: 14px"
         />
 
+        <div v-if="activeJobTrendPoints.length > 0" style="margin-bottom: 14px">
+          <TrendLineChart
+            title="最近执行写入影响行数趋势"
+            :points="activeJobTrendPoints"
+            unit=" 行"
+            color="var(--el-color-success)"
+            :height="125"
+          />
+        </div>
+
         <div class="detail-section">
           <h4>最近执行记录（{{ activeJob.history?.length || 0 }}）</h4>
           <el-table
@@ -688,6 +755,41 @@
         </div>
       </template>
     </el-drawer>
+
+    <!-- Online Edit Parameters Dialog -->
+    <el-dialog v-model="editDialogOpen" title="在线编辑 TiDB 跨库任务参数" width="520px" destroy-on-close>
+      <el-form :model="editForm" label-position="top">
+        <div class="grid-2">
+          <el-form-item label="轮询间隔 (5–86400 秒)">
+            <el-input-number v-model="editForm.intervalSeconds" :min="5" :max="86400" style="width: 100%" controls-position="right" />
+          </el-form-item>
+          <el-form-item label="分页大小 (1–10000)">
+            <el-input-number v-model="editForm.pageSize" :min="1" :max="10000" style="width: 100%" controls-position="right" />
+          </el-form-item>
+        </div>
+        <div class="grid-2">
+          <el-form-item label="安全延迟 (0–3600 秒)">
+            <el-input-number v-model="editForm.delaySeconds" :min="0" :max="3600" style="width: 100%" controls-position="right" />
+          </el-form-item>
+          <el-form-item label="回看窗口 (1–86400 秒)">
+            <el-input-number v-model="editForm.lookbackSeconds" :min="1" :max="86400" style="width: 100%" controls-position="right" />
+          </el-form-item>
+        </div>
+        <el-form-item label="源端已删除记录策略">
+          <el-select v-model="editForm.deleteMode" style="width: 100%">
+            <el-option label="REPORT（仅上报差异）" value="REPORT" />
+            <el-option label="DELETE（复核后删除）" value="DELETE" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="固定值常量（每行 目标列=字符串，可选）">
+          <el-input v-model="editForm.constantsText" type="textarea" :rows="2" placeholder="SJLY=PUNISH" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="editDialogOpen = false">取消</el-button>
+        <el-button type="primary" :loading="editSaving" @click="submitEditJob">保存参数</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -697,6 +799,7 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { ArrowDown, Plus, Refresh, Search } from '@element-plus/icons-vue';
 import { DataSourceItem, platformApi } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
+import TrendLineChart, { TrendPoint } from '@/components/TrendLineChart.vue';
 
 const auth = useAuthStore();
 
@@ -714,6 +817,41 @@ const viewOptions = [
 ];
 const page = ref(1);
 const pageSize = ref(6);
+const selectedJobIds = ref<string[]>([]);
+const bulkBusy = ref(false);
+
+// Source TiDB table picker in Wizard Step 1
+const loadingSrcTables = ref(false);
+const srcTables = ref<string[]>([]);
+const srcTableSearch = ref('');
+const filteredSrcTables = computed(() => {
+  const kw = srcTableSearch.value.trim().toLowerCase();
+  if (!kw) return srcTables.value;
+  return srcTables.value.filter((t) => t.toLowerCase().includes(kw));
+});
+
+// Online Edit Parameters Dialog
+const editDialogOpen = ref(false);
+const editSaving = ref(false);
+const editingJobId = ref('');
+const editForm = reactive({
+  intervalSeconds: 30,
+  pageSize: 2000,
+  delaySeconds: 10,
+  lookbackSeconds: 120,
+  deleteMode: 'REPORT' as 'REPORT' | 'DELETE',
+  constantsText: '',
+});
+
+const activeJobTrendPoints = computed<TrendPoint[]>(() => {
+  const hist: any[] = activeJob.value?.history || [];
+  return [...hist]
+    .reverse()
+    .map((h: any, idx: number) => ({
+      label: fmtShortTime(h.finished) || `#${idx + 1}`,
+      value: Number(h.affected ?? h.scanned ?? 0),
+    }));
+});
 
 // Creation Wizard Drawer
 const createDrawerOpen = ref(false);
@@ -1059,8 +1197,112 @@ function isJobActionDisabled(job: any, action: 'run' | 'resume' | 'pause' | 'del
 }
 
 function handleJobDropdown(job: any, cmd: string) {
+  if (cmd === 'edit') {
+    editingJobId.value = job.id;
+    Object.assign(editForm, {
+      intervalSeconds: job.config?.intervalSeconds ?? 30,
+      pageSize: job.config?.pageSize ?? 2000,
+      delaySeconds: job.config?.delaySeconds ?? 10,
+      lookbackSeconds: job.config?.lookbackSeconds ?? 120,
+      deleteMode: job.config?.deleteMode === 'DELETE' ? 'DELETE' : 'REPORT',
+      constantsText: Object.entries(job.constants || {})
+        .map(([k, v]) => `${k}=${v}`)
+        .join('\n'),
+    });
+    editDialogOpen.value = true;
+    return;
+  }
   if (cmd === 'repair' || cmd === 'delete') {
     runJobAction(job, cmd);
+  }
+}
+
+async function loadTiDbSourceTables() {
+  if (!form.sourceId) return;
+  loadingSrcTables.value = true;
+  try {
+    const raw = await platformApi.listSourceTables(form.sourceId);
+    const db = (selectedSource.value?.databaseName || '').toLowerCase();
+    const names = (Array.isArray(raw) ? raw : [])
+      .map((t: any) => {
+        const full = t.fullName || (t.schema && t.tableName ? `${t.schema}.${t.tableName}` : t.tableName || t.name || '');
+        if (!full) return '';
+        if (full.includes('.')) {
+          const [s, tbl] = full.split('.', 2);
+          if (db && s.toLowerCase() !== db) return '';
+          return tbl;
+        }
+        return full;
+      })
+      .filter(Boolean);
+    srcTables.value = Array.from(new Set(names));
+    ElMessage.success(`已拉取 ${srcTables.value.length} 张源库表`);
+  } catch (e: any) {
+    ElMessage.error(e.message || '拉取 TiDB 源表失败');
+  } finally {
+    loadingSrcTables.value = false;
+  }
+}
+
+function toggleSrcTable(tbl: string, checked: boolean) {
+  const set = new Set(parsedTables.value);
+  if (checked) set.add(tbl);
+  else set.delete(tbl);
+  form.tablesText = Array.from(set).join('\n');
+  invalidatePreview();
+}
+
+function toggleJobSelect(id: string, checked: boolean) {
+  if (checked && !selectedJobIds.value.includes(id)) selectedJobIds.value.push(id);
+  if (!checked) selectedJobIds.value = selectedJobIds.value.filter((x) => x !== id);
+}
+
+function onTableSelect(rows: any[]) {
+  selectedJobIds.value = rows.map((r) => r.id);
+}
+
+async function runBulk(action: 'resume' | 'pause' | 'audit') {
+  if (selectedJobIds.value.length === 0) return;
+  bulkBusy.value = true;
+  try {
+    const res = await platformApi.bulkTiDbMirrorAction(selectedJobIds.value, action);
+    ElMessage.success(`批量操作完成：成功 ${res?.succeeded ?? 0} / ${res?.total ?? selectedJobIds.value.length}`);
+    selectedJobIds.value = [];
+    await loadTasks(true);
+  } catch (e: any) {
+    ElMessage.error(e.message || '批量操作失败');
+  } finally {
+    bulkBusy.value = false;
+  }
+}
+
+async function submitEditJob() {
+  editSaving.value = true;
+  try {
+    const constants: Record<string, string> = {};
+    for (const line of editForm.constantsText.split(/\r?\n/)) {
+      const idx = line.indexOf('=');
+      if (idx > 0) {
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        if (k) constants[k] = v;
+      }
+    }
+    await platformApi.updateTiDbMirrorTask(editingJobId.value, {
+      intervalSeconds: editForm.intervalSeconds,
+      pageSize: editForm.pageSize,
+      delaySeconds: editForm.delaySeconds,
+      lookbackSeconds: editForm.lookbackSeconds,
+      deleteMode: editForm.deleteMode,
+      constants,
+    });
+    ElMessage.success('TiDB 跨库任务参数已更新');
+    editDialogOpen.value = false;
+    await loadTasks(true);
+  } catch (e: any) {
+    ElMessage.error(e.message || '更新参数失败');
+  } finally {
+    editSaving.value = false;
   }
 }
 
@@ -1479,5 +1721,26 @@ onUnmounted(() => {
   border: 1px solid var(--dsp-border);
   background: var(--dsp-surface-2);
   color: var(--dsp-text-secondary);
+}
+
+.src-table-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 140px;
+  overflow: auto;
+  padding: 8px;
+  margin-bottom: 8px;
+  width: 100%;
+  border-radius: var(--dsp-radius-sm);
+  border: 1px solid var(--dsp-border);
+  background: var(--dsp-surface-2);
+}
+
+.src-table-chip {
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--dsp-border);
+  background: var(--dsp-surface);
 }
 </style>

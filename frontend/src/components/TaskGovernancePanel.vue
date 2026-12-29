@@ -48,7 +48,57 @@
           <strong>{{ inspectTitle }}</strong>
           <el-button link size="small" @click="inspectResult = null">清空</el-button>
         </div>
-        <pre class="code-box mono">{{ JSON.stringify(inspectResult, null, 2) }}</pre>
+
+        <!-- Visual Chart for Sync Trends -->
+        <div v-if="inspectKind === 'trends'" class="visual-trends">
+          <TrendLineChart
+            title="端到端延迟趋势"
+            :points="trendLatencyPoints"
+            unit=" ms"
+            color="var(--el-color-warning)"
+          />
+          <TrendLineChart
+            title="写入吞吐 / 累计事件趋势"
+            :points="trendRowsPoints"
+            unit=" 条"
+            color="var(--el-color-primary)"
+          />
+        </div>
+
+        <!-- Visual Table Progress Table -->
+        <el-table
+          v-else-if="inspectKind === 'progress' && progressRows.length > 0"
+          :data="progressRows"
+          size="small"
+          stripe
+          style="width: 100%; margin-top: 10px"
+        >
+          <el-table-column label="表名" min-width="180" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono">{{ row.table || row.targetTable || '-' }}</span></template>
+          </el-table-column>
+          <el-table-column label="状态" width="110">
+            <template #default="{ row }">
+              <el-tag size="small" effect="plain">{{ row.phase || row.status || 'SYNCING' }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="写入事件 / 行数" width="130" align="right">
+            <template #default="{ row }">
+              <span class="tabular-nums">{{ (row.committedEvents ?? row.rows ?? row.writtenRows ?? 0).toLocaleString() }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="最近提交时间" width="155">
+            <template #default="{ row }">
+              <span class="mono tabular-nums">{{ formatShortTs(row.lastCommitAt || row.updatedAt) }}</span>
+            </template>
+          </el-table-column>
+        </el-table>
+
+        <el-collapse v-if="inspectKind === 'trends' || (inspectKind === 'progress' && progressRows.length > 0)" style="margin-top: 10px">
+          <el-collapse-item title="查看原始 JSON 数据" name="raw">
+            <pre class="code-box mono">{{ JSON.stringify(inspectResult, null, 2) }}</pre>
+          </el-collapse-item>
+        </el-collapse>
+        <pre v-else class="code-box mono">{{ JSON.stringify(inspectResult, null, 2) }}</pre>
       </div>
       <el-empty v-else description="点击上方任意诊断按钮执行按需体检或指标采集" :image-size="68" />
     </div>
@@ -281,10 +331,11 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { platformApi, SyncTaskSummary } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
+import TrendLineChart, { TrendPoint } from '@/components/TrendLineChart.vue';
 
 const props = defineProps<{ task: SyncTaskSummary }>();
 const emit = defineEmits<{ (e: 'changed'): void }>();
@@ -299,11 +350,52 @@ const modeOptions = [
 
 // Inspection
 const busyKey = ref('');
+const inspectKind = ref('');
 const inspectTitle = ref('');
 const inspectResult = ref<any>(null);
 
+function formatShortTs(ts?: number): string {
+  if (!ts) return '-';
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '-';
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+const trendSamples = computed<any[]>(() => {
+  const r = inspectResult.value;
+  if (!r) return [];
+  if (Array.isArray(r)) return r;
+  if (Array.isArray(r.samples)) return r.samples;
+  if (Array.isArray(r.points)) return r.points;
+  return [];
+});
+
+const trendLatencyPoints = computed<TrendPoint[]>(() =>
+  trendSamples.value.map((s: any, idx: number) => ({
+    label: formatShortTs(s.at || s.timestamp || s.sampledAt) || `#${idx + 1}`,
+    value: Number(s.latencyMs ?? s.probeLatencyMs ?? s.lagMs ?? 0),
+  }))
+);
+
+const trendRowsPoints = computed<TrendPoint[]>(() =>
+  trendSamples.value.map((s: any, idx: number) => ({
+    label: formatShortTs(s.at || s.timestamp || s.sampledAt) || `#${idx + 1}`,
+    value: Number(s.committedEvents ?? s.writtenRows ?? s.rows ?? s.checkpointId ?? 0),
+  }))
+);
+
+const progressRows = computed<any[]>(() => {
+  const r = inspectResult.value;
+  if (!r) return [];
+  if (Array.isArray(r)) return r;
+  if (Array.isArray(r.tables)) return r.tables;
+  return [];
+});
+
 async function runCheck(kind: string) {
   busyKey.value = kind;
+  inspectKind.value = kind;
   try {
     switch (kind) {
       case 'preflight':
@@ -641,5 +733,16 @@ onMounted(() => {
   overflow: auto;
   font-size: 12px;
   line-height: 1.5;
+}
+.visual-trends {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+@media (max-width: 720px) {
+  .visual-trends {
+    grid-template-columns: 1fr;
+  }
 }
 </style>

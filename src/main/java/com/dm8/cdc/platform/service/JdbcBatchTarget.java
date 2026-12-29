@@ -65,6 +65,15 @@ final class JdbcBatchTarget {
                 : JdbcTargetWrites.upsert(dialect, id, schema);
         return new Layout(sql, star, "dameng".equals(type) || star);
     }
+    static boolean isSupportedAutoCreateExtra(String extra) {
+        String norm = extra == null ? "" : extra.trim().toLowerCase(Locale.ROOT).replaceAll("\\s+", " ");
+        return norm.isEmpty()
+                || norm.equals("auto_increment")
+                || norm.equals("default_generated")
+                || norm.equals("on update current_timestamp")
+                || norm.equals("default_generated on update current_timestamp");
+    }
+
     /** Only create PostgreSQL tables for types whose source semantics can be preserved. */
     static String postgresCreateSql(
             String namespace,
@@ -78,9 +87,8 @@ final class JdbcBatchTarget {
             String name = entry.getKey();
             var col = entry.getValue();
             String type = col.type(), definition = col.definition().toLowerCase(Locale.ROOT);
-            if (definition.contains("unsigned")
-                    || !Set.of("", "auto_increment", "DEFAULT_GENERATED").contains(col.extra()))
-                throw new IllegalArgumentException("不支持该字段属性的跨库自动建表");
+            if (definition.contains("unsigned") || !isSupportedAutoCreateExtra(col.extra()))
+                throw new IllegalArgumentException("不支持该字段属性的跨库自动建表: " + name + " (" + col.extra() + ")");
             String sql =
                     switch (type) {
                         case "tinyint", "smallint" -> "SMALLINT";
@@ -184,8 +192,7 @@ final class JdbcBatchTarget {
             }
             String type = col.type();
             String definition = col.definition().toLowerCase(Locale.ROOT);
-            if (definition.contains("unsigned")
-                    || !Set.of("", "auto_increment", "DEFAULT_GENERATED").contains(col.extra())) {
+            if (definition.contains("unsigned") || !isSupportedAutoCreateExtra(col.extra())) {
                 throw new IllegalArgumentException("不支持该字段属性的 StarRocks 自动建表: " + name);
             }
             if (keys.contains(name)

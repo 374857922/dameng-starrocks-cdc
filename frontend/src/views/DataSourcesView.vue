@@ -213,12 +213,36 @@
         </div>
 
         <el-form-item label="自定义 JDBC 参数（每行 key=value，可选）">
+          <div v-if="jdbcPresetTemplates.length > 0" class="jdbc-helper-bar">
+            <span class="jdbc-helper-label">快捷模板：</span>
+            <el-button
+              v-for="tpl in jdbcPresetTemplates"
+              :key="tpl.label"
+              size="small"
+              plain
+              @click="applyJdbcTemplate(tpl.lines)"
+            >
+              {{ tpl.label }}
+            </el-button>
+          </div>
           <el-input
             v-model="jdbcParamsText"
             type="textarea"
             :rows="3"
-            placeholder="例如：&#10;encrypt=false&#10;trustServerCertificate=true"
+            placeholder="例如：&#10;sslMode=DISABLED&#10;allowPublicKeyRetrieval=true"
           />
+          <div v-if="allowedJdbcParams.length > 0" class="jdbc-allowlist">
+            <span class="jdbc-helper-label">允许参数（点击插入）：</span>
+            <button
+              v-for="param in allowedJdbcParams"
+              :key="param"
+              type="button"
+              class="jdbc-param-chip mono"
+              @click="appendJdbcParam(param)"
+            >
+              {{ param }}
+            </button>
+          </div>
         </el-form-item>
 
         <el-form-item label="备注说明">
@@ -394,6 +418,70 @@ const loadUrlPlaceholder = computed(() => {
   if (form.type === 'tidb') return '10.0.0.1:2379,10.0.0.2:2379';
   return 'http://10.100.247.108:8030';
 });
+
+const JDBC_ALLOWLIST: Record<string, string[]> = {
+  mysql: ['allowPublicKeyRetrieval', 'characterEncoding', 'connectTimeout', 'rewriteBatchedStatements', 'socketTimeout', 'sslMode', 'tcpKeepAlive'],
+  tidb: ['allowPublicKeyRetrieval', 'characterEncoding', 'connectTimeout', 'rewriteBatchedStatements', 'socketTimeout', 'sslMode', 'tcpKeepAlive'],
+  starrocks: ['allowPublicKeyRetrieval', 'characterEncoding', 'connectTimeout', 'rewriteBatchedStatements', 'socketTimeout', 'sslMode', 'tcpKeepAlive'],
+  doris: ['allowPublicKeyRetrieval', 'characterEncoding', 'connectTimeout', 'rewriteBatchedStatements', 'socketTimeout', 'sslMode', 'tcpKeepAlive'],
+  oceanbase: ['allowPublicKeyRetrieval', 'characterEncoding', 'connectTimeout', 'rewriteBatchedStatements', 'socketTimeout', 'sslMode', 'tcpKeepAlive'],
+  postgres: ['ApplicationName', 'connectTimeout', 'reWriteBatchedInserts', 'socketTimeout', 'sslmode', 'tcpKeepAlive'],
+  kingbase: ['ApplicationName', 'connectTimeout', 'reWriteBatchedInserts', 'socketTimeout', 'sslmode', 'tcpKeepAlive'],
+  sqlserver: ['applicationName', 'encrypt', 'hostNameInCertificate', 'loginTimeout', 'multiSubnetFailover', 'socketTimeout', 'trustServerCertificate'],
+  dameng: ['appName', 'connectTimeout', 'sessionTimeout', 'socketTimeout'],
+  oracle: ['oracle.jdbc.ReadTimeout', 'oracle.net.CONNECT_TIMEOUT'],
+  db2: ['blockingReadConnectionTimeout', 'loginTimeout', 'sslConnection'],
+};
+
+const JDBC_TEMPLATES: Record<string, Array<{ label: string; lines: string[] }>> = {
+  mysql: [
+    { label: 'MySQL 8 免 SSL', lines: ['allowPublicKeyRetrieval=true', 'sslMode=DISABLED'] },
+    { label: '高吞吐批写', lines: ['rewriteBatchedStatements=true', 'connectTimeout=15000', 'socketTimeout=120000'] },
+  ],
+  tidb: [
+    { label: 'TiDB 内网推荐', lines: ['sslMode=DISABLED', 'connectTimeout=15000', 'socketTimeout=120000'] },
+  ],
+  sqlserver: [
+    { label: 'SQL Server 2012 兼容', lines: ['encrypt=false', 'trustServerCertificate=true', 'loginTimeout=30'] },
+    { label: 'SSL 信任自签证书', lines: ['encrypt=true', 'trustServerCertificate=true'] },
+  ],
+  postgres: [
+    { label: 'PG 内网免 SSL + 批写', lines: ['sslmode=disable', 'reWriteBatchedInserts=true', 'tcpKeepAlive=true'] },
+  ],
+  kingbase: [
+    { label: '金仓内网优化', lines: ['sslmode=disable', 'reWriteBatchedInserts=true', 'connectTimeout=20'] },
+  ],
+  dameng: [
+    { label: '达梦长连接防超时', lines: ['connectTimeout=30000', 'socketTimeout=120000', 'sessionTimeout=0'] },
+  ],
+  oracle: [
+    { label: 'Oracle 超时保护', lines: ['oracle.net.CONNECT_TIMEOUT=15000', 'oracle.jdbc.ReadTimeout=120000'] },
+  ],
+};
+
+const allowedJdbcParams = computed(() => JDBC_ALLOWLIST[form.type] || []);
+const jdbcPresetTemplates = computed(() => JDBC_TEMPLATES[form.type] || []);
+
+function applyJdbcTemplate(lines: string[]) {
+  const existing = new Map<string, string>();
+  for (const row of jdbcParamsText.value.split('\n')) {
+    const idx = row.indexOf('=');
+    if (idx > 0) existing.set(row.slice(0, idx).trim(), row.slice(idx + 1).trim());
+  }
+  for (const row of lines) {
+    const idx = row.indexOf('=');
+    if (idx > 0) existing.set(row.slice(0, idx).trim(), row.slice(idx + 1).trim());
+  }
+  jdbcParamsText.value = Array.from(existing.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+}
+
+function appendJdbcParam(param: string) {
+  const current = jdbcParamsText.value.trim();
+  if (new RegExp(`^${param.replace('.', '\\.')}=`, 'mi').test(current)) return;
+  jdbcParamsText.value = current ? `${current}\n${param}=` : `${param}=`;
+}
 
 function onTypeChange(type: string) {
   const found = ALL_TYPES.find((t) => t.value === type);
@@ -749,5 +837,42 @@ onMounted(() => {
   font-size: 12px;
   white-space: pre-wrap;
   color: var(--dsp-text);
+}
+
+.jdbc-helper-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.jdbc-helper-label {
+  font-size: 12px;
+  color: var(--dsp-text-muted);
+}
+
+.jdbc-allowlist {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.jdbc-param-chip {
+  font-size: 11px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--dsp-border);
+  background: var(--dsp-surface-2);
+  color: var(--dsp-text-secondary);
+  cursor: pointer;
+  transition: border-color 0.14s var(--dsp-ease), color 0.14s var(--dsp-ease);
+}
+
+.jdbc-param-chip:hover {
+  border-color: var(--el-color-primary);
+  color: var(--el-color-primary);
 }
 </style>

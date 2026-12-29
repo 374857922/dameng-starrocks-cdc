@@ -132,6 +132,13 @@
       <div class="dash-side-stack">
         <div class="dsp-card dash-panel">
           <div class="panel-head">
+            <h2>任务运行态分布</h2>
+          </div>
+          <DonutStatusChart :items="taskDonutItems" center-label="同步任务" />
+        </div>
+
+        <div class="dsp-card dash-panel">
+          <div class="panel-head">
             <h2>控制器与节点</h2>
             <el-tag size="small" type="success" effect="plain">
               {{ auth.health?.status || 'UP' }}
@@ -170,6 +177,14 @@
               <span>JDBC 定时批同步与 API 拉取</span>
               <el-icon><ArrowRight /></el-icon>
             </div>
+            <div class="quick-link" @click="router.push('/tidb-mirror')">
+              <span>TiDB 同集群跨库增量同步</span>
+              <el-icon><ArrowRight /></el-icon>
+            </div>
+            <div class="quick-link" @click="router.push('/monitor')">
+              <span>告警通知中心与数据核验</span>
+              <el-icon><ArrowRight /></el-icon>
+            </div>
             <div class="quick-link" @click="router.push('/security')">
               <span>审计日志查询与配置备份</span>
               <el-icon><ArrowRight /></el-icon>
@@ -201,6 +216,7 @@ import {
   WorkerNodeItem,
 } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
+import DonutStatusChart, { DonutItem } from '@/components/DonutStatusChart.vue';
 
 const router = useRouter();
 const auth = useAuthStore();
@@ -247,6 +263,26 @@ function statusLabel(t: SyncTaskSummary): string {
 const failedOrHealingCount = computed(() =>
   tasks.value.filter((t) => taskStatus(t) === 'FAILED' || Boolean(t.runtime?.autoHealScheduled)).length
 );
+
+const taskDonutItems = computed<DonutItem[]>(() => {
+  let running = 0;
+  let failed = 0;
+  let stopped = 0;
+  let other = 0;
+  for (const t of tasks.value) {
+    const s = taskStatus(t);
+    if (s === 'RUNNING') running++;
+    else if (s === 'FAILED' || t.runtime?.autoHealScheduled) failed++;
+    else if (s === 'STOPPED' || s === 'FINISHED') stopped++;
+    else other++;
+  }
+  return [
+    { label: '运行中', value: running, color: 'var(--el-color-success)' },
+    { label: '已停止', value: stopped, color: 'var(--dsp-text-muted)' },
+    { label: '异常/退避', value: failed, color: 'var(--el-color-danger)' },
+    { label: '启动/其他', value: other, color: 'var(--el-color-warning)' },
+  ];
+});
 
 const onlineWorkerCount = computed(() =>
   workers.value.filter((w) => (w.status || '').toUpperCase() === 'ONLINE').length

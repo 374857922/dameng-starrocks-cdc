@@ -57,6 +57,16 @@ public final class TiDbMirrorService implements AutoCloseable {
     public record Run(
             String operation, long finished, String status, long scanned, long affected, long deleted, String error) {}
 
+    public record UpdateInput(
+            int intervalSeconds,
+            int pageSize,
+            int delaySeconds,
+            int lookbackSeconds,
+            String deleteMode,
+            Map<String, String> constants) {}
+
+    public record BulkRequest(List<String> ids, String action) {}
+
     private record Saved(Job job, List<List<String>> keys) {}
 
     private final Map<String, Job> jobs = new LinkedHashMap<>();
@@ -245,8 +255,63 @@ public final class TiDbMirrorService implements AutoCloseable {
         }
     }
 
+    public synchronized List<Job> snapshotJobs() {
+        return List.copyOf(jobs.values());
+    }
+
     public synchronized Object list() {
         return json.valueToTree(jobs.values());
+    }
+
+    public synchronized Object update(String id, UpdateInput in) {
+        Job j = jobs.get(id);
+        check(j != null, "任务不存在");
+        check(!busy.contains(id), "任务正在执行，请等待本轮完成后再编辑");
+        check(
+                in != null
+                        && in.intervalSeconds() >= 5
+                        && in.intervalSeconds() <= 86400
+                        && in.pageSize() >= 1
+                        && in.pageSize() <= 10000
+                        && in.delaySeconds() >= 0
+                        && in.delaySeconds() <= 3600
+                        && in.lookbackSeconds() >= 1
+                        && in.lookbackSeconds() <= 86400
+                        && ("REPORT".equals(in.deleteMode()) || "DELETE".equals(in.deleteMode())),
+                "无效同步参数");
+        j.config = new Config(
+                j.config.sourceId(),
+                j.config.sourceVersion(),
+                in.intervalSeconds(),
+                in.pageSize(),
+                in.delaySeconds(),
+                in.lookbackSeconds(),
+                in.deleteMode());
+        if (in.constants() != null) {
+            j.constants = Map.copyOf(in.constants());
+        }
+        if (j.enabled) {
+            j.nextRun = System.currentTimeMillis() + in.intervalSeconds() * 1000L;
+        }
+        save(j);
+        return json.valueToTree(j);
+    }
+
+    public synchronized Object bulkAction(BulkRequest req) {
+        check(req != null && req.ids() != null && !req.ids().isEmpty(), "请选择至少一个任务");
+        check(Set.of("resume", "pause", "audit", "run").contains(req.action()), "不支持的批量操作");
+        List<Map<String, Object>> results = new ArrayList<>();
+        int okCount = 0;
+        for (String id : req.ids()) {
+            try {
+                action(id, req.action());
+                okCount++;
+                results.add(Map.of("id", id, "ok", true));
+            } catch (Exception e) {
+                results.add(Map.of("id", id, "ok", false, "error", Objects.toString(e.getMessage(), "操作失败")));
+            }
+        }
+        return Map.of("action", req.action(), "succeeded", okCount, "total", req.ids().size(), "results", results);
     }
 
     public void start() {
