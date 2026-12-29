@@ -6,6 +6,8 @@
 
 ## 近期新增功能
 
+[TiDB 同集群跨库增量同步](docs/TIDB_SQL_INCREMENTAL_SYNC.md) · 单控制器下使用 SQL 账号和专用 `sync_update_time` 列，在已建物理表之间按 Excel 映射同步。无需 PD 或 TiKV 访问权限。物理删除默认只报告。
+
 [TiDB 多表同步架构、开发与使用指南](docs/TIDB_MULTI_TABLE.md) · 一个 Flink 作业采集同库 1～100 张表，按数据中心规范批量改名，支持 Excel 复核和逐表检查点恢复。请使用完整版镜像。
 
 | 功能 | 使用方式与能力 |

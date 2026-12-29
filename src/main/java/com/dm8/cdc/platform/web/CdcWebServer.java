@@ -10,6 +10,7 @@ import com.dm8.cdc.platform.service.QualityCenter;
 import com.dm8.cdc.platform.service.TaskRunnerService;
 import com.dm8.cdc.platform.service.TiDbMapping;
 import com.dm8.cdc.platform.service.TiDbMappingService;
+import com.dm8.cdc.platform.service.TiDbMirrorService;
 import com.dm8.cdc.platform.service.WorkerDispatch;
 import com.dm8.cdc.platform.store.PlatformStore;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -55,7 +56,7 @@ public class CdcWebServer implements WebContext {
 
     private static final boolean CORE_IMAGE = "core".equals(System.getenv("CDC_IMAGE_EDITION"));
     private static final List<String> CORE_DATA_SOURCE_TYPES =
-            List.of("dameng", "kingbase", "mysql", "postgres", "sqlserver", "mongodb", "starrocks");
+            List.of("dameng", "kingbase", "mysql", "postgres", "sqlserver", "mongodb", "starrocks", "tidb");
 
     private static void requireAvailableDataSourceType(String type) {
         if (CORE_IMAGE
@@ -97,6 +98,7 @@ public class CdcWebServer implements WebContext {
             new com.dm8.cdc.platform.service.StarRocksLoadOpsService();
     private final WebMetricsHandler metricsHandler;
     private final AuthWebHandler authHandler;
+    private final TiDbMirrorService mirror;
     private final JdbcBatchWebHandler jdbcBatchHandler;
     private final NonCdcScheduleWebHandler nonCdcScheduleHandler;
     private final StarRocksLoadOpsWebHandler starRocksLoadOpsHandler;
@@ -137,6 +139,7 @@ public class CdcWebServer implements WebContext {
             this.inboxWatch = new com.dm8.cdc.platform.service.DirectoryWatchImportService(dataPath, csvImport);
             this.historyRetention =
                     new com.dm8.cdc.platform.service.HistoryRetention(dataPath, quality, tableResync, syncTrends);
+            this.mirror = new TiDbMirrorService(dataPath, store);
             this.jdbcBatch = new com.dm8.cdc.platform.service.JdbcBatchSyncService(dataPath, store, taskRunnerService);
             this.leaderElection = com.dm8.cdc.platform.service.ControllerLeaderElection.fromEnvironment(
                     this::activateAsLeader, this::deactivateFromLeadership);
@@ -216,6 +219,7 @@ public class CdcWebServer implements WebContext {
         historyRetention.start();
         workers.startHeartbeat();
         taskRunnerService.startAutoResume();
+        if (!leaderElection.haEnabled()) mirror.start();
         jdbcBatch.start();
         inboxWatch.start();
     }
@@ -244,6 +248,7 @@ public class CdcWebServer implements WebContext {
         if (server != null) server.stop(1);
         if (httpExecutor != null) httpExecutor.shutdownNow();
         leaderElection.close();
+        mirror.close();
         jdbcBatch.close();
         inboxWatch.close();
         apiPull.close();
@@ -486,6 +491,32 @@ public class CdcWebServer implements WebContext {
 
             // Non-CDC Schedule Center & JDBC Batch Sync
             if (nonCdcScheduleHandler.handle(ex, method, path, session)) {
+                return;
+            }
+            if (path.startsWith("/api/tidb-mirror/")) {
+                requireAdmin(session);
+                if (leaderElection.haEnabled()) throw new IllegalStateException("TiDB 跨库同步仅支持单控制器");
+                String action = path.substring("/api/tidb-mirror/".length());
+                if (method.equals("GET") && action.equals("tasks")) sendJson(ex, 200, mirror.list());
+                else if (method.equals("POST") && action.matches("ddl|export|preview|tasks")) {
+                    try {
+                        sendJson(
+                                ex,
+                                200,
+                                mirror.configure(
+                                        action,
+                                        mapper.readValue(
+                                                readBoundedBody(ex, 16 * MAX_BODY_BYTES),
+                                                TiDbMirrorService.Input.class)));
+                    } catch (java.sql.SQLException e) {
+                        throw new IllegalArgumentException(
+                                "TiDB 预检失败 SQLSTATE " + e.getSQLState() + " / " + e.getErrorCode());
+                    }
+                } else if (method.equals("POST")
+                        && action.matches("tasks/[0-9a-f-]{36}/(run|resume|pause|delete|audit|repair)")) {
+                    var parts = action.split("/");
+                    sendJson(ex, 200, mirror.action(parts[1], parts[2]));
+                } else sendJson(ex, 404, Map.of("error", "未知同步操作"));
                 return;
             }
             if (jdbcBatchHandler.handle(ex, method, path, session)) {
@@ -756,6 +787,7 @@ public class CdcWebServer implements WebContext {
                     PlatformModels.DataSourceConfig saved;
                     synchronized (taskRunnerService) {
                         taskRunnerService.requireNoRepair(ds, store.findDataSource(dsId));
+                        mirror.requireIdle(dsId);
                         taskRunnerService.requireDataSourceIdle(dsId);
                         saved = store.saveDataSource(ds);
                     }
@@ -772,6 +804,7 @@ public class CdcWebServer implements WebContext {
                     boolean deleted;
                     synchronized (taskRunnerService) {
                         taskRunnerService.requireNoRepair(store.findDataSource(dsId));
+                        mirror.requireIdle(dsId);
                         taskRunnerService.requireDataSourceIdle(dsId);
                         deleted = store.deleteDataSource(dsId);
                     }

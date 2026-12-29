@@ -71,6 +71,7 @@
                 <button class="nav-item hidden" data-tab="csv-import">数据接入</button>
                 <button class="nav-item hidden" data-tab="api-pull">API 拉取</button>
                 <button class="nav-item hidden" data-tab="jdbc-batch">JDBC 定时同步</button>
+                <button class="nav-item hidden" data-tab="tidb-mirror">TiDB 跨库同步</button>
                 <button class="nav-item" data-tab="monitor">📜 实时日志与数据核验</button>
                 <button class="nav-item" data-tab="security">🔐 账号与安全</button>
             </nav>
@@ -409,6 +410,94 @@
                     <h3>任务与运行状态</h3>
                     <button class="btn btn-outline" id="jb-refresh">刷新</button>
                     <div id="jb-list"></div>
+                </div>
+            </section>
+            <section id="tab-tidb-mirror" class="tab-panel hidden">
+                <div class="card">
+                    <div class="card-header">
+                        <h3>TiDB 跨库增量同步配置</h3>
+                        <span class="badge badge-info">固定增量时间列：sync_update_time</span>
+                    </div>
+                    <div class="card-body">
+                        <form id="tidb-mirror-form">
+                            <div class="form-row">
+                                <label>TiDB 源数据源（源库取数据源配置）
+                                    <select id="tm-source" required></select>
+                                </label>
+                                <label>目标库名
+                                    <input id="tm-target-db" type="text" placeholder="例如 target_db" required>
+                                </label>
+                                <label>固定增量时间列（只读）
+                                    <input id="tm-time-col" type="text" value="sync_update_time" readonly>
+                                </label>
+                            </div>
+                            <p id="tm-source-db-hint" class="tm-hint"></p>
+                            <div class="form-row">
+                                <label>同步表名（不带库名，支持换行 / 逗号 / 分号分隔多表）
+                                    <textarea id="tm-tables" rows="3" placeholder="orders&#10;order_items&#10;customers" required></textarea>
+                                </label>
+                            </div>
+                            <div class="form-row">
+                                <label>轮询间隔（秒）
+                                    <input id="tm-interval" type="number" min="5" max="86400" value="30" required>
+                                </label>
+                                <label>分页大小（pageSize）
+                                    <input id="tm-page-size" type="number" min="1" max="10000" value="2000" required>
+                                </label>
+                                <label>安全延迟（秒）
+                                    <input id="tm-delay" type="number" min="0" max="3600" value="10" required>
+                                </label>
+                                <label>回看窗口（秒）
+                                    <input id="tm-lookback" type="number" min="1" max="86400" value="120" required>
+                                </label>
+                                <label>源端已删除的记录
+                                    <select id="tm-delete-mode">
+                                        <option value="REPORT" selected>REPORT（仅上报差异，不删除）</option>
+                                        <option value="DELETE">DELETE（复核后删除目标多余行）</option>
+                                    </select>
+                                </label>
+                            </div>
+                            <div id="tm-delete-confirm-box" class="tm-delete-warning hidden">
+                                <label class="inline-check">
+                                    <input id="tm-delete-confirm" type="checkbox">
+                                    我已确认：目标表由本任务独占写入；删除将经两轮复核；且受删除阈值保护（单轮不超过 10% 且最多 1000 行）。
+                                </label>
+                            </div>
+                            <div class="form-row">
+                                <label>可选字段映射工作簿（.xlsx，不传则按同名映射）
+                                    <input id="tm-workbook" type="file" accept=".xlsx">
+                                </label>
+                                <div class="tm-workbook-bar">
+                                    <span id="tm-workbook-status" class="tm-hint">未上传映射表（将按同名映射生成）</span>
+                                    <button type="button" class="btn btn-outline btn-sm hidden" id="tm-workbook-clear">清除映射表</button>
+                                </div>
+                            </div>
+                            <label>固定值（可选，每行填写 源表.目标列=字符串，仅限 VARCHAR）
+                                <textarea id="tm-constants" rows="2" placeholder="orders.SJLY=PUNISH"></textarea>
+                            </label>
+                            <p class="tm-hint">仅用于独占的目标物理表。先由 DBA 复核并执行加列和建索引语句，验证实际写入会自动更新时间。首次执行将全量写入，之后按时间窗口同步。每 5 分钟检查一次删除差异。</p>
+                            <div class="form-row tm-action-bar">
+                                <button type="button" class="btn btn-outline" id="tm-ddl-btn">预览加列 DDL</button>
+                                <button type="button" class="btn btn-outline" id="tm-export-btn">导出映射 Excel</button>
+                                <button type="button" class="btn btn-outline" id="tm-preview-btn">预检与 SQL 预览</button>
+                                <button type="submit" class="btn btn-primary" id="tm-create-btn" disabled>创建任务（默认暂停）</button>
+                            </div>
+                        </form>
+                        <p id="tm-message" role="status"></p>
+                        <div id="tm-ddl-box" class="config-panel hidden"></div>
+                        <div id="tm-preview-box" class="config-panel hidden"></div>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-header">
+                        <h3>TiDB 跨库同步任务列表</h3>
+                        <div class="card-header-actions">
+                            <button type="button" class="btn btn-outline btn-sm" id="tm-refresh-btn">刷新任务</button>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <div id="tm-list"></div>
+                    </div>
                 </div>
             </section>
             <section id="tab-api-pull" class="tab-panel hidden">
@@ -1577,6 +1666,7 @@
     <script type="module" src="/modules/modal-stack.js"></script>
     <script type="module" src="/modules/ha-and-fencing.js"></script>
     <script type="module" src="/modules/jdbc-batch.js"></script>
+    <script type="module" src="/modules/tidb-mirror.js"></script>
     <script type="module" src="/modules/non-cdc-schedule.js"></script>
     <script type="module" src="/modules/inbox-watch.js"></script>
     <script type="module" src="/modules/page-enhancements.js"></script>

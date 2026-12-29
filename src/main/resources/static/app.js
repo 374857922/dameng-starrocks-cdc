@@ -101,6 +101,7 @@ function showApp() {
     document.getElementById('current-role-badge').textContent = state.user.role;
     document.querySelector('[data-tab="api-pull"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.querySelector('[data-tab="jdbc-batch"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
+    document.querySelector('[data-tab="tidb-mirror"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.querySelector('[data-tab="csv-import"]').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('admin-operations-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
     document.getElementById('user-mgmt-card').classList.toggle('hidden', state.user.role !== 'ADMIN');
@@ -119,6 +120,9 @@ function showApp() {
             }
             if(state.user?.role==='ADMIN'&&!document.getElementById('tab-jdbc-batch').classList.contains('hidden')){
                 loadJdbcBatch().catch(()=>{});
+            }
+            if (state.user?.role === 'ADMIN' && !document.getElementById('tab-tidb-mirror').classList.contains('hidden')) {
+                loadTiDbMirror().catch(() => {});
             }
         }, 3000);
     }
@@ -146,7 +150,9 @@ function logoutLocal() {
     document.getElementById('jb-source').replaceChildren();
     document.getElementById('jb-target').replaceChildren();
     document.getElementById('jb-message').textContent = '';
+    tidbMirrorController?.reset();
     if (!document.getElementById('tab-jdbc-batch').classList.contains('hidden')
+            || !document.getElementById('tab-tidb-mirror').classList.contains('hidden')
             || !document.getElementById('tab-csv-import').classList.contains('hidden')
             || !document.getElementById('tab-api-pull').classList.contains('hidden')) {
         document.querySelector('[data-tab="dashboard"]').click();
@@ -195,7 +201,8 @@ const tabTitles = {
     security: '账号与安全管理',
     'csv-import': '数据接入',
     'api-pull': 'API 拉取',
-    'jdbc-batch': 'JDBC 定时同步'
+    'jdbc-batch': 'JDBC 定时同步',
+    'tidb-mirror': 'TiDB 跨库同步'
 };
 
 document.querySelectorAll('.nav-item').forEach(btn => {
@@ -217,6 +224,8 @@ document.querySelectorAll('.nav-item').forEach(btn => {
             openApiPull();
         } else if (tab === 'jdbc-batch') {
             openJdbcBatch().catch(error => showToast(error.message));
+        } else if (tab === 'tidb-mirror') {
+            openTiDbMirror().catch(error => showToast(error.message));
         }
     });
 });
@@ -245,9 +254,32 @@ async function loadJdbcBatch() {
 }
 document.addEventListener('DOMContentLoaded', () => ensureJdbcBatchController());
 
+let tidbMirrorController = null;
+function ensureTiDbMirrorController() {
+    if (!tidbMirrorController && window.DataSyncModules?.createTiDbMirrorController) {
+        tidbMirrorController = window.DataSyncModules.createTiDbMirrorController({
+            getState: () => state,
+            api,
+            showToast
+        });
+        tidbMirrorController.bindEvents();
+    }
+    return tidbMirrorController;
+}
+async function openTiDbMirror() {
+    const ctrl = ensureTiDbMirrorController();
+    if (ctrl) await ctrl.open();
+}
+async function loadTiDbMirror() {
+    const ctrl = ensureTiDbMirrorController();
+    if (ctrl) await ctrl.load();
+}
+document.addEventListener('DOMContentLoaded', () => ensureTiDbMirrorController());
+
 async function refreshAll() {
     await Promise.all([loadDashboard(), loadDataSources(), loadTasks()]);
     populateVerifySinks();
+    tidbMirrorController?.refreshSources();
 }
 
 async function loadDashboard() {
@@ -286,7 +318,7 @@ const DB_META = {
 
 const CAPTURE_ENGINES = {
     dameng: [['debezium', 'Debezium（需安装 DM8 适配器）']],
-    tidb: [['', 'TiCDC + Kafka 全量交接'], ['tidb-cdc', '官方 TiDB CDC（TiKV 直连，多表）']]
+    tidb: [['', 'SQL 跨库同步 / TiCDC + Kafka 全量交接'], ['tidb-cdc', '官方 TiDB CDC（TiKV 直连，多表）']]
 };
 const SINK_ONLY_TYPES = ['starrocks', 'kafka', 'doris', 'paimon', 'iceberg', 'hudi', 'fluss', 'elasticsearch', 'maxcompute'];
 const SOURCE_ONLY_TYPES = ['oracle', 'mongodb', 'db2', 'vitess'];
@@ -461,7 +493,7 @@ async function openDataSourceModal(type, existing = null) {
     hint.textContent = core
         ? (existing && !supported.has(existing.type)
             ? '精简版未包含此数据源的连接器。请切换到完整版后使用。'
-            : '精简版支持达梦、金仓、MySQL、PostgreSQL、SQL Server、MongoDB CDC 源和 StarRocks。其他类型请使用完整版。')
+            : '精简版支持达梦、金仓、MySQL、PostgreSQL、SQL Server、MongoDB CDC 源、StarRocks 和 TiDB 跨库 SQL 同步。其他类型请使用完整版。')
         : '完整版 · 可选择全部已配置的数据源类型。';
     let selType = existing ? existing.type : (type || 'dameng');
     if (!existing && core && !supported.has(selType)) {
