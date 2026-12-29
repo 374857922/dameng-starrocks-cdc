@@ -53,7 +53,7 @@ jobs:
       - name: Validate console JavaScript and packaged deployment processes
         shell: bash
         run: |
-          node --check src/main/resources/static/app.js
+          for f in src/main/resources/static/assets/*.js; do node --check "$f"; done
           bash -n deploy/start.sh
           python deploy/smoke-test.py
 

@@ -38,3 +38,7 @@
 /deploy/vendor/
 /deploy/container-nodes.json
 /deploy/.env
+
+# Frontend workspace build artifacts and dependencies
+/frontend/node_modules/
+/frontend/dist/
