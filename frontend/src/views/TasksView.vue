@@ -306,10 +306,12 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { ArrowDown, Plus, Refresh, Search } from '@element-plus/icons-vue';
 import { DataSourceItem, platformApi, SyncTaskConfig, SyncTaskSummary, WorkerNodeItem } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
+import { useAiCopilotStore } from '@/stores/aiCopilot';
 import TaskEditorDrawer from '@/components/TaskEditorDrawer.vue';
 import TaskOpsDrawer from '@/components/TaskOpsDrawer.vue';
 
 const auth = useAuthStore();
+const copilot = useAiCopilotStore();
 
 const loading = ref(false);
 const autoRefresh = ref(true);
@@ -620,10 +622,41 @@ async function loadAll(silent = false) {
   }
 }
 
+function applyAiDraft() {
+  const cdcDraft = copilot.consumeDraft('CREATE_CDC_TASK');
+  if (cdcDraft) {
+    editingTask.value = {
+      ...(cdcDraft as SyncTaskConfig),
+      id: undefined,
+    };
+    editorOpen.value = true;
+    ElMessage.success('已将 AI 生成的同步配置填入新建向导，请核对后保存');
+    return;
+  }
+  const parityDraft = copilot.consumeDraft('RUN_PARITY_CHECK');
+  if (parityDraft) {
+    const target = tasks.value.find((t) => t.id === parityDraft.taskId);
+    if (target) {
+      openOps(target, 'parity');
+      ElMessage.success(`已为任务「${target.name}」打开数据对账面板`);
+    } else if (parityDraft.taskId) {
+      ElMessage.warning(`未找到任务 ${parityDraft.taskId}，请刷新列表后手动打开对账`);
+    }
+  }
+}
+
+watch(
+  () => copilot.pendingDraft,
+  () => {
+    if (copilot.pendingDraft) applyAiDraft();
+  }
+);
+
 let timer: number | undefined;
 
-onMounted(() => {
-  loadAll();
+onMounted(async () => {
+  await loadAll();
+  applyAiDraft();
   timer = window.setInterval(() => {
     if (autoRefresh.value && !editorOpen.value) {
       loadAll(true);

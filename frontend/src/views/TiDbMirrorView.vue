@@ -799,9 +799,11 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { ArrowDown, Plus, Refresh, Search } from '@element-plus/icons-vue';
 import { DataSourceItem, platformApi } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
+import { useAiCopilotStore } from '@/stores/aiCopilot';
 import TrendLineChart, { TrendPoint } from '@/components/TrendLineChart.vue';
 
 const auth = useAuthStore();
+const copilot = useAiCopilotStore();
 
 const dataSources = ref<DataSourceItem[]>([]);
 const jobs = ref<any[]>([]);
@@ -1407,6 +1409,49 @@ async function loadTasks(force = false) {
   }
 }
 
+function applyAiDraft() {
+  const d = copilot.consumeDraft('CREATE_TIDB_MIRROR');
+  if (!d) return;
+  if (d.sourceId) form.sourceId = String(d.sourceId);
+  if (d.targetDatabase) form.targetDatabase = String(d.targetDatabase);
+  if (Array.isArray(d.tables)) {
+    form.tablesText = d.tables.map((t: any) => String(t).trim()).filter(Boolean).join('\n');
+  } else if (typeof d.tablesText === 'string') {
+    form.tablesText = d.tablesText;
+  }
+  if (d.intervalSeconds != null) {
+    const v = Number(d.intervalSeconds);
+    if (Number.isFinite(v) && v >= 5) form.intervalSeconds = v;
+  }
+  if (d.pageSize != null) {
+    const v = Number(d.pageSize);
+    if (Number.isFinite(v) && v >= 100) form.pageSize = v;
+  }
+  if (d.delaySeconds != null) {
+    const v = Number(d.delaySeconds);
+    if (Number.isFinite(v) && v >= 0) form.delaySeconds = v;
+  }
+  if (d.lookbackSeconds != null) {
+    const v = Number(d.lookbackSeconds);
+    if (Number.isFinite(v) && v >= 0) form.lookbackSeconds = v;
+  }
+  form.deleteMode = String(d.deleteMode || '').toUpperCase() === 'DELETE' ? 'DELETE' : 'REPORT';
+  deleteConfirmed.value = false;
+  invalidatePreview();
+  wizardStep.value = 0;
+  statusBanner.text = '';
+  statusBanner.isError = false;
+  createDrawerOpen.value = true;
+  ElMessage.success('已将 AI 生成的 TiDB 跨库同步草稿填入向导，请执行预检确认后创建');
+}
+
+watch(
+  () => copilot.pendingDraft,
+  () => {
+    if (copilot.pendingDraft) applyAiDraft();
+  }
+);
+
 let timer: number | undefined;
 
 onMounted(async () => {
@@ -1419,6 +1464,7 @@ onMounted(async () => {
     // ignore
   }
   await loadTasks(true);
+  applyAiDraft();
   timer = window.setInterval(() => {
     if (autoPoll.value && !createDrawerOpen.value) loadTasks(false);
   }, 5000);

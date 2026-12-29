@@ -1,6 +1,8 @@
 package com.dm8.cdc.platform.web;
 
 import com.dm8.cdc.platform.model.PlatformModels;
+import com.dm8.cdc.platform.service.AiAssistantService;
+import com.dm8.cdc.platform.service.AiConfigService;
 import com.dm8.cdc.platform.service.AlertCenterService;
 import com.dm8.cdc.platform.service.AuditLog;
 import com.dm8.cdc.platform.service.AuthService;
@@ -101,6 +103,8 @@ public class CdcWebServer implements WebContext {
     private final AuthWebHandler authHandler;
     private final TiDbMirrorService mirror;
     private final AlertCenterService alerts;
+    private final AiConfigService aiConfig;
+    private final AiAssistantService aiAssistant;
     private final JdbcBatchWebHandler jdbcBatchHandler;
     private final NonCdcScheduleWebHandler nonCdcScheduleHandler;
     private final StarRocksLoadOpsWebHandler starRocksLoadOpsHandler;
@@ -143,6 +147,8 @@ public class CdcWebServer implements WebContext {
                     new com.dm8.cdc.platform.service.HistoryRetention(dataPath, quality, tableResync, syncTrends);
             this.mirror = new TiDbMirrorService(dataPath, store);
             this.alerts = new AlertCenterService(dataPath, store, taskRunnerService, quality, mirror);
+            this.aiConfig = new AiConfigService(dataPath);
+            this.aiAssistant = new AiAssistantService(aiConfig, store, diagnosticService, taskRunnerService);
             this.jdbcBatch = new com.dm8.cdc.platform.service.JdbcBatchSyncService(dataPath, store, taskRunnerService);
             this.leaderElection = com.dm8.cdc.platform.service.ControllerLeaderElection.fromEnvironment(
                     this::activateAsLeader, this::deactivateFromLeadership);
@@ -496,6 +502,72 @@ public class CdcWebServer implements WebContext {
 
             // Non-CDC Schedule Center & JDBC Batch Sync
             if (nonCdcScheduleHandler.handle(ex, method, path, session)) {
+                return;
+            }
+            if (path.startsWith("/api/ai/")) {
+                String action = path.substring("/api/ai/".length());
+                if ("GET".equals(method) && "config".equals(action)) {
+                    boolean isAdmin = "ADMIN".equalsIgnoreCase(session.role);
+                    sendJson(ex, 200, isAdmin ? aiConfig.maskedView() : aiConfig.publicStatus());
+                    return;
+                }
+                if ("PUT".equals(method) && "config".equals(action)) {
+                    requireAdmin(session);
+                    var cfg = readJson(ex, AiConfigService.Config.class);
+                    sendJson(ex, 200, aiConfig.update(cfg));
+                    return;
+                }
+                if ("POST".equals(method) && "test".equals(action)) {
+                    requireAdmin(session);
+                    var draft = readJson(ex, AiConfigService.Config.class);
+                    sendJson(ex, 200, aiAssistant.testConnection(draft));
+                    return;
+                }
+                if ("POST".equals(method) && "models".equals(action)) {
+                    requireAdmin(session);
+                    var draft = readJson(ex, AiConfigService.Config.class);
+                    sendJson(ex, 200, Map.of("models", aiAssistant.listModels(draft)));
+                    return;
+                }
+                if ("POST".equals(method) && "chat".equals(action)) {
+                    var req = readJson(ex, AiAssistantService.ChatRequest.class);
+                    sendJson(ex, 200, aiAssistant.chat(req));
+                    return;
+                }
+                if ("POST".equals(method) && "chat/stream".equals(action)) {
+                    var req = readJson(ex, AiAssistantService.ChatRequest.class);
+                    addSecurityHeaders(ex);
+                    ex.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+                    ex.getResponseHeaders().set("Cache-Control", "no-cache");
+                    ex.getResponseHeaders().set("X-Accel-Buffering", "no");
+                    ex.sendResponseHeaders(200, 0);
+                    try (OutputStream os = ex.getResponseBody()) {
+                        try {
+                            AiAssistantService.ChatResponse finalRes = aiAssistant.chatStream(req, delta -> {
+                                try {
+                                    String line = "event: delta\ndata: "
+                                            + mapper.writeValueAsString(Map.of("delta", delta))
+                                            + "\n\n";
+                                    os.write(line.getBytes(StandardCharsets.UTF_8));
+                                    os.flush();
+                                } catch (IOException ignored) {
+                                }
+                            });
+                            String done = "event: done\ndata: " + mapper.writeValueAsString(finalRes) + "\n\n";
+                            os.write(done.getBytes(StandardCharsets.UTF_8));
+                            os.flush();
+                        } catch (Exception streamErr) {
+                            String errMsg = java.util.Objects.toString(streamErr.getMessage(), "AI 流式响应异常");
+                            String errEvt = "event: error\ndata: "
+                                    + mapper.writeValueAsString(Map.of("error", errMsg))
+                                    + "\n\n";
+                            os.write(errEvt.getBytes(StandardCharsets.UTF_8));
+                            os.flush();
+                        }
+                    }
+                    return;
+                }
+                sendJson(ex, 404, Map.of("error", "未知 AI 接口"));
                 return;
             }
             if (path.startsWith("/api/alerts/")) {

@@ -124,3 +124,65 @@ export async function apiDownload(path: string, fallbackFileName: string): Promi
   a.remove();
   URL.revokeObjectURL(url);
 }
+
+export async function apiStreamPost(
+  path: string,
+  body: unknown,
+  handlers: {
+    onDelta?: (delta: string) => void;
+    onDone?: (payload: any) => void;
+    onError?: (errMsg: string) => void;
+  }
+): Promise<void> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  const res = await fetch(path, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (!res.ok || !res.body) {
+    if (res.status === 401 && unauthorizedHandler) unauthorizedHandler();
+    const text = await res.text().catch(() => '');
+    let msg = `请求失败 (HTTP ${res.status})`;
+    try {
+      const j = JSON.parse(text);
+      if (j?.error) msg = j.error;
+    } catch {
+      if (text) msg = text;
+    }
+    throw new ApiError(msg, res.status);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let eventName = 'message';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? '';
+    for (const line of lines) {
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        const raw = line.slice(5).trim();
+        if (!raw) continue;
+        try {
+          const parsed = JSON.parse(raw);
+          if (eventName === 'delta' && parsed.delta) handlers.onDelta?.(parsed.delta);
+          else if (eventName === 'done') handlers.onDone?.(parsed);
+          else if (eventName === 'error') handlers.onError?.(parsed.error || '流式响应错误');
+        } catch {
+          // ignore malformed keepalive
+        }
+        eventName = 'message';
+      }
+    }
+  }
+}

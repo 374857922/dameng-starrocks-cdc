@@ -38,6 +38,10 @@
             </div>
             <div class="dsp-toolbar-right">
               <span class="muted-meta tabular-nums">匹配 {{ filteredLogs.length }} / {{ rawLogs.length }} 行</span>
+              <el-button size="small" type="primary" plain @click="askAiAnalyzeLogs">
+                <el-icon style="margin-right: 4px"><MagicStick /></el-icon>
+                AI 分析异常日志
+              </el-button>
               <el-button size="small" @click="copyLogs">复制</el-button>
               <el-button size="small" @click="downloadLogs">下载 .log</el-button>
             </div>
@@ -322,12 +326,21 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
-import { Refresh, Search } from '@element-plus/icons-vue';
+import { MagicStick, Refresh, Search } from '@element-plus/icons-vue';
 import { DataSourceItem, platformApi, SyncTaskSummary } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
+import { useAiCopilotStore } from '@/stores/aiCopilot';
 import AlertCenterPanel from '@/components/AlertCenterPanel.vue';
 
 const auth = useAuthStore();
+const copilot = useAiCopilotStore();
+
+function askAiAnalyzeLogs() {
+  copilot.openDrawer({
+    taskId: selectedTaskId.value || undefined,
+    prompt: '请帮我分析最近平台运行日志里的 ERROR/WARN 异常，定位根因并给出具体排查与修复步骤。',
+  });
+}
 
 const activeTab = ref('logs');
 const loading = ref(false);

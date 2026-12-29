@@ -204,6 +204,11 @@
         <el-tab-pane v-if="auth.isAdmin" label="历史留存策略" name="retention">
           <PlatformGovernancePanel v-if="activeTab === 'retention'" mode="retention" />
         </el-tab-pane>
+
+        <!-- AI Assistant Settings Tab -->
+        <el-tab-pane v-if="auth.isAdmin" label="AI 助理设置" name="ai">
+          <AiSettingsPanel v-if="activeTab === 'ai'" />
+        </el-tab-pane>
       </el-tabs>
     </div>
 
@@ -237,14 +242,17 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import { AuditEntry, platformApi, SafeUserItem } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
 import PlatformGovernancePanel from '@/components/PlatformGovernancePanel.vue';
 import ConfigMigrationWizard from '@/components/ConfigMigrationWizard.vue';
+import AiSettingsPanel from '@/components/AiSettingsPanel.vue';
 
+const route = useRoute();
 const auth = useAuthStore();
-const activeTab = ref('users');
+const activeTab = ref(typeof route.query.tab === 'string' ? route.query.tab : 'users');
 const migrationOpen = ref(false);
 
 // Users

@@ -446,15 +446,17 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { Plus, Refresh } from '@element-plus/icons-vue';
 import { DataSourceItem, platformApi } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
+import { useAiCopilotStore } from '@/stores/aiCopilot';
 import ApiPullPanel from '@/components/ApiPullPanel.vue';
 import CsvUploadPanel from '@/components/CsvUploadPanel.vue';
 
 const auth = useAuthStore();
+const copilot = useAiCopilotStore();
 const activeTab = ref('schedule');
 const loading = ref(false);
 const dataSources = ref<DataSourceItem[]>([]);
@@ -708,8 +710,52 @@ async function loadAll() {
   }
 }
 
-onMounted(() => {
-  loadAll();
+function applyAiDraft() {
+  const d = copilot.consumeDraft('CREATE_JDBC_BATCH');
+  if (!d) return;
+  activeTab.value = 'jdbc';
+  const batchSizeRaw = Number(d.batchSize ?? 500);
+  const clampedBatch = Number.isFinite(batchSizeRaw) ? Math.min(1000, Math.max(1, batchSizeRaw)) : 500;
+  const cronStr = typeof d.cron === 'string' ? d.cron.trim() : '';
+  const intervalRaw = Number(d.intervalMinutes ?? 60);
+  const clampedInterval = cronStr
+    ? 0
+    : Number.isFinite(intervalRaw)
+      ? Math.min(1440, Math.max(0, intervalRaw))
+      : 60;
+  Object.assign(jdbcForm, {
+    name: String(d.name || ''),
+    sourceId: String(d.sourceId || ''),
+    targetId: String(d.targetId || ''),
+    sourceTable: String(d.sourceTable || ''),
+    targetTable: String(d.targetTable || ''),
+    mode: ['FULL', 'ID', 'TIME'].includes(String(d.mode || '').toUpperCase())
+      ? String(d.mode).toUpperCase()
+      : 'FULL',
+    timeColumn: String(d.timeColumn || ''),
+    intervalMinutes: clampedInterval,
+    batchSize: clampedBatch,
+    lookbackMinutes: Number(d.lookbackMinutes ?? 5) || 0,
+    targetNamespace: String(d.targetNamespace || ''),
+    cron: cronStr,
+    autoCreate: d.autoCreate !== false,
+    starStreamLoad: Boolean(d.starStreamLoad),
+  });
+  jdbcPreviewJson.value = '';
+  jdbcDrawerOpen.value = true;
+  ElMessage.success('已将 AI 生成的 JDBC 批同步配置填入向导，建议先点 Dry-Run 预检');
+}
+
+watch(
+  () => copilot.pendingDraft,
+  () => {
+    if (copilot.pendingDraft) applyAiDraft();
+  }
+);
+
+onMounted(async () => {
+  await loadAll();
+  applyAiDraft();
 });
 </script>
 

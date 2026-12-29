@@ -1,4 +1,4 @@
-import { apiDownload, apiRequest, apiUploadRaw } from './http';
+import { apiDownload, apiRequest, apiStreamPost, apiUploadRaw } from './http';
 
 export interface HealthInfo {
   status: string;
@@ -593,6 +593,34 @@ export const platformApi = {
   testAlertChannel: (payload: { channelId?: string; channel?: Record<string, any> }) =>
     apiRequest<Record<string, any>>('/api/alerts/test', { method: 'POST', body: payload }),
   listAlertHistory: () => apiRequest<any[]>('/api/alerts/history'),
+
+  // AI Assistant (OpenAI-compatible BYOM)
+  getAiConfig: () => apiRequest<Record<string, any>>('/api/ai/config'),
+  updateAiConfig: (payload: Record<string, any>) =>
+    apiRequest<Record<string, any>>('/api/ai/config', { method: 'PUT', body: payload }),
+  testAiConfig: (payload: Record<string, any>) =>
+    apiRequest<Record<string, any>>('/api/ai/test', { method: 'POST', body: payload }),
+  listAiModels: (payload: Record<string, any>) =>
+    apiRequest<{ models: string[] }>('/api/ai/models', { method: 'POST', body: payload }),
+  aiChat: (payload: {
+    messages: Array<{ role: string; content: string }>;
+    contextSourceId?: string;
+    contextTaskId?: string;
+    currentRoute?: string;
+  }) => apiRequest<Record<string, any>>('/api/ai/chat', { method: 'POST', body: payload }),
+  aiChatStream: (
+    payload: {
+      messages: Array<{ role: string; content: string }>;
+      contextSourceId?: string;
+      contextTaskId?: string;
+      currentRoute?: string;
+    },
+    handlers: {
+      onDelta?: (delta: string) => void;
+      onDone?: (payload: any) => void;
+      onError?: (errMsg: string) => void;
+    }
+  ) => apiStreamPost('/api/ai/chat/stream', payload, handlers),
   configureTiDbMirror: (
     action: 'ddl' | 'export' | 'preview' | 'tasks',
     payload: {

@@ -68,6 +68,11 @@
         </div>
 
         <div class="dsp-topbar-right">
+          <el-button size="small" plain @click="copilot.openDrawer()">
+            <el-icon style="margin-right: 4px"><ChatDotRound /></el-icon>
+            AI 助理
+          </el-button>
+
           <el-tag
             v-if="auth.health"
             size="small"
@@ -159,6 +164,8 @@
         <el-button type="primary" :loading="pwdSubmitting" @click="submitPassword">确认修改</el-button>
       </template>
     </el-dialog>
+
+    <AiCopilotDrawer />
   </div>
 </template>
 
@@ -168,6 +175,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
 import {
   ArrowDown,
+  ChatDotRound,
   Coin,
   Connection,
   Expand,
@@ -182,12 +190,15 @@ import {
 } from '@element-plus/icons-vue';
 import { useAuthStore } from '@/stores/auth';
 import { useThemeStore } from '@/stores/theme';
+import { useAiCopilotStore } from '@/stores/aiCopilot';
 import { platformApi } from '@/api/platform';
+import AiCopilotDrawer from '@/components/AiCopilotDrawer.vue';
 
 const route = useRoute();
 const router = useRouter();
 const auth = useAuthStore();
 const theme = useThemeStore();
+const copilot = useAiCopilotStore();
 
 const collapsed = ref(false);
 const pwdDialogVisible = ref(false);

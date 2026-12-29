@@ -27,14 +27,26 @@
           </el-descriptions-item>
         </el-descriptions>
 
-        <el-alert
-          v-if="task.runtime?.errorMessage"
-          type="error"
-          :title="task.runtime.errorMessage"
-          :closable="false"
-          show-icon
-          style="margin-bottom: 12px"
-        />
+        <div v-if="task.runtime?.errorMessage" class="err-diag-bar">
+          <el-alert
+            type="error"
+            :title="task.runtime.errorMessage"
+            :closable="false"
+            show-icon
+            style="flex: 1"
+          />
+          <el-button type="primary" plain size="small" @click="askAiDiagnose">
+            <el-icon style="margin-right: 4px"><MagicStick /></el-icon>
+            AI 诊断异常
+          </el-button>
+        </div>
+        <div v-else class="log-ops-bar">
+          <span class="muted-meta">实时运行日志（最近 {{ task.runtime?.logs?.length || 0 }} 行）</span>
+          <el-button size="small" plain @click="askAiDiagnose">
+            <el-icon style="margin-right: 4px"><MagicStick /></el-icon>
+            AI 分析日志
+          </el-button>
+        </div>
 
         <div class="log-terminal mono">
           <div v-if="!task.runtime?.logs?.length" class="log-empty">暂无运行日志</div>
@@ -382,11 +394,26 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { MagicStick } from '@element-plus/icons-vue';
 import { ParityResult, platformApi, SyncTaskSummary } from '@/api/platform';
 import { useAuthStore } from '@/stores/auth';
+import { useAiCopilotStore } from '@/stores/aiCopilot';
 import TaskGovernancePanel from '@/components/TaskGovernancePanel.vue';
 
 const auth = useAuthStore();
+const copilot = useAiCopilotStore();
+
+function askAiDiagnose() {
+  if (!props.task) return;
+  const prompt = props.task.runtime?.errorMessage
+    ? `请分析任务「${props.task.name}」的最近异常报错（${props.task.runtime.errorMessage.slice(0, 120)}）与运行日志，指出根因并给出具体排查修复步骤。`
+    : `请帮我检查任务「${props.task.name}」的运行状态和最近日志，看看是否有潜在风险或需要调优的参数。`;
+  copilot.openDrawer({
+    taskId: props.task.id,
+    sourceId: props.task.sourceId,
+    prompt,
+  });
+}
 
 const props = defineProps<{
   modelValue: boolean;
@@ -781,6 +808,20 @@ async function copyYaml() {
   font-size: 13px;
   font-weight: 600;
   color: var(--dsp-text);
+}
+
+.err-diag-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.log-ops-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
 }
 
 .log-terminal {
