@@ -150,6 +150,7 @@ function logoutLocal() {
     document.getElementById('jb-source').replaceChildren();
     document.getElementById('jb-target').replaceChildren();
     document.getElementById('jb-message').textContent = '';
+    jdbcBatchController?.reset();
     tidbMirrorController?.reset();
     if (!document.getElementById('tab-jdbc-batch').classList.contains('hidden')
             || !document.getElementById('tab-tidb-mirror').classList.contains('hidden')
@@ -1840,29 +1841,6 @@ function tiDbDraftCurrent(view) {
     return isTiDbMappingTask() && view.snapshot === JSON.stringify(collectTaskForm());
 }
 
-function readTiDbWorkbook(file) {
-    if (!/\.xlsx$/i.test(file.name) || !file.size || file.size > 8 * 1024 * 1024) {
-        throw new Error('请选择非空的 .xlsx 工作簿，文件不能超过 8 MiB');
-    }
-    return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
-        reader.onerror = () => reject(new Error('读取工作簿失败，请检查文件是否可用'));
-        reader.readAsDataURL(file);
-    });
-}
-
-function downloadTiDbWorkbook(workbook) {
-    const binary = atob(workbook);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    const link = document.createElement('a');
-    link.href = URL.createObjectURL(new Blob([bytes], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
-    link.download = 'tidb-mapping.xlsx';
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-}
-
 function renderTiDbMapping(view, result, options, file) {
     const {draft} = view;
     const pending = new Set(draft.tables);
@@ -1932,7 +1910,8 @@ async function requestTiDbMapping(operation, file) {
     try {
         const options = tiDbMappingOptions(!!file);
         const payload = {draft:view.draft, ...options};
-        if (file) payload.workbook = await readTiDbWorkbook(file);
+        const excel = file || exporting ? await import('./modules/tidb-workbook.js') : null;
+        if (file) payload.workbook = await excel.readWorkbookAsBase64(file, request.signal);
         if (request.signal.aborted) return;
         if (!tiDbDraftCurrent(view)) return invalidateTiDbMapping('任务草稿已变化，请关闭后重新打开映射。');
         const result = await api(`/api/tasks/tidb-mapping/${operation}`, {
@@ -1941,7 +1920,7 @@ async function requestTiDbMapping(operation, file) {
         if (request.signal.aborted) return;
         if (!tiDbDraftCurrent(view)) return invalidateTiDbMapping('任务草稿已变化，请关闭后重新打开映射。');
         if (exporting) {
-            downloadTiDbWorkbook(result.workbook);
+            excel.downloadBase64Workbook(result.workbook, 'tidb-mapping.xlsx');
             status.textContent = previous;
             showToast('已按命名规则导出工作簿');
         } else {

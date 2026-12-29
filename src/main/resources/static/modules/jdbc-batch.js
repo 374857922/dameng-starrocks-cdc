@@ -1,3 +1,4 @@
+import { taskControls } from './task-controls.js';
 import { clear, el } from './dom-safe.js';
 
 const BATCH_PATH = '/api/jdbc-batch/tasks';
@@ -16,10 +17,9 @@ export function createJdbcBatchController({ getState, api, showToast }) {
         return current.user === user && current.token === token && user?.role === 'ADMIN';
     }
 
-    async function load() {
-        const { user, token } = getState();
-        const jobs = await api(BATCH_PATH);
-        if (!isActive(user, token)) return;
+    const {load, reset, perform, lock} = taskControls({ getState, api, path: BATCH_PATH, render: renderJobs });
+
+    function renderJobs(jobs) {
         const list = field('list');
         clear(list);
         if (!jobs.length) {
@@ -47,7 +47,7 @@ export function createJdbcBatchController({ getState, api, showToast }) {
                 const disabled =
                     job.status === 'RUNNING' ||
                     (action === 'resume' && job.config.intervalMinutes === 0 && !job.config.cron);
-                return el('button', {
+                const button = el('button', {
                     className: 'btn btn-outline',
                     textContent: label,
                     disabled,
@@ -60,17 +60,19 @@ export function createJdbcBatchController({ getState, api, showToast }) {
                         ) {
                             return;
                         }
-                        const btn = event.currentTarget;
-                        btn.disabled = true;
-                        try {
-                            await api(`${BATCH_PATH}/${encodeURIComponent(job.id)}/${action}`, { method: 'POST' });
-                            await load();
-                        } catch (error) {
-                            showToast(error.message);
-                            btn.disabled = false;
-                        }
+                        const { user, token } = getState();
+                        await perform(job.id, event.currentTarget.parentElement, async () => {
+                            try {
+                                await api(`${BATCH_PATH}/${encodeURIComponent(job.id)}/${action}`, { method: 'POST' });
+                                if (isActive(user, token)) await load(true);
+                            } catch (error) {
+                                if (isActive(user, token)) showToast(error.message);
+                            }
+                        });
                     }
                 });
+                lock(job.id, button);
+                return button;
             });
 
             const historyNode = job.history?.length
@@ -182,7 +184,10 @@ export function createJdbcBatchController({ getState, api, showToast }) {
         );
     }
 
+    let bound = false;
     function bindEvents() {
+        if (bound) return;
+        bound = true;
         const previewBtn = field('preview-btn');
         if (previewBtn) {
             previewBtn.addEventListener('click', async () => {
@@ -213,6 +218,7 @@ export function createJdbcBatchController({ getState, api, showToast }) {
             form.addEventListener('submit', async e => {
                 e.preventDefault();
                 const button = e.currentTarget.querySelector('button[type="submit"]');
+                if (button.disabled) return;
                 button.disabled = true;
                 const { user, token } = getState();
                 try {
@@ -222,7 +228,7 @@ export function createJdbcBatchController({ getState, api, showToast }) {
                     });
                     if (isActive(user, token)) {
                         field('message').textContent = '任务已创建，请选择立即执行或启用定时。';
-                        await load();
+                        await load(true);
                     }
                 } catch (error) {
                     if (isActive(user, token)) field('message').textContent = error.message;
@@ -237,7 +243,7 @@ export function createJdbcBatchController({ getState, api, showToast }) {
         }
     }
 
-    return { open, load, bindEvents };
+    return { open, load, bindEvents, reset };
 }
 
 window.DataSyncModules = {

@@ -1,9 +1,8 @@
+import { readWorkbookAsBase64, downloadBase64Workbook } from './tidb-workbook.js';
+import { taskControls } from './task-controls.js';
 import { badge, clear, el } from './dom-safe.js';
 
 const FIXED_TIME_COLUMN = 'sync_update_time';
-const MAX_WORKBOOK_BYTES = 8 * 1024 * 1024;
-const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
-
 function byId(id) {
     return document.getElementById(id);
 }
@@ -73,63 +72,19 @@ function statusBadgeClass(status) {
     return 'badge badge-info';
 }
 
-function stripBase64Prefix(dataUrl) {
-    const raw = String(dataUrl || '');
-    const comma = raw.indexOf(',');
-    return comma >= 0 ? raw.slice(comma + 1) : raw;
-}
-
-function readWorkbookAsBase64(file) {
-    return new Promise((resolve, reject) => {
-        if (!file) {
-            resolve('');
-            return;
-        }
-        if (!file.name.toLowerCase().endsWith('.xlsx')) {
-            reject(new Error('仅支持 .xlsx 格式的映射工作簿'));
-            return;
-        }
-        if (file.size > MAX_WORKBOOK_BYTES) {
-            reject(new Error('映射工作簿文件不能超过 8MB'));
-            return;
-        }
-        const reader = new FileReader();
-        reader.onload = () => resolve(stripBase64Prefix(reader.result));
-        reader.onerror = () => reject(new Error('读取 Excel 文件失败'));
-        reader.readAsDataURL(file);
-    });
-}
-
-function downloadBase64Workbook(base64, filename) {
-    const clean = stripBase64Prefix(base64).replace(/\s+/g, '');
-    if (!clean) {
-        throw new Error('后端未返回可下载的工作簿内容');
-    }
-    const binary = atob(clean);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-        bytes[i] = binary.charCodeAt(i);
-    }
-    const blob = new Blob([bytes], { type: XLSX_MIME });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
 export function createTiDbMirrorController({ getState, api, showToast }) {
     let bound = false;
     let workbookBase64 = '';
     let workbookFileName = '';
     let previewFingerprint = '';
-    let previewItems = [];
+    let sourceVersion;
     let busy = false;
-    let lastTasks = '';
-    let loadSeq = 0;
+    let reading;
+    let revision = 0;
+    const cards = new Map();
+    const { load, reset: resetRequests, lock, perform } = taskControls({
+        getState, api, path: '/api/tidb-mirror/tasks', render: renderTasks
+    });
 
     function isActive(user, token) {
         const current = getState();
@@ -205,7 +160,8 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
     }
 
     function payloadFingerprint(payload) {
-        return JSON.stringify(payload);
+        // File changes always invalidate the preview. Avoid copying megabytes on each edit.
+        return JSON.stringify({ ...payload, workbook: revision, sourceVersion });
     }
 
     function validatePayload(payload, { requireDeleteConfirm = false, requireTargetDb = true } = {}) {
@@ -249,14 +205,14 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
         if (!createBtn) return;
         let current;
         try { current = readRawPayload(); } catch { createBtn.disabled = true; return; }
-        const previewMatches = Boolean(previewFingerprint) && previewFingerprint === payloadFingerprint(current) && previewItems.length > 0;
+        const previewMatches = Boolean(previewFingerprint) && previewFingerprint === payloadFingerprint(current);
         const deleteConfirmed = current.deleteMode !== 'DELETE' || Boolean(byId('tm-delete-confirm')?.checked);
-        createBtn.disabled = busy || !previewMatches || !deleteConfirmed;
+        createBtn.disabled = busy || !!reading || !previewMatches || !deleteConfirmed;
     }
 
     function invalidatePreview() {
+        revision++;
         previewFingerprint = '';
-        previewItems = [];
         const box = byId('tm-preview-box');
         if (box) {
             clear(box);
@@ -269,7 +225,7 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
         busy = disabled;
         for (const id of ['tm-ddl-btn', 'tm-export-btn', 'tm-preview-btn', 'tm-refresh-btn']) {
             const btn = byId(id);
-            if (btn) btn.disabled = disabled;
+            if (btn) btn.disabled = disabled || !!reading;
         }
         updateCreateButtonState();
     }
@@ -280,6 +236,12 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
         if (!select) return;
         const prev = select.value;
         const tidbSources = getTiDbDataSources();
+        const selected = tidbSources.find(ds => String(ds.id) === prev) || tidbSources[0];
+        const version = selected && JSON.stringify([selected.id, selected.host, selected.port, selected.databaseName, selected.updatedAt]);
+        if (sourceVersion !== version) {
+            sourceVersion = version;
+            invalidatePreview();
+        }
         clear(select);
         if (!tidbSources.length) {
             select.append(el('option', { value: '' }, '暂无可用 TiDB 数据源（请先在数据源管理中配置）'));
@@ -415,12 +377,35 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
             const msg = `任务 #${task.id} ${labels[action] || '操作成功'}`;
             setMessage(msg);
             showToast(msg);
-            await load();
+            await load(true);
         } catch (error) {
             if (!isActive(user, token)) return;
             setMessage(error.message, true);
             showToast(error.message);
         }
+    }
+
+    function taskButtons(task) {
+        const group = el('div', { className: 'tm-task-actions' });
+        const name = task.row?.table + ' → ' + task.row?.target;
+        const actions = [
+            ['run', '手动执行一次'],
+            task.enabled ? ['pause', '暂停定时'] : ['resume', '启动定时'],
+            ['audit', '只对账'],
+            ['repair', '全量修复写入', '确认对 ' + name + ' 全量修复写入吗？'],
+            ['delete', '删除任务', '确认删除 ' + name + ' 的任务配置吗？目标数据将保留。']
+        ];
+        for (const [action, label, question] of actions) {
+            const button = el('button', {
+                type: 'button',
+                className: 'btn btn-sm ' + ({resume:'btn-primary', delete:'btn-danger'}[action] || 'btn-outline'),
+                disabled: (task.status === 'RUNNING' && action !== 'pause') || (action === 'delete' && task.enabled),
+                onClick: () => perform(task.id, group, () => runTaskAction(task, action, question))
+            }, label);
+            lock(task.id, button);
+            group.append(button);
+        }
+        return group;
     }
 
     function renderTasks(tasks) {
@@ -430,12 +415,25 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
             Array.from(host.querySelectorAll('details[open][data-tm-detail]'))
                 .map(node => node.getAttribute('data-tm-detail'))
         );
-        clear(host);
         if (!Array.isArray(tasks) || !tasks.length) {
+            if (!cards.size && host.querySelector('.tm-empty')) return;
+            cards.clear();
+            clear(host);
             host.append(el('p', { className: 'tm-empty' }, '暂无 TiDB 跨库同步任务'));
             return;
         }
+        host.querySelector('.tm-empty')?.remove();
+        const ids = new Set(tasks.map(task => task.id));
+        for (const [id, card] of cards) {
+            if (!ids.has(id)) {
+                card.node.remove();
+                cards.delete(id);
+            }
+        }
         tasks.forEach(task => {
+            const signature = JSON.stringify([task, findDataSourceLabel(task.config?.sourceId)]);
+            const old = cards.get(task.id);
+            if (old?.signature === signature) return;
             const cfg = task.config || {};
             const row = task.row || {};
             const enabled = Boolean(task.enabled);
@@ -452,47 +450,7 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
                     badge(enabled ? '定时已启用' : '定时已暂停', enabled ? 'badge badge-success' : 'badge badge-warning'),
                     badge(`删除模式: ${cfg.deleteMode || 'REPORT'}`, cfg.deleteMode === 'DELETE' ? 'badge badge-danger' : 'badge')
                 ),
-                el('div', { className: 'tm-task-actions' },
-                    el('button', {
-                        type: 'button',
-                        className: 'btn btn-outline btn-sm',
-                        onClick: () => runTaskAction(task, 'run')
-                    }, '手动执行一次'),
-                    enabled
-                        ? el('button', {
-                            type: 'button',
-                            className: 'btn btn-outline btn-sm',
-                            onClick: () => runTaskAction(task, 'pause')
-                        }, '暂停定时')
-                        : el('button', {
-                            type: 'button',
-                            className: 'btn btn-primary btn-sm',
-                            onClick: () => runTaskAction(task, 'resume')
-                        }, '启动定时'),
-                    el('button', {
-                        type: 'button',
-                        className: 'btn btn-outline btn-sm',
-                        onClick: () => runTaskAction(task, 'audit')
-                    }, '只对账'),
-                    el('button', {
-                        type: 'button',
-                        className: 'btn btn-outline btn-sm',
-                        onClick: () => runTaskAction(
-                            task,
-                            'repair',
-                            `确认对任务 #${task.id}（${row.table || '-'} → ${row.target || '-'}）执行全量修复写入（repair）吗？`
-                        )
-                    }, '全量修复写入'),
-                    el('button', {
-                        type: 'button',
-                        className: 'btn btn-danger btn-sm',
-                        onClick: () => runTaskAction(
-                            task,
-                            'delete',
-                            `确认删除任务 #${task.id}（${row.table || '-'} → ${row.target || '-'}）吗？仅删除任务配置，不会删除目标表数据。`
-                        )
-                    }, '删除任务')
-                )
+                taskButtons(task)
             );
 
             const metricsLine = el('div', { className: 'tm-metrics-grid' },
@@ -550,130 +508,58 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
                 );
             }
 
-            host.append(el('div', { className: 'tm-task-card' }, ...children));
+            const node = el('div', { className: 'tm-task-card' }, ...children);
+            if (old) old.node.replaceWith(node);
+            else host.append(node);
+            cards.set(task.id, { node, signature });
         });
     }
 
-    async function handleDdl() {
+    async function submit(operation) {
+        if (busy || reading) return;
         const { user, token } = getState();
-        const payload = readRawPayload();
-        validatePayload(payload, { requireTargetDb: false });
-        setActionButtonsDisabled(true);
+        const version = revision;
+        const creating = operation === 'tasks';
         try {
-            setMessage('正在生成加列 DDL 预览...');
-            const res = await api('/api/tidb-mirror/ddl', {
-                method: 'POST',
-                body: JSON.stringify(payload)
-            });
-            if (!isActive(user, token)) return;
-            renderDdlOutput(res?.sql || '');
-            setMessage('已生成加列 DDL 预览（仅预览，不会自动执行）');
-        } catch (error) {
-            if (!isActive(user, token)) return;
-            setMessage(error.message, true);
-            showToast(error.message);
-        } finally {
-            setActionButtonsDisabled(false);
-        }
-    }
-
-    async function handleExport() {
-        const { user, token } = getState();
-        const payload = readRawPayload();
-        validatePayload(payload);
-        setActionButtonsDisabled(true);
-        try {
-            setMessage('正在导出映射工作簿 (.xlsx)...');
-            const res = await api('/api/tidb-mirror/export', {
-                method: 'POST',
-                body: JSON.stringify(payload)
-            });
-            if (!isActive(user, token)) return;
-            const safeDb = payload.targetDatabase.replace(/[^a-zA-Z0-9_-]+/g, '_');
-            downloadBase64Workbook(res?.workbook || '', `tidb-mirror-${safeDb || 'mapping'}.xlsx`);
-            setMessage('映射工作簿已开始下载');
-            showToast('映射工作簿已导出');
-        } catch (error) {
-            if (!isActive(user, token)) return;
-            setMessage(error.message, true);
-            showToast(error.message);
-        } finally {
-            setActionButtonsDisabled(false);
-        }
-    }
-
-    async function handlePreview() {
-        const { user, token } = getState();
-        const payload = readRawPayload();
-        validatePayload(payload);
-        setActionButtonsDisabled(true);
-        try {
-            setMessage('正在执行预检与 SQL 预览...');
-            const res = await api('/api/tidb-mirror/preview', {
-                method: 'POST',
-                body: JSON.stringify(payload)
-            });
-            if (!isActive(user, token)) return;
-            const list = Array.isArray(res) ? res : [];
-            if (!list.length) {
-                invalidatePreview();
-                setMessage('预检未返回任何表映射，请检查源库表名或映射工作簿', true);
-                return;
+            const payload = readRawPayload();
+            validatePayload(payload, {requireDeleteConfirm: creating, requireTargetDb: operation !== 'ddl'});
+            if (creating && previewFingerprint !== payloadFingerprint(payload)) {
+                throw new Error('配置已变更，请重新预检');
             }
-            previewItems = list;
-            previewFingerprint = payloadFingerprint(payload);
-            renderPreviewList(list);
-            setMessage(`预检通过（${list.length} 张表），现在可以创建任务（默认暂停）`);
-        } catch (error) {
-            if (!isActive(user, token)) return;
-            invalidatePreview();
-            setMessage(error.message, true);
-            showToast(error.message);
-        } finally {
-            setActionButtonsDisabled(false);
-        }
-    }
-
-    async function handleCreate() {
-        const { user, token } = getState();
-        const payload = readRawPayload();
-        validatePayload(payload, { requireDeleteConfirm: true });
-        if (!previewFingerprint || previewFingerprint !== payloadFingerprint(payload)) {
-            throw new Error('表单配置或映射表已变更，请先重新执行「预检与 SQL 预览」');
-        }
-        setActionButtonsDisabled(true);
-        try {
-            setMessage('正在创建暂停状态的同步任务...');
-            const created = await api('/api/tidb-mirror/tasks', {
-                method: 'POST',
-                body: JSON.stringify(payload)
+            setActionButtonsDisabled(true);
+            setMessage({ddl:'正在生成 DDL…', export:'正在导出工作簿…', preview:'正在预检…', tasks:'正在创建任务…'}[operation]);
+            const result = await api('/api/tidb-mirror/' + operation, {
+                method: 'POST', body: JSON.stringify(payload)
             });
-            if (!isActive(user, token)) return;
-            const count = Array.isArray(created) ? created.length : 1;
-            const msg = `已创建 ${count} 个暂停状态的 TiDB 跨库同步任务，请在下方任务列表中手动执行或启动定时`;
-            setMessage(msg);
-            showToast(`已创建 ${count} 个同步任务（默认暂停）`);
-            invalidatePreview();
-            await load();
+            if (!isActive(user, token) || (!creating && revision !== version)) return;
+            switch (operation) {
+                case 'ddl':
+                    renderDdlOutput(result.sql);
+                    setMessage(result.sql?.trim() ? 'DDL 仅供预览，未执行' : '无需新增列或索引');
+                    break;
+                case 'export':
+                    downloadBase64Workbook(result.workbook, 'tidb-mirror-' + payload.targetDatabase.replace(/[^a-zA-Z0-9_-]/g, '_') + '.xlsx');
+                    setMessage('映射工作簿已导出');
+                    break;
+                case 'preview':
+                    if (!Array.isArray(result) || !result.length) throw new Error('未返回表映射，请检查表名或工作簿');
+                    previewFingerprint = payloadFingerprint(payload);
+                    renderPreviewList(result);
+                    setMessage('预检通过，共 ' + result.length + ' 张表。创建后默认暂停。');
+                    break;
+                case 'tasks':
+                    invalidatePreview();
+                    setMessage('已创建 ' + result.length + ' 个暂停任务，请手动执行或启动定时');
+                    await load(true);
+                    break;
+            }
         } catch (error) {
-            if (!isActive(user, token)) return;
+            if (!isActive(user, token) || (!creating && revision !== version)) return;
+            if (operation === 'preview') invalidatePreview();
             setMessage(error.message, true);
             showToast(error.message);
         } finally {
-            setActionButtonsDisabled(false);
-        }
-    }
-
-    async function load() {
-        const { user, token } = getState();
-        if (!user || user.role !== 'ADMIN') return;
-        const seq = ++loadSeq;
-        const tasks = await api('/api/tidb-mirror/tasks');
-        if (!isActive(user, token) || seq !== loadSeq) return;
-        const fingerprint = JSON.stringify(tasks);
-        if (fingerprint !== lastTasks) {
-            renderTasks(Array.isArray(tasks) ? tasks : []);
-            lastTasks = fingerprint;
+            if (isActive(user, token)) setActionButtonsDisabled(false);
         }
     }
 
@@ -689,13 +575,16 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
     }
 
     function reset() {
-        lastTasks = '';
-        loadSeq += 1;
+        sourceVersion = undefined;
+        resetRequests();
+        cards.clear();
+        reading?.abort();
+        reading = null;
         workbookBase64 = '';
         workbookFileName = '';
+        revision++;
         previewFingerprint = '';
-        previewItems = [];
-        busy = false;
+        setActionButtonsDisabled(false);
         byId('tidb-mirror-form')?.reset();
         const source = byId('tm-source');
         if (source) clear(source);
@@ -727,10 +616,7 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
         if (form) {
             form.addEventListener('submit', e => {
                 e.preventDefault();
-                handleCreate().catch(err => {
-                    setMessage(err.message, true);
-                    showToast(err.message);
-                });
+                submit('tasks');
             });
             form.addEventListener('input', e => {
                 if (e.target?.id === 'tm-delete-confirm') {
@@ -742,8 +628,7 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
             form.addEventListener('change', e => {
                 const id = e.target?.id;
                 if (id === 'tm-source') {
-                    updateSourceDbHint();
-                    invalidatePreview();
+                    renderSourceOptions();
                 } else if (id === 'tm-delete-mode') {
                     syncDeleteModeWarning();
                     invalidatePreview();
@@ -755,63 +640,48 @@ export function createTiDbMirrorController({ getState, api, showToast }) {
             });
         }
 
-        const workbookInput = byId('tm-workbook');
-        if (workbookInput) {
-            workbookInput.addEventListener('change', async () => {
-                const file = workbookInput.files?.[0];
-                if (!file) {
-                    workbookBase64 = '';
-                    workbookFileName = '';
-                    updateWorkbookStatus();
-                    invalidatePreview();
-                    return;
-                }
-                try {
-                    workbookBase64 = await readWorkbookAsBase64(file);
-                    workbookFileName = file.name;
-                    updateWorkbookStatus();
-                    invalidatePreview();
-                    setMessage(`已加载映射工作簿：${file.name}`);
-                } catch (error) {
-                    workbookInput.value = '';
-                    workbookBase64 = '';
-                    workbookFileName = '';
-                    updateWorkbookStatus();
-                    invalidatePreview();
-                    setMessage(error.message, true);
-                    showToast(error.message);
-                }
-            });
-        }
-
-        byId('tm-workbook-clear')?.addEventListener('click', () => {
-            const input = byId('tm-workbook');
-            if (input) input.value = '';
+        const input = byId('tm-workbook');
+        async function selectWorkbook(file) {
+            reading?.abort();
+            const request = reading = file ? new AbortController() : null;
             workbookBase64 = '';
             workbookFileName = '';
-            updateWorkbookStatus();
             invalidatePreview();
-            setMessage('已清除自定义映射工作簿，恢复同名映射');
+            updateWorkbookStatus();
+            setActionButtonsDisabled(busy);
+            if (!file) {
+                setMessage('已清除映射工作簿，恢复同名映射');
+                return;
+            }
+            byId('tm-workbook-clear').classList.remove('hidden');
+            setMessage('正在读取 ' + file.name);
+            try {
+                const data = await readWorkbookAsBase64(file, request.signal);
+                if (reading !== request) return;
+                workbookBase64 = data;
+                workbookFileName = file.name;
+                setMessage('已加载映射工作簿：' + file.name);
+            } catch (error) {
+                if (reading !== request) return;
+                input.value = '';
+                setMessage(error.message, true);
+                showToast(error.message);
+            } finally {
+                if (reading === request) {
+                    reading = null;
+                    updateWorkbookStatus();
+                    setActionButtonsDisabled(busy);
+                }
+            }
+        }
+        input.addEventListener('change', () => selectWorkbook(input.files?.[0]));
+        byId('tm-workbook-clear').addEventListener('click', () => {
+            input.value = '';
+            selectWorkbook(null);
         });
-
-        byId('tm-ddl-btn')?.addEventListener('click', () => {
-            handleDdl().catch(err => {
-                setMessage(err.message, true);
-                showToast(err.message);
-            });
-        });
-        byId('tm-export-btn')?.addEventListener('click', () => {
-            handleExport().catch(err => {
-                setMessage(err.message, true);
-                showToast(err.message);
-            });
-        });
-        byId('tm-preview-btn')?.addEventListener('click', () => {
-            handlePreview().catch(err => {
-                setMessage(err.message, true);
-                showToast(err.message);
-            });
-        });
+        for (const op of ['ddl', 'export', 'preview']) {
+            byId('tm-' + op + '-btn').addEventListener('click', () => submit(op));
+        }
         byId('tm-refresh-btn')?.addEventListener('click', () => {
             load().catch(err => {
                 setMessage(err.message, true);
