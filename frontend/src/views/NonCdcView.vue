@@ -53,26 +53,35 @@
                 <el-tag size="small" effect="plain">{{ row.kind || row.type || 'BATCH' }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="调度规则" min-width="150">
+            <el-table-column label="路由" min-width="190" show-overflow-tooltip>
               <template #default="{ row }">
-                <span class="mono">{{ row.cron || (row.intervalMinutes ? `每 ${row.intervalMinutes} 分钟` : '-') }}</span>
+                <span class="mono">{{ row.route || '-' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="调度规则" min-width="140">
+              <template #default="{ row }">
+                <span class="mono">{{ row.schedule || row.cron || (row.intervalMinutes ? `每 ${row.intervalMinutes} 分钟` : '-') }}</span>
               </template>
             </el-table-column>
             <el-table-column label="状态" width="110">
               <template #default="{ row }">
-                <el-tag size="small" :type="row.paused ? 'info' : row.status === 'FAILED' ? 'danger' : 'success'" effect="plain">
-                  {{ row.paused ? '已暂停' : row.status || 'ACTIVE' }}
+                <el-tag
+                  size="small"
+                  :type="row.enabled === false || row.paused ? 'info' : row.status === 'FAILED' ? 'danger' : 'success'"
+                  effect="plain"
+                >
+                  {{ row.enabled === false || row.paused ? '已暂停' : row.status || 'ACTIVE' }}
                 </el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="下次执行" width="175">
+            <el-table-column label="下次执行" width="165">
               <template #default="{ row }">
                 <span class="mono tabular-nums">{{ formatTime(row.nextRunAt || row.nextAt) }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="最近结果" min-width="200" show-overflow-tooltip>
+            <el-table-column label="最近结果" min-width="180" show-overflow-tooltip>
               <template #default="{ row }">
-                {{ row.lastError || row.lastSummary || '-' }}
+                {{ row.error || row.lastError || (row.lastRows != null ? `最近同步 ${row.lastRows} 行` : '-') }}
               </template>
             </el-table-column>
           </el-table>
@@ -122,10 +131,14 @@
                 <el-tag size="small" effect="plain">{{ row.config?.mode || 'FULL' }}</el-tag>
               </template>
             </el-table-column>
-            <el-table-column label="状态" width="110">
+            <el-table-column label="状态" width="115">
               <template #default="{ row }">
-                <el-tag size="small" :type="row.paused ? 'info' : row.lastStatus === 'FAILED' ? 'danger' : 'success'" effect="plain">
-                  {{ row.paused ? '已暂停' : row.lastStatus || row.status || 'READY' }}
+                <el-tag
+                  size="small"
+                  :type="row.enabled === false ? 'info' : row.status === 'FAILED' ? 'danger' : 'success'"
+                  effect="plain"
+                >
+                  {{ row.enabled === false ? '已暂停' : row.status || 'READY' }}
                 </el-tag>
               </template>
             </el-table-column>
@@ -134,25 +147,27 @@
                 <span class="tabular-nums mono">{{ row.lastRows ?? 0 }} 行 · {{ row.watermark || '-' }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="操作" width="220" fixed="right">
+            <el-table-column label="操作" width="230" fixed="right">
               <template #default="{ row }">
-                <el-button link type="primary" size="small" :disabled="auth.isStandby" @click="runJdbcAction(row.id, 'run')">
-                  立即执行
-                </el-button>
-                <el-button
-                  link
-                  type="warning"
-                  size="small"
-                  :disabled="auth.isStandby"
-                  @click="runJdbcAction(row.id, row.paused ? 'resume' : 'pause')"
-                >
-                  {{ row.paused ? '恢复' : '暂停' }}
-                </el-button>
-                <el-popconfirm title="确认删除该批同步任务？" @confirm="runJdbcAction(row.id, 'delete')">
-                  <template #reference>
-                    <el-button link type="danger" size="small" :disabled="auth.isStandby">删除</el-button>
-                  </template>
-                </el-popconfirm>
+                <div class="dsp-action-row">
+                  <el-button link size="small" class="dsp-action-btn-secondary" :disabled="auth.isStandby" @click="runJdbcAction(row.id, 'run')">
+                    立即执行
+                  </el-button>
+                  <el-button
+                    link
+                    size="small"
+                    :class="row.enabled === false ? 'dsp-action-btn-start' : 'dsp-action-btn-stop'"
+                    :disabled="auth.isStandby"
+                    @click="runJdbcAction(row.id, row.enabled === false ? 'resume' : 'pause')"
+                  >
+                    {{ row.enabled === false ? '恢复' : '暂停' }}
+                  </el-button>
+                  <el-popconfirm title="确认删除该批同步任务？" @confirm="runJdbcAction(row.id, 'delete')">
+                    <template #reference>
+                      <el-button link type="danger" size="small" :disabled="auth.isStandby">删除</el-button>
+                    </template>
+                  </el-popconfirm>
+                </div>
               </template>
             </el-table-column>
           </el-table>
@@ -291,25 +306,25 @@
             <el-select v-model="jdbcForm.mode" style="width: 100%">
               <el-option label="全量覆盖 (FULL)" value="FULL" />
               <el-option label="主键自增增量 (ID)" value="ID" />
-              <el-option label="时间戳增量 (TIMESTAMP)" value="TIMESTAMP" />
+              <el-option label="时间戳增量 (TIME)" value="TIME" />
             </el-select>
           </el-form-item>
           <el-form-item label="目标库 / Schema">
             <el-input v-model="jdbcForm.targetNamespace" placeholder="public / ods" />
           </el-form-item>
-          <el-form-item label="批大小">
-            <el-input-number v-model="jdbcForm.batchSize" :min="100" :max="20000" style="width: 100%" controls-position="right" />
+          <el-form-item label="批大小 (1–1000)">
+            <el-input-number v-model="jdbcForm.batchSize" :min="1" :max="1000" style="width: 100%" controls-position="right" />
           </el-form-item>
         </div>
         <div class="grid-2">
-          <el-form-item label="定时间隔（分钟，与 Cron 二选一）">
-            <el-input-number v-model="jdbcForm.intervalMinutes" :min="0" :max="10080" style="width: 100%" controls-position="right" />
+          <el-form-item label="定时间隔（0–1440 分钟，与 Cron 互斥）">
+            <el-input-number v-model="jdbcForm.intervalMinutes" :min="0" :max="1440" style="width: 100%" controls-position="right" />
           </el-form-item>
-          <el-form-item label="5 段 Cron 表达式（优先）">
+          <el-form-item label="5 段 Cron 表达式（填写时请将间隔设为 0）">
             <el-input v-model="jdbcForm.cron" placeholder="例如：0 2 * * *" />
           </el-form-item>
         </div>
-        <el-form-item v-if="jdbcForm.mode === 'TIMESTAMP'" label="增量时间列名">
+        <el-form-item v-if="jdbcForm.mode === 'TIME'" label="增量时间列名">
           <el-input v-model="jdbcForm.timeColumn" placeholder="例如：UPDATED_AT" />
         </el-form-item>
         <div class="check-row">
@@ -362,20 +377,20 @@
           <el-form-item label="同步模式">
             <el-select v-model="batchJdbcForm.mode" style="width: 100%">
               <el-option label="全量 (FULL)" value="FULL" />
-              <el-option label="ID 增量" value="ID" />
-              <el-option label="时间戳增量" value="TIMESTAMP" />
+              <el-option label="ID 增量 (ID)" value="ID" />
+              <el-option label="时间戳增量 (TIME)" value="TIME" />
             </el-select>
           </el-form-item>
         </div>
         <div class="grid-3">
-          <el-form-item label="间隔(分钟)">
-            <el-input-number v-model="batchJdbcForm.intervalMinutes" :min="0" :max="10080" style="width: 100%" controls-position="right" />
+          <el-form-item label="间隔(0–1440分)">
+            <el-input-number v-model="batchJdbcForm.intervalMinutes" :min="0" :max="1440" style="width: 100%" controls-position="right" />
           </el-form-item>
           <el-form-item label="或 Cron 表达式">
             <el-input v-model="batchJdbcForm.cron" placeholder="0 2 * * *" />
           </el-form-item>
-          <el-form-item label="批大小">
-            <el-input-number v-model="batchJdbcForm.batchSize" :min="100" :max="20000" style="width: 100%" controls-position="right" />
+          <el-form-item label="批大小(1–1000)">
+            <el-input-number v-model="batchJdbcForm.batchSize" :min="1" :max="1000" style="width: 100%" controls-position="right" />
           </el-form-item>
         </div>
         <div class="check-row">
@@ -501,7 +516,7 @@ const jdbcForm = reactive({
   mode: 'FULL',
   timeColumn: '',
   intervalMinutes: 60,
-  batchSize: 2000,
+  batchSize: 500,
   lookbackMinutes: 5,
   targetNamespace: '',
   cron: '',
@@ -629,7 +644,7 @@ const batchJdbcForm = reactive({
   timeColumn: '',
   intervalMinutes: 60,
   cron: '',
-  batchSize: 2000,
+  batchSize: 500,
   lookbackMinutes: 5,
   autoCreate: true,
   starStreamLoad: true,

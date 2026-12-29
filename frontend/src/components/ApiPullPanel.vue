@@ -16,11 +16,11 @@
     <el-table :data="pagedTasks" stripe style="width: 100%" empty-text="暂无外部 API 拉取任务">
       <el-table-column prop="name" label="任务名称" min-width="160" show-overflow-tooltip />
       <el-table-column label="接口地址" min-width="220" show-overflow-tooltip>
-        <template #default="{ row }"><span class="mono">{{ row.url || row.source?.url || '-' }}</span></template>
+        <template #default="{ row }"><span class="mono">{{ row.endpoint || row.url || row.source?.url || '-' }}</span></template>
       </el-table-column>
       <el-table-column label="目标表" min-width="150" show-overflow-tooltip>
         <template #default="{ row }">
-          <span class="mono">{{ row.targetTable || `${row.target?.namespace || ''}.${row.target?.table || ''}` }}</span>
+          <span class="mono">{{ row.targetTable || [row.target?.namespace, row.target?.table].filter(Boolean).join('.') || '-' }}</span>
         </template>
       </el-table-column>
       <el-table-column label="调度" width="130">
@@ -30,28 +30,36 @@
       </el-table-column>
       <el-table-column label="状态" width="105">
         <template #default="{ row }">
-          <el-tag size="small" :type="row.paused ? 'info' : row.status === 'FAILED' ? 'danger' : 'success'" effect="plain">
-            {{ row.paused ? '已暂停' : row.status || 'READY' }}
+          <el-tag size="small" :type="apiTaskStatusType(row)" effect="plain">
+            {{ apiTaskStatusLabel(row) }}
           </el-tag>
         </template>
       </el-table-column>
       <el-table-column label="操作" width="280" fixed="right">
         <template #default="{ row }">
-          <el-button link type="primary" size="small" :disabled="auth.isStandby" @click="runTask(row.id)">立即拉取</el-button>
-          <el-button link type="warning" size="small" :disabled="auth.isStandby" @click="togglePause(row.id, !row.paused)">
-            {{ row.paused ? '恢复' : '暂停' }}
-          </el-button>
-          <el-button link type="primary" size="small" :disabled="auth.isStandby" @click="openEdit(row.id)">编辑</el-button>
-          <el-dropdown trigger="click" @command="handleMore(row, $event)">
-            <el-button link size="small" style="margin-left: 6px">更多</el-button>
-            <template #dropdown>
-              <el-dropdown-menu>
-                <el-dropdown-item command="backfill" :disabled="auth.isStandby">历史时间区间补拉</el-dropdown-item>
-                <el-dropdown-item command="rotate" :disabled="auth.isStandby">轮换认证凭据</el-dropdown-item>
-                <el-dropdown-item divided command="delete" :disabled="auth.isStandby">删除任务</el-dropdown-item>
-              </el-dropdown-menu>
-            </template>
-          </el-dropdown>
+          <div class="dsp-action-row">
+            <el-button link size="small" class="dsp-action-btn-secondary" :disabled="auth.isStandby" @click="runTask(row.id)">立即拉取</el-button>
+            <el-button
+              link
+              size="small"
+              :class="row.paused ? 'dsp-action-btn-start' : 'dsp-action-btn-stop'"
+              :disabled="auth.isStandby"
+              @click="togglePause(row.id, !row.paused)"
+            >
+              {{ row.paused ? '恢复' : '暂停' }}
+            </el-button>
+            <el-button link size="small" class="dsp-action-btn-secondary" :disabled="auth.isStandby" @click="openEdit(row.id)">编辑</el-button>
+            <el-dropdown trigger="click" @command="handleMore(row, $event)">
+              <el-button link size="small" class="dsp-action-btn-secondary">更多</el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="backfill" :disabled="auth.isStandby">历史时间区间补拉</el-dropdown-item>
+                  <el-dropdown-item command="rotate" :disabled="auth.isStandby">轮换认证凭据</el-dropdown-item>
+                  <el-dropdown-item divided command="delete" class="dsp-dropdown-danger" :disabled="auth.isStandby">删除任务</el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
         </template>
       </el-table-column>
     </el-table>
@@ -154,7 +162,7 @@
             <template #default="{ row }"><el-input v-model="row.column" size="small" /></template>
           </el-table-column>
           <el-table-column label="目标类型" width="130">
-            <template #default="{ row }"><el-input v-model="row.type" size="small" /></template>
+            <template #default="{ row }"><el-input v-model="row.kind" size="small" /></template>
           </el-table-column>
           <el-table-column label="主键" width="64" align="center">
             <template #default="{ row }">
@@ -316,7 +324,7 @@ const form = reactive({
     nextCursor: '',
     paramLocation: 'QUERY',
   },
-  fields: [] as Array<{ path: string; column: string; type: string }>,
+  fields: [] as Array<{ path: string; column: string; kind: string; nullable?: boolean }>,
   keys: [] as string[],
   targetSourceId: '',
   targetNamespace: '',
@@ -324,6 +332,21 @@ const form = reactive({
   intervalMinutes: 60,
   cron: '',
 });
+
+function apiTaskStatusLabel(row: any): string {
+  if (row.running) return 'RUNNING';
+  if (row.paused) return '已暂停';
+  const last = Array.isArray(row.history) && row.history.length > 0 ? row.history[row.history.length - 1] : null;
+  return last?.status || row.status || 'READY';
+}
+
+function apiTaskStatusType(row: any): 'success' | 'warning' | 'danger' | 'info' {
+  if (row.paused) return 'info';
+  const s = apiTaskStatusLabel(row).toUpperCase();
+  if (s.includes('FAIL') || s.includes('ERR')) return 'danger';
+  if (s === 'RUNNING') return 'warning';
+  return 'success';
+}
 
 function parseHeaders(text: string): Record<string, string> {
   const map: Record<string, string> = {};

@@ -79,7 +79,7 @@
           <el-table :data="pagedReports" stripe style="width: 100%" empty-text="暂无对账历史记录">
             <el-table-column label="时间" width="175">
               <template #default="{ row }">
-                <span class="mono tabular-nums">{{ formatTime(row.checkedAt || row.createdAt || row.timestamp) }}</span>
+                <span class="mono tabular-nums">{{ formatTime(row.finishedAt || row.startedAt || row.checkedAt || row.createdAt) }}</span>
               </template>
             </el-table-column>
             <el-table-column label="源表" min-width="180" show-overflow-tooltip>
@@ -87,21 +87,21 @@
                 <span class="mono">{{ row.table || row.sourceTable || '-' }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="结果" width="110">
+            <el-table-column label="结果" width="120">
               <template #default="{ row }">
                 <el-tag size="small" :type="reportTagType(row)" effect="plain">
-                  {{ row.status || (row.matched ? 'MATCHED' : 'DIFF') }}
+                  {{ row.status || (row.matched ? 'MATCH' : 'DIFFERENCES') }}
                 </el-tag>
               </template>
             </el-table-column>
             <el-table-column label="源/目标行数" width="160" align="right">
               <template #default="{ row }">
-                <span class="tabular-nums">{{ row.sourceCount ?? '-' }} / {{ row.targetCount ?? '-' }}</span>
+                <span class="tabular-nums">{{ row.sourceRows ?? row.sourceCount ?? '-' }} / {{ row.targetRows ?? row.targetCount ?? '-' }}</span>
               </template>
             </el-table-column>
-            <el-table-column label="摘要" min-width="220" show-overflow-tooltip>
+            <el-table-column label="差异摘要" min-width="220" show-overflow-tooltip>
               <template #default="{ row }">
-                {{ row.summary || row.message || '-' }}
+                {{ row.error || row.summary || `缺失 ${row.missing ?? 0} / 多余 ${row.extra ?? 0} / 字段差异 ${row.changed ?? 0}` }}
               </template>
             </el-table-column>
             <el-table-column label="详情" width="90" align="right">
@@ -577,7 +577,7 @@ async function resumeIncidentRow(incidentId: string) {
 
 function reportTagType(row: any): 'success' | 'warning' | 'danger' | 'info' {
   const s = String(row.status || '').toUpperCase();
-  if (s === 'MATCHED' || s === 'PASS' || s === 'OK') return 'success';
+  if (s === 'MATCH' || s === 'MATCHED' || s === 'PASS' || s === 'OK') return 'success';
   if (s === 'FAILED' || s === 'ERROR') return 'danger';
   return 'warning';
 }

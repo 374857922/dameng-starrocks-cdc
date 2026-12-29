@@ -65,11 +65,11 @@
         </div>
       </div>
 
-      <template v-if="covReport">
+      <template v-if="covRows.length > 0">
         <div class="cov-summary">
-          <div class="cov-pill"><span>源库总表</span><strong class="tabular-nums">{{ covReport.totalTables ?? covUncovered.length }}</strong></div>
-          <div class="cov-pill"><span>已覆盖</span><strong class="tabular-nums">{{ covReport.coveredCount ?? (covReport.covered?.length || 0) }}</strong></div>
-          <div class="cov-pill"><span>未覆盖新表</span><strong class="tabular-nums">{{ covUncovered.length }}</strong></div>
+          <div class="cov-pill"><span>源库总表</span><strong class="tabular-nums">{{ covRows.length }}</strong></div>
+          <div class="cov-pill"><span>已覆盖 (COVERED)</span><strong class="tabular-nums">{{ covCoveredCount }}</strong></div>
+          <div class="cov-pill"><span>未覆盖新表 (UNMANAGED)</span><strong class="tabular-nums">{{ covUncovered.length }}</strong></div>
         </div>
 
         <div v-if="auth.isAdmin && covUncovered.length" class="onboard-box">
@@ -96,17 +96,33 @@
         </div>
 
         <el-table
-          :data="covUncoveredRows"
+          :data="covRows"
           size="small"
           stripe
           max-height="360"
           style="width: 100%; margin-top: 12px"
-          empty-text="所有源表均已被同步任务覆盖"
           @selection-change="onCovSelect"
         >
-          <el-table-column type="selection" width="44" />
-          <el-table-column prop="table" label="未覆盖表名" min-width="240">
+          <el-table-column type="selection" width="44" :selectable="(r: any) => r.state === 'UNMANAGED'" />
+          <el-table-column prop="table" label="源表" min-width="200">
             <template #default="{ row }"><span class="mono">{{ row.table }}</span></template>
+          </el-table-column>
+          <el-table-column label="覆盖状态" width="130">
+            <template #default="{ row }">
+              <el-tag
+                size="small"
+                :type="row.state === 'COVERED' ? 'success' : row.state === 'UNMANAGED' ? 'warning' : 'danger'"
+                effect="plain"
+              >
+                {{ row.state }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="关联任务" min-width="200" show-overflow-tooltip>
+            <template #default="{ row }">{{ (row.tasks || []).join(', ') || '-' }}</template>
+          </el-table-column>
+          <el-table-column label="主键" width="140" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono">{{ (row.keys || []).join(', ') || '-' }}</span></template>
           </el-table-column>
         </el-table>
       </template>
@@ -225,18 +241,26 @@ const onboardBusy = ref(false);
 const onboardPreview = ref<Record<string, any> | null>(null);
 const onboardForm = reactive({ templateId: '', name: '' });
 
-const covUncovered = computed<string[]>(() => {
+const covRows = computed<any[]>(() => {
   const r = covReport.value;
   if (!r) return [];
-  if (Array.isArray(r.uncovered)) return r.uncovered;
-  if (Array.isArray(r.uncoveredTables)) return r.uncoveredTables;
+  if (Array.isArray(r)) return r;
+  if (Array.isArray(r.rows)) return r.rows;
   return [];
 });
 
-const covUncoveredRows = computed(() => covUncovered.value.map((t) => ({ table: t })));
+const covCoveredCount = computed(() => covRows.value.filter((x) => x.state === 'COVERED').length);
+const covUncovered = computed<string[]>(() =>
+  covRows.value.filter((x) => x.state === 'UNMANAGED').map((x) => x.table)
+);
 
 function onCovSelect(rows: Array<{ table: string }>) {
   selectedCovTables.value = rows.map((r) => r.table);
+}
+
+function selectedTemplateRevision(): number {
+  const tpl: any = tasks.value.find((t) => t.id === onboardForm.templateId);
+  return Number(tpl?.updatedAt ?? 0);
 }
 
 async function loadCoverageMeta() {
@@ -267,7 +291,7 @@ async function previewOnboard() {
       templateId: onboardForm.templateId,
       name: onboardForm.name.trim() || 'coverage-onboard',
       tables: selectedCovTables.value,
-      revision: Number(covReport.value?.revision ?? 0),
+      revision: selectedTemplateRevision(),
       confirm: false,
     });
   } catch (e: any) {
@@ -284,7 +308,7 @@ async function applyOnboard() {
       templateId: onboardForm.templateId,
       name: onboardForm.name.trim() || 'coverage-onboard',
       tables: selectedCovTables.value,
-      revision: Number(covReport.value?.revision ?? 0),
+      revision: selectedTemplateRevision(),
       confirm: true,
     });
     ElMessage.success(`已生成覆盖子任务：${child.name || child.id}`);

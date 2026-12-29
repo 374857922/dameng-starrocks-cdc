@@ -373,14 +373,18 @@ const engineOptions = computed(() => {
   if (form.type === 'kingbase') return [{ value: 'debezium', label: 'Debezium 1.9.7' }];
   if (form.type === 'tidb') {
     return [
-      { value: 'tidb-cdc', label: 'TiDB CDC (直连 PD/TiKV)' },
-      { value: '', label: 'TiCDC → Kafka 交接模式' },
+      { value: 'ticdc', label: 'SQL 跨库 / TiCDC 交接模式（免 PD）' },
+      { value: 'tidb-cdc', label: 'TiDB CDC（直连 PD/TiKV 多表）' },
     ];
   }
   return [];
 });
 
-const needsLoadUrl = computed(() => ['starrocks', 'doris', 'tidb', 'oceanbase'].includes(form.type));
+const needsLoadUrl = computed(
+  () =>
+    ['starrocks', 'doris', 'oceanbase'].includes(form.type) ||
+    (form.type === 'tidb' && form.captureEngine === 'tidb-cdc')
+);
 const loadUrlLabel = computed(() => {
   if (form.type === 'tidb') return 'PD 地址（host:port，逗号分隔）';
   if (form.type === 'oceanbase') return 'Binlog 接入地址（host:port）';
@@ -424,7 +428,7 @@ function openEdit(ds: DataSourceItem) {
     id: ds.id,
     name: ds.name,
     type: ds.type,
-    captureEngine: ds.captureEngine || '',
+    captureEngine: ds.type === 'tidb' && !ds.captureEngine ? 'ticdc' : ds.captureEngine || '',
     host: ds.host || '',
     port: ds.port || 3306,
     loadUrl: ds.loadUrl || '',
@@ -453,7 +457,8 @@ function buildPayload(): DataSourceItem {
     id: editingId.value || undefined,
     name: form.name.trim(),
     type: form.type,
-    captureEngine: form.captureEngine || undefined,
+    captureEngine:
+      form.captureEngine && form.captureEngine !== 'ticdc' ? form.captureEngine : undefined,
     host: form.host?.trim(),
     port: form.port,
     loadUrl: form.loadUrl?.trim() || undefined,

@@ -253,16 +253,26 @@ export const platformApi = {
   listSourceColumns: (dsId: string, table: string) =>
     apiRequest<any[]>(`/api/datasources/${encodeURIComponent(dsId)}/columns?table=${encodeURIComponent(table)}`),
   listTargetDatabases: (dsId: string) =>
-    apiRequest<string[]>(`/api/datasources/${encodeURIComponent(dsId)}/databases`).catch(() => [] as string[]),
+    apiRequest<any>(`/api/datasources/${encodeURIComponent(dsId)}/databases`)
+      .then((res) =>
+        Array.isArray(res)
+          ? res
+          : Array.isArray(res?.databases)
+            ? res.databases
+            : Array.isArray(res?.namespaces)
+              ? res.namespaces
+              : []
+      )
+      .catch(() => [] as string[]),
   createTargetDatabase: (dsId: string, database: string) =>
     apiRequest<{ ok: boolean }>(`/api/datasources/${encodeURIComponent(dsId)}/databases`, {
       method: 'POST',
       body: { database },
     }),
   listPreviewTargetTables: (dsId: string, database: string) =>
-    apiRequest<string[]>(
+    apiRequest<any>(
       `/api/datasources/${encodeURIComponent(dsId)}/preview-tables?database=${encodeURIComponent(database)}`
-    ),
+    ).then((res) => (Array.isArray(res) ? res : Array.isArray(res?.tables) ? res.tables : [])),
   previewTargetTable: (dsId: string, database: string, table: string) =>
     apiRequest<Record<string, any>>(
       `/api/datasources/${encodeURIComponent(dsId)}/preview?database=${encodeURIComponent(database)}&table=${encodeURIComponent(table)}`

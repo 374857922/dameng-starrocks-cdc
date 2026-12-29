@@ -100,8 +100,8 @@
             <div class="metric-pill">
               <span>缺失 / 多余</span>
               <strong class="tabular-nums">
-                {{ parityResult.missing ?? parityResult.missingInTarget ?? 0 }} /
-                {{ parityResult.extra ?? parityResult.extraInTarget ?? 0 }}
+                {{ parityResult.missingTarget ?? parityResult.missing ?? parityResult.missingInTarget ?? 0 }} /
+                {{ parityResult.targetOnly ?? parityResult.extra ?? parityResult.extraInTarget ?? 0 }}
               </strong>
             </div>
             <div class="metric-pill">
@@ -204,45 +204,65 @@
               <template #default="{ row }"><span class="mono">{{ row.id }}</span></template>
             </el-table-column>
             <el-table-column prop="table" label="表" min-width="140" show-overflow-tooltip />
-            <el-table-column prop="state" label="状态" width="105" />
-            <el-table-column label="操作" width="230" align="right">
+            <el-table-column prop="state" label="状态" width="110">
               <template #default="{ row }">
-                <el-button
-                  v-if="auth.isAdmin && row.state === 'PENDING'"
-                  link
-                  type="success"
+                <el-tag
                   size="small"
-                  @click="approvePlan(row.id, true)"
+                  :type="row.state === 'COMPLETED' ? 'success' : ['FAILED', 'REJECTED'].includes(row.state) ? 'danger' : 'warning'"
+                  effect="plain"
                 >
-                  审批通过
-                </el-button>
-                <el-button
-                  v-if="auth.isAdmin && row.state === 'PENDING'"
-                  link
-                  type="danger"
-                  size="small"
-                  @click="approvePlan(row.id, false)"
-                >
-                  驳回
-                </el-button>
-                <el-button
-                  v-if="auth.isAdmin && row.state === 'APPROVED'"
-                  link
-                  type="warning"
-                  size="small"
-                  @click="execPlan(row.id)"
-                >
-                  执行补数
-                </el-button>
-                <el-button
-                  v-if="auth.isAdmin && row.state === 'EXECUTED'"
-                  link
-                  type="primary"
-                  size="small"
-                  @click="recheckPlan(row.id)"
-                >
-                  复核结果
-                </el-button>
+                  {{ row.state }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="执行摘要" min-width="150" show-overflow-tooltip>
+              <template #default="{ row }">
+                <span v-if="row.result" class="tabular-nums muted-meta">
+                  插 {{ row.result.inserted ?? 0 }} / 更 {{ row.result.updated ?? 0 }} / 核 {{ row.result.verified ?? 0 }}
+                </span>
+                <span v-else class="muted-meta">{{ (row.keys || []).length }} 行待处理</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="220" align="right">
+              <template #default="{ row }">
+                <div class="dsp-action-row">
+                  <el-button
+                    v-if="auth.isAdmin && row.state === 'PENDING'"
+                    link
+                    size="small"
+                    class="dsp-action-btn-start"
+                    @click="approvePlan(row.id, true)"
+                  >
+                    审批通过
+                  </el-button>
+                  <el-button
+                    v-if="auth.isAdmin && row.state === 'PENDING'"
+                    link
+                    type="danger"
+                    size="small"
+                    @click="approvePlan(row.id, false)"
+                  >
+                    驳回
+                  </el-button>
+                  <el-button
+                    v-if="auth.isAdmin && row.state === 'APPROVED'"
+                    link
+                    size="small"
+                    class="dsp-action-btn-stop"
+                    @click="execPlan(row.id)"
+                  >
+                    执行补数
+                  </el-button>
+                  <el-button
+                    v-if="auth.isAdmin && ['PARTIAL', 'FAILED', 'UNKNOWN'].includes(row.state)"
+                    link
+                    type="primary"
+                    size="small"
+                    @click="recheckPlan(row.id)"
+                  >
+                    复核结果
+                  </el-button>
+                </div>
               </template>
             </el-table-column>
           </el-table>
@@ -293,19 +313,26 @@
     <el-dialog v-model="fieldDiffOpen" :title="`逐字段差异对比 · 主键 ${fieldDiffKey}`" width="760px" append-to-body>
       <el-skeleton :loading="fieldDiffLoading" animated :rows="5">
         <el-table v-if="fieldDiffRows.length > 0" :data="fieldDiffRows" size="small" border max-height="420">
-          <el-table-column prop="column" label="字段名" width="160">
-            <template #default="{ row }"><span class="mono">{{ row.column || row.name }}</span></template>
+          <el-table-column label="字段名" width="180" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span class="mono">
+                {{ row.sourceColumn || row.column || row.name }}
+                <template v-if="row.targetColumn && row.targetColumn !== row.sourceColumn">
+                  → {{ row.targetColumn }}
+                </template>
+              </span>
+            </template>
           </el-table-column>
-          <el-table-column prop="source" label="源库值" min-width="200" show-overflow-tooltip>
-            <template #default="{ row }"><span class="mono">{{ row.source ?? row.sourceValue ?? 'NULL' }}</span></template>
+          <el-table-column label="源库值" min-width="200" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono">{{ formatFieldVal(row.source ?? row.sourceValue) }}</span></template>
           </el-table-column>
-          <el-table-column prop="target" label="目标库值" min-width="200" show-overflow-tooltip>
-            <template #default="{ row }"><span class="mono">{{ row.target ?? row.targetValue ?? 'NULL' }}</span></template>
+          <el-table-column label="目标库值" min-width="200" show-overflow-tooltip>
+            <template #default="{ row }"><span class="mono">{{ formatFieldVal(row.target ?? row.targetValue) }}</span></template>
           </el-table-column>
           <el-table-column label="状态" width="90" align="center">
             <template #default="{ row }">
-              <el-tag size="small" :type="row.different || row.diff ? 'danger' : 'success'" effect="plain">
-                {{ row.different || row.diff ? '差异' : '一致' }}
+              <el-tag size="small" :type="isFieldDifferent(row) ? 'danger' : 'success'" effect="plain">
+                {{ isFieldDifferent(row) ? '差异' : '一致' }}
               </el-tag>
             </template>
           </el-table-column>
@@ -420,10 +447,32 @@ const srReport = ref<Record<string, any> | null>(null);
 const diffRows = computed<any[]>(() => {
   const r = parityResult.value;
   if (!r) return [];
+  if (Array.isArray(r.keys)) return r.keys;
   if (Array.isArray(r.differences)) return r.differences;
   if (Array.isArray(r.diffs)) return r.diffs;
   return [];
 });
+
+function formatFieldVal(v: any): string {
+  if (v === null || v === undefined) return 'NULL';
+  if (typeof v === 'object') {
+    if (v.nullValue) return 'NULL';
+    const text = v.preview ?? '';
+    return v.previewTruncated ? `${text}… (${v.length} ${v.unit || 'chars'})` : String(text);
+  }
+  return String(v);
+}
+
+function isFieldDifferent(row: any): boolean {
+  if (typeof row.different === 'boolean') return row.different;
+  if (typeof row.diff === 'boolean') return row.diff;
+  if (row.source && row.target && typeof row.source === 'object' && typeof row.target === 'object') {
+    if (row.source.nullValue !== row.target.nullValue) return true;
+    if (row.source.checksum && row.target.checksum) return row.source.checksum !== row.target.checksum;
+    return row.source.preview !== row.target.preview;
+  }
+  return true;
+}
 
 const pagedDiffRows = computed(() => {
   const start = (diffPage.value - 1) * 10;
@@ -432,8 +481,11 @@ const pagedDiffRows = computed(() => {
 
 watch(
   () => [props.modelValue, props.task?.id, props.initialTab] as const,
-  ([open]) => {
+  ([open, taskId], oldVal) => {
+    const prevOpen = oldVal?.[0] ?? false;
+    const prevTaskId = oldVal?.[1];
     if (!open || !props.task) return;
+    if (prevOpen && taskId === prevTaskId) return;
     activeTab.value = props.initialTab || 'logs';
     parityForm.table = props.task.tables?.[0] || '';
     parityResult.value = null;
