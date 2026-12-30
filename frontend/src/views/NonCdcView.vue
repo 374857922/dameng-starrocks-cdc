@@ -2,8 +2,10 @@
   <div>
     <div class="dsp-page-header">
       <div>
-        <h1 class="dsp-page-title">离线与定时同步中心</h1>
-        <p class="dsp-page-subtitle">统一管理无日志 JDBC 定时批同步、外部 API 拉取、Docker 挂载目录文件入库与 Cron 调度</p>
+        <h1 class="dsp-page-title">离线与定时同步</h1>
+        <p class="dsp-page-subtitle tabular-nums">
+          {{ jdbcTasks.length }} 个 JDBC 批任务 · {{ apiTasks.length }} 个 API 拉取 · {{ inboxTasks.length }} 个目录监听
+        </p>
       </div>
       <div class="dsp-toolbar-right">
         <el-button :loading="loading" @click="loadAll">
@@ -100,90 +102,9 @@
           </div>
         </el-tab-pane>
 
-        <!-- 2. JDBC Batch Sync -->
+        <!-- 2. JDBC Batch Sync (Full Enhanced Panel) -->
         <el-tab-pane label="JDBC 无日志批同步" name="jdbc">
-          <div class="dsp-toolbar">
-            <div class="dsp-toolbar-left">
-              <el-input v-model="jdbcKeyword" size="small" clearable placeholder="搜索批同步任务..." style="width: 220px" />
-            </div>
-            <div class="dsp-toolbar-right">
-              <el-button size="small" :disabled="auth.isStandby" @click="batchJdbcOpen = true">
-                批量创建多表任务
-              </el-button>
-              <el-button type="primary" size="small" :disabled="auth.isStandby" @click="jdbcDrawerOpen = true">
-                <el-icon style="margin-right: 4px"><Plus /></el-icon>
-                新建 JDBC 批同步
-              </el-button>
-            </div>
-          </div>
-
-          <el-table :data="pagedJdbcTasks" stripe style="width: 100%" empty-text="暂无无日志 JDBC 批同步任务">
-            <el-table-column label="任务名称" min-width="170" show-overflow-tooltip>
-              <template #default="{ row }">{{ row.config?.name || row.name }}</template>
-            </el-table-column>
-            <el-table-column label="源表 → 目标表" min-width="220" show-overflow-tooltip>
-              <template #default="{ row }">
-                <span class="mono">{{ row.config?.sourceTable || '-' }} → {{ row.config?.targetTable || '-' }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="模式" width="100">
-              <template #default="{ row }">
-                <el-tag size="small" effect="plain">{{ row.config?.mode || 'FULL' }}</el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="状态" width="115">
-              <template #default="{ row }">
-                <el-tag
-                  size="small"
-                  :type="row.enabled === false ? 'info' : row.status === 'FAILED' ? 'danger' : 'success'"
-                  effect="plain"
-                >
-                  {{ row.enabled === false ? '已暂停' : row.status || 'READY' }}
-                </el-tag>
-              </template>
-            </el-table-column>
-            <el-table-column label="最近同步行数 / 水位" min-width="170">
-              <template #default="{ row }">
-                <span class="tabular-nums mono">{{ row.lastRows ?? 0 }} 行 · {{ row.watermark || '-' }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column label="操作" width="230" fixed="right">
-              <template #default="{ row }">
-                <div class="dsp-action-row">
-                  <el-button link size="small" class="dsp-action-btn-secondary" :disabled="auth.isStandby" @click="runJdbcAction(row.id, 'run')">
-                    立即执行
-                  </el-button>
-                  <el-button
-                    link
-                    size="small"
-                    :class="row.enabled === false ? 'dsp-action-btn-start' : 'dsp-action-btn-stop'"
-                    :disabled="auth.isStandby"
-                    @click="runJdbcAction(row.id, row.enabled === false ? 'resume' : 'pause')"
-                  >
-                    {{ row.enabled === false ? '恢复' : '暂停' }}
-                  </el-button>
-                  <el-popconfirm title="确认删除该批同步任务？" @confirm="runJdbcAction(row.id, 'delete')">
-                    <template #reference>
-                      <el-button link type="danger" size="small" :disabled="auth.isStandby">删除</el-button>
-                    </template>
-                  </el-popconfirm>
-                </div>
-              </template>
-            </el-table-column>
-          </el-table>
-
-          <div class="dsp-pagination-bar">
-            <span class="muted-meta tabular-nums">共 {{ filteredJdbcTasks.length }} 项</span>
-            <el-pagination
-              v-model:current-page="jdbcPage"
-              v-model:page-size="jdbcPageSize"
-              :page-sizes="[10, 20, 50]"
-              :total="filteredJdbcTasks.length"
-              layout="sizes, prev, pager, next"
-              small
-              background
-            />
-          </div>
+          <JdbcBatchPanel ref="jdbcPanelRef" :tasks="jdbcTasks" :data-sources="dataSources" @reload="loadAll" />
         </el-tab-pane>
 
         <!-- 3. External API Pull (Full Panel) -->
@@ -275,137 +196,6 @@
       </el-tabs>
     </div>
 
-    <!-- JDBC Batch Create Drawer with Dry-Run DDL Preview -->
-    <el-drawer v-model="jdbcDrawerOpen" title="新建无日志 JDBC 定时批同步" size="640px" destroy-on-close>
-      <el-form :model="jdbcForm" label-position="top">
-        <el-form-item label="任务名称" required>
-          <el-input v-model="jdbcForm.name" placeholder="例如：DM8-字典表每日全量同步" />
-        </el-form-item>
-        <div class="grid-2">
-          <el-form-item label="源库" required>
-            <el-select v-model="jdbcForm.sourceId" filterable style="width: 100%">
-              <el-option v-for="d in dataSources" :key="d.id" :label="`[${d.type.toUpperCase()}] ${d.name}`" :value="d.id!" />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="目标库" required>
-            <el-select v-model="jdbcForm.targetId" filterable style="width: 100%">
-              <el-option v-for="d in dataSources" :key="d.id" :label="`[${d.type.toUpperCase()}] ${d.name}`" :value="d.id!" />
-            </el-select>
-          </el-form-item>
-        </div>
-        <div class="grid-2">
-          <el-form-item label="源表 (SCHEMA.TABLE)" required>
-            <el-input v-model="jdbcForm.sourceTable" placeholder="例如：SYSDBA.T_DICT" />
-          </el-form-item>
-          <el-form-item label="目标表名" required>
-            <el-input v-model="jdbcForm.targetTable" placeholder="例如：t_dict" />
-          </el-form-item>
-        </div>
-        <div class="grid-3">
-          <el-form-item label="同步模式">
-            <el-select v-model="jdbcForm.mode" style="width: 100%">
-              <el-option label="全量覆盖 (FULL)" value="FULL" />
-              <el-option label="主键自增增量 (ID)" value="ID" />
-              <el-option label="时间戳增量 (TIME)" value="TIME" />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="目标库 / Schema">
-            <el-input v-model="jdbcForm.targetNamespace" placeholder="public / ods" />
-          </el-form-item>
-          <el-form-item label="批大小 (1–1000)">
-            <el-input-number v-model="jdbcForm.batchSize" :min="1" :max="1000" style="width: 100%" controls-position="right" />
-          </el-form-item>
-        </div>
-        <div class="grid-2">
-          <el-form-item label="定时间隔（0–1440 分钟，与 Cron 互斥）">
-            <el-input-number v-model="jdbcForm.intervalMinutes" :min="0" :max="1440" style="width: 100%" controls-position="right" />
-          </el-form-item>
-          <el-form-item label="5 段 Cron 表达式（填写时请将间隔设为 0）">
-            <el-input v-model="jdbcForm.cron" placeholder="例如：0 2 * * *" />
-          </el-form-item>
-        </div>
-        <el-form-item v-if="jdbcForm.mode === 'TIME'" label="增量时间列名">
-          <el-input v-model="jdbcForm.timeColumn" placeholder="例如：UPDATED_AT" />
-        </el-form-item>
-        <div class="check-row">
-          <el-checkbox v-model="jdbcForm.autoCreate">目标表不存在时自动建表</el-checkbox>
-          <el-checkbox v-model="jdbcForm.starStreamLoad">StarRocks 优先走 Stream Load</el-checkbox>
-        </div>
-      </el-form>
-
-      <pre v-if="jdbcPreviewJson" class="preview-code mono">{{ jdbcPreviewJson }}</pre>
-
-      <template #footer>
-        <div class="drawer-footer-bar">
-          <el-button :loading="jdbcPreviewing" @click="runJdbcPreview">Dry-Run 预检与 DDL 预览</el-button>
-          <div>
-            <el-button @click="jdbcDrawerOpen = false">取消</el-button>
-            <el-button type="primary" :loading="jdbcSaving" @click="saveJdbcTask">创建任务</el-button>
-          </div>
-        </div>
-      </template>
-    </el-drawer>
-
-    <!-- Batch Create Multi-Table JDBC Schedules Dialog -->
-    <el-dialog v-model="batchJdbcOpen" title="批量创建多表 JDBC 定时批同步" width="600px" destroy-on-close>
-      <el-form :model="batchJdbcForm" label-position="top">
-        <el-form-item label="任务名前缀" required>
-          <el-input v-model="batchJdbcForm.namePrefix" placeholder="例如：ods-batch-" />
-        </el-form-item>
-        <div class="grid-2">
-          <el-form-item label="源库" required>
-            <el-select v-model="batchJdbcForm.sourceId" filterable style="width: 100%">
-              <el-option v-for="d in dataSources" :key="d.id" :label="`[${d.type.toUpperCase()}] ${d.name}`" :value="d.id!" />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="目标库" required>
-            <el-select v-model="batchJdbcForm.targetId" filterable style="width: 100%">
-              <el-option v-for="d in dataSources" :key="d.id" :label="`[${d.type.toUpperCase()}] ${d.name}`" :value="d.id!" />
-            </el-select>
-          </el-form-item>
-        </div>
-        <el-form-item label="源表列表（每行一张，格式 SCHEMA.TABLE）" required>
-          <el-input v-model="batchJdbcTablesText" type="textarea" :rows="4" placeholder="SYSDBA.T_ORDER&#10;SYSDBA.T_USER" />
-        </el-form-item>
-        <div class="grid-3">
-          <el-form-item label="目标表前缀">
-            <el-input v-model="batchJdbcForm.targetPrefix" placeholder="ods_" />
-          </el-form-item>
-          <el-form-item label="目标库 / Schema">
-            <el-input v-model="batchJdbcForm.targetNamespace" placeholder="ods" />
-          </el-form-item>
-          <el-form-item label="同步模式">
-            <el-select v-model="batchJdbcForm.mode" style="width: 100%">
-              <el-option label="全量 (FULL)" value="FULL" />
-              <el-option label="ID 增量 (ID)" value="ID" />
-              <el-option label="时间戳增量 (TIME)" value="TIME" />
-            </el-select>
-          </el-form-item>
-        </div>
-        <div class="grid-3">
-          <el-form-item label="间隔(0–1440分)">
-            <el-input-number v-model="batchJdbcForm.intervalMinutes" :min="0" :max="1440" style="width: 100%" controls-position="right" />
-          </el-form-item>
-          <el-form-item label="或 Cron 表达式">
-            <el-input v-model="batchJdbcForm.cron" placeholder="0 2 * * *" />
-          </el-form-item>
-          <el-form-item label="批大小(1–1000)">
-            <el-input-number v-model="batchJdbcForm.batchSize" :min="1" :max="1000" style="width: 100%" controls-position="right" />
-          </el-form-item>
-        </div>
-        <div class="check-row">
-          <el-checkbox v-model="batchJdbcForm.lowerCaseTableName">目标表名小写</el-checkbox>
-          <el-checkbox v-model="batchJdbcForm.autoCreate">自动建表</el-checkbox>
-          <el-checkbox v-model="batchJdbcForm.starStreamLoad">StarRocks StreamLoad</el-checkbox>
-          <el-checkbox v-model="batchJdbcForm.startEnabled">创建后立即启用</el-checkbox>
-        </div>
-      </el-form>
-      <template #footer>
-        <el-button @click="batchJdbcOpen = false">取消</el-button>
-        <el-button type="primary" :loading="batchJdbcSaving" @click="submitBatchJdbc">确认批量创建</el-button>
-      </template>
-    </el-dialog>
-
     <!-- Directory Watch Create Drawer -->
     <el-drawer v-model="inboxDrawerOpen" title="新建目录监听自动入库" size="540px" destroy-on-close>
       <el-form :model="inboxForm" label-position="top">
@@ -446,7 +236,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import { Plus, Refresh } from '@element-plus/icons-vue';
 import { DataSourceItem, platformApi } from '@/api/platform';
@@ -454,12 +244,14 @@ import { useAuthStore } from '@/stores/auth';
 import { useAiCopilotStore } from '@/stores/aiCopilot';
 import ApiPullPanel from '@/components/ApiPullPanel.vue';
 import CsvUploadPanel from '@/components/CsvUploadPanel.vue';
+import JdbcBatchPanel from '@/components/JdbcBatchPanel.vue';
 
 const auth = useAuthStore();
 const copilot = useAiCopilotStore();
 const activeTab = ref('schedule');
 const loading = ref(false);
 const dataSources = ref<DataSourceItem[]>([]);
+const jdbcPanelRef = ref<InstanceType<typeof JdbcBatchPanel> | null>(null);
 
 // Schedule overview
 const scheduleItems = ref<any[]>([]);
@@ -499,83 +291,8 @@ async function bulkSchedule(action: 'pause-all' | 'resume-all') {
   }
 }
 
-// JDBC Batch
+// JDBC Batch (delegated to JdbcBatchPanel)
 const jdbcTasks = ref<any[]>([]);
-const jdbcKeyword = ref('');
-const jdbcPage = ref(1);
-const jdbcPageSize = ref(10);
-const jdbcDrawerOpen = ref(false);
-const jdbcPreviewing = ref(false);
-const jdbcSaving = ref(false);
-const jdbcPreviewJson = ref('');
-
-const jdbcForm = reactive({
-  name: '',
-  sourceId: '',
-  targetId: '',
-  sourceTable: '',
-  targetTable: '',
-  mode: 'FULL',
-  timeColumn: '',
-  intervalMinutes: 60,
-  batchSize: 500,
-  lookbackMinutes: 5,
-  targetNamespace: '',
-  cron: '',
-  autoCreate: true,
-  starStreamLoad: false,
-  maxRetries: 2,
-  pageDelayMs: 0,
-});
-
-const filteredJdbcTasks = computed(() => {
-  const kw = jdbcKeyword.value.trim().toLowerCase();
-  if (!kw) return jdbcTasks.value;
-  return jdbcTasks.value.filter((t) => JSON.stringify(t).toLowerCase().includes(kw));
-});
-
-const pagedJdbcTasks = computed(() => {
-  const start = (jdbcPage.value - 1) * jdbcPageSize.value;
-  return filteredJdbcTasks.value.slice(start, start + jdbcPageSize.value);
-});
-
-async function runJdbcPreview() {
-  jdbcPreviewing.value = true;
-  try {
-    const res = await platformApi.previewJdbcBatch({ ...jdbcForm, cron: jdbcForm.cron.trim() || null });
-    jdbcPreviewJson.value = JSON.stringify(res, null, 2);
-    ElMessage.success('Dry-Run 预检通过');
-  } catch (e: any) {
-    ElMessage.error(e.message || '预检失败');
-  } finally {
-    jdbcPreviewing.value = false;
-  }
-}
-
-async function saveJdbcTask() {
-  jdbcSaving.value = true;
-  try {
-    await platformApi.createJdbcBatchTask({ ...jdbcForm, cron: jdbcForm.cron.trim() || null });
-    ElMessage.success('JDBC 批同步任务已创建');
-    jdbcDrawerOpen.value = false;
-    jdbcPreviewJson.value = '';
-    await loadAll();
-  } catch (e: any) {
-    ElMessage.error(e.message || '创建失败');
-  } finally {
-    jdbcSaving.value = false;
-  }
-}
-
-async function runJdbcAction(id: string, action: 'run' | 'pause' | 'resume' | 'delete') {
-  try {
-    await platformApi.jdbcBatchAction(id, action);
-    ElMessage.success('操作已执行');
-    await loadAll();
-  } catch (e: any) {
-    ElMessage.error(e.message || '执行失败');
-  }
-}
 
 // API Pull (delegated to ApiPullPanel)
 const apiTasks = ref<any[]>([]);
@@ -631,58 +348,6 @@ async function runInboxAction(id: string, action: 'scan' | 'pause' | 'resume' | 
   }
 }
 
-// Batch Create JDBC Schedules
-const batchJdbcOpen = ref(false);
-const batchJdbcSaving = ref(false);
-const batchJdbcTablesText = ref('');
-const batchJdbcForm = reactive({
-  namePrefix: '',
-  sourceId: '',
-  targetId: '',
-  targetPrefix: '',
-  lowerCaseTableName: true,
-  targetNamespace: '',
-  mode: 'FULL',
-  timeColumn: '',
-  intervalMinutes: 60,
-  cron: '',
-  batchSize: 500,
-  lookbackMinutes: 5,
-  autoCreate: true,
-  starStreamLoad: true,
-  maxRetries: 3,
-  pageDelayMs: 0,
-  startEnabled: true,
-});
-
-async function submitBatchJdbc() {
-  const tables = batchJdbcTablesText.value
-    .split(/[\n,]/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (!batchJdbcForm.sourceId || !batchJdbcForm.targetId || tables.length === 0) {
-    ElMessage.warning('请选择源库、目标库并填写至少一张源表');
-    return;
-  }
-  batchJdbcSaving.value = true;
-  try {
-    const res = await platformApi.batchCreateNonCdcSchedules({
-      ...batchJdbcForm,
-      sourceTables: tables,
-      cron: batchJdbcForm.cron.trim() || null,
-      timeColumn: batchJdbcForm.timeColumn.trim() || null,
-    });
-    ElMessage.success(`批量创建成功：共 ${res?.created ?? tables.length} 个定时任务`);
-    batchJdbcOpen.value = false;
-    batchJdbcTablesText.value = '';
-    await loadAll();
-  } catch (e: any) {
-    ElMessage.error(e.message || '批量创建失败');
-  } finally {
-    batchJdbcSaving.value = false;
-  }
-}
-
 function formatTime(ts: number): string {
   if (!ts) return '-';
   const d = new Date(ts);
@@ -710,40 +375,12 @@ async function loadAll() {
   }
 }
 
-function applyAiDraft() {
+async function applyAiDraft() {
   const d = copilot.consumeDraft('CREATE_JDBC_BATCH');
   if (!d) return;
   activeTab.value = 'jdbc';
-  const batchSizeRaw = Number(d.batchSize ?? 500);
-  const clampedBatch = Number.isFinite(batchSizeRaw) ? Math.min(1000, Math.max(1, batchSizeRaw)) : 500;
-  const cronStr = typeof d.cron === 'string' ? d.cron.trim() : '';
-  const intervalRaw = Number(d.intervalMinutes ?? 60);
-  const clampedInterval = cronStr
-    ? 0
-    : Number.isFinite(intervalRaw)
-      ? Math.min(1440, Math.max(0, intervalRaw))
-      : 60;
-  Object.assign(jdbcForm, {
-    name: String(d.name || ''),
-    sourceId: String(d.sourceId || ''),
-    targetId: String(d.targetId || ''),
-    sourceTable: String(d.sourceTable || ''),
-    targetTable: String(d.targetTable || ''),
-    mode: ['FULL', 'ID', 'TIME'].includes(String(d.mode || '').toUpperCase())
-      ? String(d.mode).toUpperCase()
-      : 'FULL',
-    timeColumn: String(d.timeColumn || ''),
-    intervalMinutes: clampedInterval,
-    batchSize: clampedBatch,
-    lookbackMinutes: Number(d.lookbackMinutes ?? 5) || 0,
-    targetNamespace: String(d.targetNamespace || ''),
-    cron: cronStr,
-    autoCreate: d.autoCreate !== false,
-    starStreamLoad: Boolean(d.starStreamLoad),
-  });
-  jdbcPreviewJson.value = '';
-  jdbcDrawerOpen.value = true;
-  ElMessage.success('已将 AI 生成的 JDBC 批同步配置填入向导，建议先点 Dry-Run 预检');
+  await nextTick();
+  jdbcPanelRef.value?.openWithAiDraft(d);
 }
 
 watch(

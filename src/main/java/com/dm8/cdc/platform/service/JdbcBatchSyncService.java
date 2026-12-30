@@ -256,8 +256,12 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             "varbinary",
             "tinytext",
             "text",
+            "mediumtext",
+            "longtext",
             "tinyblob",
             "blob",
+            "mediumblob",
+            "longblob",
             "date",
             "datetime",
             "timestamp",
@@ -370,22 +374,25 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         if (c.starStreamLoad() && !"starrocks".equalsIgnoreCase(t.type)) {
             throw new IllegalArgumentException("Stream Load 仅适用于 StarRocks");
         }
-        if (c.autoCreate() && !Set.of("mysql", "postgres", "starrocks").contains(t.type.toLowerCase(Locale.ROOT))) {
-            throw new IllegalArgumentException("自动建表目前仅支持 MySQL/PostgreSQL/StarRocks");
+        if (c.autoCreate() && !Set.of("mysql", "tidb", "postgres", "starrocks").contains(t.type.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("自动建表目前仅支持 MySQL/TiDB/PostgreSQL/StarRocks");
         }
         if (keys == null || keys.isEmpty()) {
             throw new IllegalArgumentException("源表缺少物理主键");
         }
         List<String> names = new ArrayList<>(cols.keySet());
         Map<String, String> map = mapping(c, names);
+        List<String> warnings = new ArrayList<>();
         for (String k : keys) {
             Column col = cols.get(k);
             if (col == null) throw new IllegalArgumentException("主键列不存在: " + k);
-            boolean binaryVarchar = "varchar".equals(col.type())
-                    && (!sourceDialect.isMysql()
-                            || (col.collation() != null && col.collation().endsWith("_bin")));
-            if (!NUMERIC_KEYS.contains(col.type()) && !binaryVarchar) {
-                throw new IllegalArgumentException("主键必须为整数或二进制排序 VARCHAR");
+            boolean stringKey = Set.of("varchar", "char").contains(col.type());
+            if (!NUMERIC_KEYS.contains(col.type()) && !stringKey) {
+                throw new IllegalArgumentException("主键必须为整数或 VARCHAR/CHAR: " + k);
+            }
+            if (stringKey && sourceDialect.isMysql()
+                    && (col.collation() == null || !col.collation().endsWith("_bin"))) {
+                warnings.add("主键列 " + k + " 使用非二进制排序规则（" + col.collation() + "），分页游标按数据库默认排序推进。");
             }
         }
         String key = keys.get(0);
@@ -404,7 +411,6 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             }
         }
         boolean sameMysql = sourceDialect.isMysql() && "mysql".equalsIgnoreCase(t.type);
-        List<String> warnings = new ArrayList<>();
         if (!sameMysql && cols.values().stream().anyMatch(col -> "timestamp".equals(col.type()))) {
             throw new IllegalArgumentException("跨库暂不支持带时区 TIMESTAMP 语义，请使用 DATETIME / TIMESTAMP WITHOUT TIME ZONE");
         }
@@ -463,8 +469,8 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             if (!sourceDialect.isMysql()) throw new IllegalArgumentException("自定义 SQL 仅支持 MySQL 源库");
             JdbcBatchQuery.parse(c.sourceQuery(), s.databaseName, c.sourceTable());
         }
-        if (c.autoCreate() && !Set.of("mysql", "postgres", "starrocks").contains(t.type))
-            throw new IllegalArgumentException("自动建表目前仅支持 MySQL/PostgreSQL/StarRocks");
+        if (c.autoCreate() && !Set.of("mysql", "tidb", "postgres", "starrocks").contains(t.type.toLowerCase(Locale.ROOT)))
+            throw new IllegalArgumentException("自动建表目前仅支持 MySQL/TiDB/PostgreSQL/StarRocks");
         if (TaskRunnerService.sameEndpoint(s, t)) throw new IllegalArgumentException("首版不允许同一数据库实例作为源和目标");
         for (Job j : jobs.values()) {
             DataSourceConfig other = store.findDataSource(j.config().targetId());
@@ -489,6 +495,105 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 0);
         save(j);
         return j;
+    }
+
+    /** 在线更新已停止的批同步任务配置；当源/目标表或模式变化时自动重置旧水位。 */
+    public synchronized Job update(String id, Input c) {
+        Job existing = jobs.get(id);
+        if (closed || existing == null) throw new IllegalArgumentException("任务不存在或服务已关闭");
+        if ("RUNNING".equals(existing.status())) throw new IllegalStateException("任务执行中，请等待本轮结束后再编辑");
+        validate(c);
+        DataSourceConfig s = endpoint(c.sourceId(), true), t = endpoint(c.targetId(), false);
+        var sourceDialect = JdbcBatchSourceDialect.of(s.type);
+        sourceDialect.resolveTable(s, c.sourceTable());
+        namespace(c, t);
+        if (c.starStreamLoad() && !"starrocks".equalsIgnoreCase(t.type))
+            throw new IllegalArgumentException("Stream Load 仅适用于 StarRocks");
+        if (c.sourceQuery() != null) {
+            if (!sourceDialect.isMysql()) throw new IllegalArgumentException("自定义 SQL 仅支持 MySQL/TiDB 源库");
+            JdbcBatchQuery.parse(c.sourceQuery(), s.databaseName, c.sourceTable());
+        }
+        if (c.autoCreate() && !Set.of("mysql", "tidb", "postgres", "starrocks").contains(t.type.toLowerCase(Locale.ROOT)))
+            throw new IllegalArgumentException("自动建表目前仅支持 MySQL/TiDB/PostgreSQL/StarRocks");
+        if (TaskRunnerService.sameEndpoint(s, t)) throw new IllegalArgumentException("不允许同一数据库实例作为源和目标");
+        for (Job otherJob : jobs.values()) {
+            if (otherJob.id().equals(id)) continue;
+            DataSourceConfig other = store.findDataSource(otherJob.config().targetId());
+            if (TaskRunnerService.sameEndpoint(other, t)
+                    && otherJob.config().targetTable().equalsIgnoreCase(c.targetTable()))
+                throw new IllegalArgumentException("已有其他任务使用相同目标表: " + c.targetTable());
+        }
+        boolean keepWatermark = Objects.equals(existing.config().sourceId(), c.sourceId())
+                && Objects.equals(existing.config().targetId(), c.targetId())
+                && Objects.equals(existing.config().sourceTable(), c.sourceTable())
+                && Objects.equals(existing.config().targetTable(), c.targetTable())
+                && Objects.equals(existing.config().mode(), c.mode())
+                && Objects.equals(existing.config().timeColumn(), c.timeColumn());
+        boolean hasSchedule = c.intervalMinutes() > 0 || c.cron() != null;
+        boolean enabled = existing.enabled() && hasSchedule;
+        long now = System.currentTimeMillis();
+        long nextAt = enabled ? nextAt(c, now) : 0;
+        Job updated = new Job(
+                id,
+                c,
+                fingerprint(s, t),
+                enabled,
+                false,
+                nextAt,
+                "IDLE",
+                keepWatermark ? existing.watermark() : null,
+                existing.lastRows(),
+                existing.lastStarted(),
+                existing.lastFinished(),
+                null,
+                existing.history(),
+                0);
+        save(updated);
+        return updated;
+    }
+
+    /** 重置或回退任务增量水位（传空字符串表示清空水位，下次执行从头开始）。 */
+    public synchronized Job resetWatermark(String id, String rawWatermark) {
+        Job existing = jobs.get(id);
+        if (closed || existing == null) throw new IllegalArgumentException("任务不存在或服务已关闭");
+        if ("RUNNING".equals(existing.status())) throw new IllegalStateException("任务执行中，请等待本轮结束后再重置水位");
+        String normalized = rawWatermark == null || rawWatermark.isBlank() ? null : rawWatermark.trim();
+        if (normalized != null) {
+            String mode = existing.config().mode();
+            if ("ID".equals(mode)) {
+                try {
+                    new BigDecimal(normalized);
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException("ID 增量水位必须为有效整数");
+                }
+            } else if ("TIME".equals(mode)) {
+                try {
+                    LocalDateTime parsed = LocalDateTime.parse(normalized.replace(' ', 'T'));
+                    normalized = parsed.format(TIME);
+                } catch (Exception e) {
+                    throw new IllegalArgumentException("时间增量水位格式无效，请使用 YYYY-MM-DD HH:mm:ss");
+                }
+            } else {
+                normalized = null;
+            }
+        }
+        Job reset = new Job(
+                id,
+                existing.config(),
+                existing.fingerprint(),
+                existing.enabled(),
+                false,
+                existing.nextAt(),
+                "IDLE",
+                normalized,
+                existing.lastRows(),
+                existing.lastStarted(),
+                existing.lastFinished(),
+                null,
+                existing.history(),
+                0);
+        save(reset);
+        return reset;
     }
 
     public synchronized Job action(String id, String action) {
@@ -636,12 +741,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         } catch (Exception e) {
             retryable =
                     e instanceof ConfirmedRollback && !Thread.currentThread().isInterrupted();
-            // JDBC exception messages can include credentials, SQL values or server details.
-            error = e instanceof StarRocksResyncLoad.LoadFailure load
-                    ? "Stream Load 未确认，核对导入标签 " + load.label()
-                    : e instanceof SQLException sql
-                            ? "数据库执行失败，SQLSTATE=" + sql.getSQLState()
-                            : "执行失败：" + e.getClass().getSimpleName();
+            error = sanitizeError(e);
             LOG.warn("JDBC batch {} failed: {}", j.id(), error);
         }
         synchronized (this) {
@@ -694,6 +794,24 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         }
     }
 
+    public static String sanitizeError(Throwable e) {
+        if (e == null) return "未知执行错误";
+        if (e instanceof StarRocksResyncLoad.LoadFailure load) {
+            return "Stream Load 未确认，核对导入标签 " + load.label();
+        }
+        String raw = e.getMessage() == null ? "" : e.getMessage().replaceAll("[\\r\\n]+", " ").trim();
+        raw = raw.replaceAll("(?i)(password|passwd|secret|token|apikey|api_key)\\s*[:=]\\s*[^\\s,;\"'&]+", "$1=******");
+        if (raw.length() > 240) raw = raw.substring(0, 240) + "...";
+        if (e instanceof SQLException sql) {
+            String state = sql.getSQLState() == null ? "-" : sql.getSQLState();
+            return raw.isEmpty() ? "数据库执行失败，SQLSTATE=" + state : "数据库执行失败（SQLSTATE=" + state + "）：" + raw;
+        }
+        if (e instanceof IllegalArgumentException || e instanceof IllegalStateException) {
+            return raw.isEmpty() ? "配置校验失败：" + e.getClass().getSimpleName() : raw;
+        }
+        return raw.isEmpty() ? "执行失败：" + e.getClass().getSimpleName() : e.getClass().getSimpleName() + "：" + raw;
+    }
+
     private static List<Run> appendHistory(Job j, String status, long finished, long rows, String mark, String error) {
         List<Run> h = new ArrayList<>(j.history());
         h.add(new Run(j.lastStarted(), finished, status, rows, mark, error));
@@ -732,10 +850,11 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 || ds.type == null
                 || !(source
                                 ? JdbcBatchSourceDialect.SUPPORTED_SOURCES
-                                : Set.of("mysql", "postgres", "kingbase", "dameng", "starrocks"))
+                                : Set.of("mysql", "tidb", "postgres", "kingbase", "dameng", "starrocks"))
                         .contains(ds.type.toLowerCase(Locale.ROOT)))
             throw new IllegalArgumentException("不支持的 JDBC 源或目标类型");
-        if (source && "mysql".equalsIgnoreCase(ds.type)) identifier(ds.databaseName);
+        String norm = ds.type.toLowerCase(Locale.ROOT);
+        if (source && ("mysql".equals(norm) || "tidb".equals(norm))) identifier(ds.databaseName);
         return ds;
     }
 
@@ -743,9 +862,10 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         String ns =
                 c.targetNamespace() == null || c.targetNamespace().isBlank() ? dst.databaseName : c.targetNamespace();
         identifier(ns);
-        if (Set.of("mysql", "starrocks").contains(dst.type) && !Objects.equals(ns, dst.databaseName))
-            throw new IllegalArgumentException("MySQL/StarRocks 目标库必须与数据源配置一致");
-        if (Set.of("postgres", "kingbase", "dameng").contains(dst.type)
+        String dstType = dst.type == null ? "" : dst.type.toLowerCase(Locale.ROOT);
+        if (Set.of("mysql", "tidb", "starrocks").contains(dstType) && !Objects.equals(ns, dst.databaseName))
+            throw new IllegalArgumentException("MySQL/TiDB/StarRocks 目标库必须与数据源配置一致");
+        if (Set.of("postgres", "kingbase", "dameng").contains(dstType)
                 && (c.targetNamespace() == null || c.targetNamespace().isBlank()))
             throw new IllegalArgumentException("跨库目标必须明确指定 Schema");
         return ns;
@@ -802,7 +922,7 @@ public final class JdbcBatchSyncService implements AutoCloseable {
                 || c.pageDelayMs() < 0
                 || c.pageDelayMs() > 60000
                 || c.batchSize() < 1
-                || c.batchSize() > 1000
+                || c.batchSize() > (c.starStreamLoad() ? 10000 : 1000)
                 || c.lookbackMinutes() < 0
                 || c.lookbackMinutes() > 1440
                 || c.mode() == null
@@ -1002,10 +1122,10 @@ public final class JdbcBatchSyncService implements AutoCloseable {
         var props = new Properties();
         props.setProperty("user", ds.username);
         props.setProperty("password", ds.password == null ? "" : ds.password);
-        if (Set.of("mysql", "starrocks").contains(ds.type)) {
+        if (Set.of("mysql", "tidb", "starrocks").contains(ds.type.toLowerCase(Locale.ROOT))) {
             props.setProperty("connectTimeout", "15000");
             props.setProperty("socketTimeout", "120000");
-        } else if (Set.of("postgres", "kingbase").contains(ds.type)) {
+        } else if (Set.of("postgres", "kingbase").contains(ds.type.toLowerCase(Locale.ROOT))) {
             props.setProperty("connectTimeout", "15");
             props.setProperty("socketTimeout", "120");
         }
@@ -1063,11 +1183,9 @@ public final class JdbcBatchSyncService implements AutoCloseable {
             }
             for (String k : keys) {
                 Column col = cols.get(k);
-                boolean binaryVarchar = "varchar".equals(col.type())
-                        && (!sourceDialect.isMysql()
-                                || (col.collation() != null && col.collation().endsWith("_bin")));
-                if (!NUMERIC_KEYS.contains(col.type()) && !binaryVarchar)
-                    throw new IllegalArgumentException("主键必须为整数或二进制排序 VARCHAR");
+                boolean stringKey = Set.of("varchar", "char").contains(col.type());
+                if (!NUMERIC_KEYS.contains(col.type()) && !stringKey)
+                    throw new IllegalArgumentException("主键必须为整数或 VARCHAR/CHAR: " + k);
             }
             String key = keys.get(0);
             if ("ID".equals(c.mode())

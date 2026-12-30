@@ -600,7 +600,12 @@ public class CdcWebServer implements WebContext {
                 if (leaderElection.haEnabled()) throw new IllegalStateException("TiDB 跨库同步仅支持单控制器");
                 String action = path.substring("/api/tidb-mirror/".length());
                 if (method.equals("GET") && action.equals("tasks")) sendJson(ex, 200, mirror.list());
-                else if (method.equals("POST") && action.equals("bulk-action")) {
+                else if (method.equals("POST") && action.equals("inspect-workbook")) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> body = readJson(ex, Map.class);
+                    String wb = body == null || body.get("workbook") == null ? "" : String.valueOf(body.get("workbook"));
+                    sendJson(ex, 200, com.dm8.cdc.platform.service.TiDbMapping.inspectWorkbook(wb));
+                } else if (method.equals("POST") && action.equals("bulk-action")) {
                     var req = readJson(ex, TiDbMirrorService.BulkRequest.class);
                     sendJson(ex, 200, mirror.bulkAction(req));
                 } else if (method.equals("PUT") && action.matches("tasks/[0-9a-f-]{36}")) {

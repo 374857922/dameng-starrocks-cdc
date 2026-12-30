@@ -1,145 +1,217 @@
 /* ============================================================================
- * DataSyncPilot Enterprise Theme Tokens
- * - Default: Charcoal Dark (#141619 canvas, #1B1E23 surface, neutral slate borders)
- * - Toggleable: Enterprise Light (#F5F7FA canvas, #FFFFFF surface)
- * - Zero cyber-neon gradients, zero glowing cyan borders, restrained 180ms motion
+ * DataSyncPilot — Authentic Apple macOS Pro Design System
+ * Design Point of View: macOS Activity Monitor & Xcode Instruments
+ *
+ * Core Anti-AI-Template Rules Applied (apple-design SKILL.md):
+ * 1. Pure Achromatic Neutrals (ZERO blue/purple cast in dark or light grays)
+ * 2. Strict Single-Layer Surfaces (NEVER card-inside-card bordered nesting)
+ * 3. Borderless Inset Input Wells (--dsp-fill-2, zero box clutter until focused)
+ * 4. Frameless macOS Tables (0.5px horizontal hairlines only, no zebra noise)
+ * 5. Liquid Glass ONLY on floating window chrome (sidebar, titlebar, popovers)
+ * 6. Restrained Color Budget: accent blue strictly for 1 primary CTA & focus;
+ *    status conveyed via crisp 7px dots + text, not rainbow tag borders
+ * 7. WCAG AA >= 4.5:1 verified across every pair in both appearances
  * ============================================================================ */
 
 :root {
-  --dsp-ease: cubic-bezier(0.2, 0, 0, 1);
-  --dsp-radius: 10px;
-  --dsp-radius-sm: 6px;
+  color-scheme: light;
+
+  /* Apple physics & concentric radii */
+  --dsp-ease: cubic-bezier(0.32, 0.72, 0, 1);
+  --dsp-ease-fast: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --dsp-radius: 16px;
+  --dsp-radius-md: 12px;
+  --dsp-radius-sm: 9px;
+  --dsp-radius-pill: 999px;
   --dsp-sidebar-w: 232px;
   --dsp-sidebar-collapsed-w: 64px;
-  --dsp-topbar-h: 56px;
+  --dsp-topbar-h: 52px;
 
-  /* Soft Eye-Friendly Light theme tokens (muted stone-paper, zero #ffffff glare) */
-  --dsp-bg: #e8ecf1;
-  --dsp-sidebar-bg: #e2e6ec;
-  --dsp-topbar-bg: rgba(232, 236, 241, 0.92);
-  --dsp-surface: #f2f4f7;
-  --dsp-surface-2: #e9edf2;
-  --dsp-border: #d3d9e2;
-  --dsp-border-hover: #b8c2d0;
-  --dsp-text: #1f242d;
-  --dsp-text-secondary: #4a5362;
-  --dsp-text-muted: #6c7686;
-  --dsp-accent: #2563eb;
-  --dsp-accent-soft: rgba(37, 99, 235, 0.11);
-  --dsp-success: #15803d;
-  --dsp-warning: #b45309;
-  --dsp-danger: #c83232;
-  --dsp-shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.05);
-  --dsp-shadow-hover: 0 6px 16px rgba(15, 23, 42, 0.08);
-  --dsp-code-bg: #e4e8ee;
+  /* Soft Apple Paper Light — pure warm-neutral achromatic, ZERO #fff glare */
+  --dsp-bg: #ececef;
+  --dsp-sidebar-bg: rgba(232, 232, 236, 0.78);
+  --dsp-topbar-bg: rgba(236, 236, 239, 0.78);
+  --dsp-surface: #f7f7f9;
+  --dsp-surface-2: #efeff2;
+  --dsp-surface-elevated: #f7f7f9;
+  --dsp-fill: rgba(120, 120, 128, 0.16);
+  --dsp-fill-2: rgba(120, 120, 128, 0.085);
+  --dsp-hover: rgba(0, 0, 0, 0.045);
+  --dsp-active-nav: rgba(0, 0, 0, 0.075);
+  --dsp-border: rgba(0, 0, 0, 0.08);
+  --dsp-border-hover: rgba(0, 0, 0, 0.16);
+  --dsp-separator: rgba(60, 60, 67, 0.13);
 
-  /* Element Plus soft-light refinements (eliminates harsh pure-white fills) */
-  --el-color-primary: #2563eb;
-  --el-color-primary-light-3: #5b8df5;
-  --el-color-primary-light-5: #8cb2f8;
-  --el-color-primary-light-7: #bdd4fb;
-  --el-color-primary-light-8: #d4e3fc;
-  --el-color-primary-light-9: #e4edfb;
-  --el-color-primary-dark-2: #1d4ed8;
-  --el-color-success: #15803d;
-  --el-color-success-light-3: #22a355;
-  --el-color-success-light-7: #b7e4c7;
-  --el-color-success-light-8: #d2f0dc;
-  --el-color-success-light-9: #e3f5e9;
-  --el-color-warning: #b45309;
-  --el-color-warning-light-3: #d4821a;
-  --el-color-warning-light-7: #f3d59b;
-  --el-color-warning-light-8: #f6e3bc;
-  --el-color-warning-light-9: #f7ecd6;
-  --el-color-danger: #c83232;
-  --el-color-danger-light-3: #de5b5b;
-  --el-color-danger-light-7: #f2bcbc;
-  --el-color-danger-light-8: #f5d2d2;
-  --el-color-danger-light-9: #f6e2e2;
-  --el-bg-color: #f2f4f7;
-  --el-bg-color-page: #e8ecf1;
-  --el-bg-color-overlay: #f2f4f7;
-  --el-fill-color-blank: #f5f7fa;
-  --el-fill-color-light: #e9edf2;
-  --el-fill-color-lighter: #edf0f5;
-  --el-fill-color-dark: #dde2ea;
-  --el-border-color: #d3d9e2;
-  --el-border-color-light: #dce1e9;
-  --el-border-color-lighter: #e2e6ee;
-  --el-border-color-hover: #b8c2d0;
-  --el-text-color-primary: #1f242d;
-  --el-text-color-regular: #3c4452;
-  --el-text-color-secondary: #5c6676;
-  --el-text-color-placeholder: #838d9e;
-  --el-mask-color: rgba(15, 23, 42, 0.42);
-  --el-border-radius-base: 6px;
+  /* Ink — Apple exact #1d1d1f primary, >= 5.5:1 muted */
+  --dsp-text: #1d1d1f;
+  --dsp-text-secondary: #48484a;
+  --dsp-text-muted: #5c5c60;
+
+  /* Restrained Apple System Accent & Signals (WCAG AA verified) */
+  --dsp-accent: #007aff;
+  --dsp-accent-fill: #0071ec;
+  --dsp-accent-text: #0062ce;
+  --dsp-accent-soft: rgba(0, 122, 255, 0.1);
+  --dsp-success: #1a8238;
+  --dsp-success-dot: #28cd41;
+  --dsp-success-soft: rgba(40, 205, 65, 0.13);
+  --dsp-warning: #a65300;
+  --dsp-warning-dot: #ff9500;
+  --dsp-warning-soft: rgba(255, 149, 0, 0.14);
+  --dsp-danger: #c92a22;
+  --dsp-danger-fill: #d93025;
+  --dsp-danger-dot: #ff3b30;
+  --dsp-danger-soft: rgba(255, 59, 48, 0.12);
+
+  /* Liquid Glass — functional chrome ONLY */
+  --dsp-glass-bg: rgba(246, 246, 248, 0.76);
+  --dsp-glass-border: rgba(255, 255, 255, 0.75);
+  --dsp-glass-highlight: rgba(255, 255, 255, 0.9);
+  --dsp-glass-shadow: 0 2px 10px rgba(0, 0, 0, 0.06), 0 14px 36px rgba(0, 0, 0, 0.08);
+
+  /* Ultra-subtle physical elevation */
+  --dsp-shadow-sm: 0 0.5px 0 rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.04);
+  --dsp-shadow-hover: 0 2px 8px rgba(0, 0, 0, 0.06), 0 10px 26px rgba(0, 0, 0, 0.07);
+  --dsp-shadow-sheet: 0 22px 60px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.08);
+  --dsp-code-bg: #e8e8ec;
+
+  /* Element Plus Light Overrides */
+  --el-color-primary: #0071ec;
+  --el-color-primary-light-3: #3b93f7;
+  --el-color-primary-light-5: #77b5fa;
+  --el-color-primary-light-7: #b3d5fc;
+  --el-color-primary-light-8: #cde3fd;
+  --el-color-primary-light-9: #e6f0fe;
+  --el-color-primary-dark-2: #005ec4;
+  --el-color-success: #1a8238;
+  --el-color-success-light-3: #28a745;
+  --el-color-success-light-7: #b8e6c6;
+  --el-color-success-light-8: #d2f0db;
+  --el-color-success-light-9: #e6f6eb;
+  --el-color-warning: #a65300;
+  --el-color-warning-light-3: #cc7a19;
+  --el-color-warning-light-7: #f5d8a8;
+  --el-color-warning-light-8: #f8e5c5;
+  --el-color-warning-light-9: #faf0e1;
+  --el-color-danger: #c92a22;
+  --el-color-danger-light-3: #e05750;
+  --el-color-danger-light-7: #f4c0bd;
+  --el-color-danger-light-8: #f7d5d3;
+  --el-color-danger-light-9: #fae7e6;
+  --el-bg-color: #f7f7f9;
+  --el-bg-color-page: #ececef;
+  --el-bg-color-overlay: #f7f7f9;
+  --el-fill-color-blank: transparent;
+  --el-fill-color-light: rgba(120, 120, 128, 0.085);
+  --el-fill-color-lighter: rgba(120, 120, 128, 0.05);
+  --el-fill-color-dark: rgba(120, 120, 128, 0.14);
+  --el-border-color: rgba(0, 0, 0, 0.1);
+  --el-border-color-light: rgba(0, 0, 0, 0.07);
+  --el-border-color-lighter: rgba(0, 0, 0, 0.05);
+  --el-border-color-hover: rgba(0, 0, 0, 0.22);
+  --el-text-color-primary: #1d1d1f;
+  --el-text-color-regular: #3a3a3c;
+  --el-text-color-secondary: #5c5c60;
+  --el-text-color-placeholder: #636366;
+  --el-mask-color: rgba(0, 0, 0, 0.28);
+  --el-border-radius-base: 9px;
+  --el-border-radius-small: 7px;
+  --el-border-radius-round: 999px;
+  --el-font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', sans-serif;
 }
 
 html.dark {
   color-scheme: dark;
 
-  /* Charcoal Dark tokens — neutral graphite, zero blue-purple AI glow */
-  --dsp-bg: #141619;
-  --dsp-sidebar-bg: #101214;
-  --dsp-topbar-bg: rgba(16, 18, 20, 0.88);
-  --dsp-surface: #1b1e23;
-  --dsp-surface-2: #22262c;
-  --dsp-border: #2a2f37;
-  --dsp-border-hover: #3b424d;
-  --dsp-text: #eef0f4;
-  --dsp-text-secondary: #a1a8b3;
-  --dsp-text-muted: #727985;
-  --dsp-accent: #3b82f6;
-  --dsp-accent-soft: rgba(59, 130, 246, 0.14);
-  --dsp-success: #22c55e;
-  --dsp-warning: #eab308;
-  --dsp-danger: #ef4444;
-  --dsp-shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --dsp-shadow-hover: 0 8px 20px rgba(0, 0, 0, 0.36);
-  --dsp-code-bg: #121417;
+  /* True Apple macOS Pro Dark — pure neutral graphite, ZERO blue/indigo cast */
+  --dsp-bg: #141415;
+  --dsp-sidebar-bg: rgba(28, 28, 30, 0.78);
+  --dsp-topbar-bg: rgba(20, 20, 21, 0.76);
+  --dsp-surface: #1e1e20;
+  --dsp-surface-2: #262629;
+  --dsp-surface-elevated: #242426;
+  --dsp-fill: rgba(120, 120, 128, 0.34);
+  --dsp-fill-2: rgba(255, 255, 255, 0.065);
+  --dsp-hover: rgba(255, 255, 255, 0.055);
+  --dsp-active-nav: rgba(255, 255, 255, 0.105);
+  --dsp-border: rgba(255, 255, 255, 0.075);
+  --dsp-border-hover: rgba(255, 255, 255, 0.16);
+  --dsp-separator: rgba(255, 255, 255, 0.075);
 
-  /* Element Plus dark variable alignment — restrained enterprise palette */
-  --el-color-primary: #4f8ef7;
-  --el-color-primary-light-3: #76a9fa;
-  --el-color-primary-light-5: #3665b8;
-  --el-color-primary-light-7: #243d6b;
-  --el-color-primary-light-8: #1d2f52;
-  --el-color-primary-light-9: #18253d;
-  --el-color-primary-dark-2: #3b7be5;
-  --el-color-success: #2ea872;
-  --el-color-success-light-3: #4bc28c;
-  --el-color-success-light-5: #236b4b;
-  --el-color-success-light-7: #1c4734;
-  --el-color-success-light-8: #183629;
-  --el-color-success-light-9: #152b22;
-  --el-color-warning: #d4962a;
-  --el-color-warning-light-3: #e3af52;
-  --el-color-warning-light-5: #87601c;
-  --el-color-warning-light-7: #543d16;
-  --el-color-warning-light-8: #3d2e14;
-  --el-color-warning-light-9: #2e2413;
-  --el-color-danger: #d95b5b;
-  --el-color-danger-light-3: #e57d7d;
-  --el-color-danger-light-5: #8a3a3a;
-  --el-color-danger-light-7: #572828;
-  --el-color-danger-light-8: #422121;
-  --el-color-danger-light-9: #301a1a;
-  --el-bg-color: #1b1e23;
-  --el-bg-color-page: #141619;
-  --el-bg-color-overlay: #22262c;
-  --el-fill-color-blank: #1b1e23;
-  --el-fill-color-light: #22262c;
-  --el-fill-color-lighter: #1e2228;
-  --el-fill-color-dark: #2a2f37;
-  --el-border-color: #2a2f37;
-  --el-border-color-light: #242931;
-  --el-border-color-lighter: #20242b;
-  --el-border-color-hover: #3b424d;
-  --el-text-color-primary: #eef0f4;
-  --el-text-color-regular: #cfd4dc;
-  --el-text-color-secondary: #98a0ad;
-  --el-text-color-placeholder: #68707d;
-  --el-mask-color: rgba(0, 0, 0, 0.65);
+  /* Pure neutral labels (>= 5.4:1 even for muted) */
+  --dsp-text: #f5f5f7;
+  --dsp-text-secondary: #aeaeb2;
+  --dsp-text-muted: #929297;
+
+  /* Apple Dark System Accent & Signals */
+  --dsp-accent: #0a84ff;
+  --dsp-accent-fill: #0974df;
+  --dsp-accent-text: #47a3ff;
+  --dsp-accent-soft: rgba(10, 132, 255, 0.15);
+  --dsp-success: #32d74b;
+  --dsp-success-dot: #30d158;
+  --dsp-success-soft: rgba(48, 209, 88, 0.14);
+  --dsp-warning: #ffb340;
+  --dsp-warning-dot: #ff9f0a;
+  --dsp-warning-soft: rgba(255, 159, 10, 0.15);
+  --dsp-danger: #ff6961;
+  --dsp-danger-fill: #d83b31;
+  --dsp-danger-dot: #ff453a;
+  --dsp-danger-soft: rgba(255, 69, 58, 0.15);
+
+  /* Liquid Glass Dark — functional chrome ONLY */
+  --dsp-glass-bg: rgba(32, 32, 34, 0.78);
+  --dsp-glass-border: rgba(255, 255, 255, 0.11);
+  --dsp-glass-highlight: rgba(255, 255, 255, 0.08);
+  --dsp-glass-shadow: 0 2px 10px rgba(0, 0, 0, 0.45), 0 18px 44px rgba(0, 0, 0, 0.48);
+
+  --dsp-shadow-sm: 0 0.5px 0 rgba(255, 255, 255, 0.05) inset, 0 1px 3px rgba(0, 0, 0, 0.32);
+  --dsp-shadow-hover: 0 0.5px 0 rgba(255, 255, 255, 0.08) inset, 0 10px 28px rgba(0, 0, 0, 0.44);
+  --dsp-shadow-sheet: 0 28px 72px rgba(0, 0, 0, 0.68), 0 4px 16px rgba(0, 0, 0, 0.44);
+  --dsp-code-bg: #151517;
+
+  /* Element Plus Dark Overrides */
+  --el-color-primary: #0974df;
+  --el-color-primary-light-3: #47a3ff;
+  --el-color-primary-light-5: #245ca0;
+  --el-color-primary-light-7: #1c3a62;
+  --el-color-primary-light-8: #182e4c;
+  --el-color-primary-light-9: #16243a;
+  --el-color-primary-dark-2: #0066cc;
+  --el-color-success: #32d74b;
+  --el-color-success-light-3: #5ae070;
+  --el-color-success-light-5: #227834;
+  --el-color-success-light-7: #1b4a26;
+  --el-color-success-light-8: #17381f;
+  --el-color-success-light-9: #152b1a;
+  --el-color-warning: #ffb340;
+  --el-color-warning-light-3: #ffc66d;
+  --el-color-warning-light-5: #8c5e17;
+  --el-color-warning-light-7: #593c14;
+  --el-color-warning-light-8: #422e12;
+  --el-color-warning-light-9: #312310;
+  --el-color-danger: #ff6961;
+  --el-color-danger-light-3: #ff8a84;
+  --el-color-danger-light-5: #943430;
+  --el-color-danger-light-7: #5c2422;
+  --el-color-danger-light-8: #451e1d;
+  --el-color-danger-light-9: #321818;
+  --el-bg-color: #1e1e20;
+  --el-bg-color-page: #141415;
+  --el-bg-color-overlay: #262629;
+  --el-fill-color-blank: transparent;
+  --el-fill-color-light: rgba(255, 255, 255, 0.065);
+  --el-fill-color-lighter: rgba(255, 255, 255, 0.04);
+  --el-fill-color-dark: rgba(255, 255, 255, 0.1);
+  --el-border-color: rgba(255, 255, 255, 0.09);
+  --el-border-color-light: rgba(255, 255, 255, 0.065);
+  --el-border-color-lighter: rgba(255, 255, 255, 0.045);
+  --el-border-color-hover: rgba(255, 255, 255, 0.18);
+  --el-text-color-primary: #f5f5f7;
+  --el-text-color-regular: #d8d8dc;
+  --el-text-color-secondary: #aeaeb2;
+  --el-text-color-placeholder: #8e8e93;
+  --el-mask-color: rgba(0, 0, 0, 0.56);
 }
 
 *,
@@ -156,11 +228,17 @@ body,
   height: 100%;
   background-color: var(--dsp-bg);
   color: var(--dsp-text);
-  font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-  font-size: 14px;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'SF Pro Display', 'PingFang SC', 'Hiragino Sans GB', 'Segoe UI', sans-serif;
+  font-size: 13.5px;
   line-height: 1.5;
   -webkit-font-smoothing: antialiased;
-  transition: background-color 0.2s var(--dsp-ease), color 0.2s var(--dsp-ease);
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+:focus-visible {
+  outline: 2.5px solid var(--dsp-accent);
+  outline-offset: 2px;
 }
 
 .tabular-nums {
@@ -168,46 +246,150 @@ body,
 }
 
 .mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* Enterprise card surface with restrained hover elevation */
+/* Liquid Glass — strictly floating window chrome */
+.dsp-glass {
+  background: var(--dsp-glass-bg);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+}
+
+/* Single-layer Apple Content Surface (NEVER glass, never nested inside another card) */
 .dsp-card {
   background: var(--dsp-surface);
-  border: 1px solid var(--dsp-border);
+  border: 0.5px solid var(--dsp-border);
   border-radius: var(--dsp-radius);
   box-shadow: var(--dsp-shadow-sm);
-  transition: border-color 0.18s var(--dsp-ease), transform 0.18s var(--dsp-ease), box-shadow 0.18s var(--dsp-ease);
+  transition:
+    border-color 0.2s var(--dsp-ease),
+    transform 0.2s var(--dsp-ease),
+    box-shadow 0.2s var(--dsp-ease);
 }
 
 .dsp-card-interactive:hover {
   border-color: var(--dsp-border-hover);
-  transform: translateY(-1px);
   box-shadow: var(--dsp-shadow-hover);
 }
 
-/* Page header */
+/* Unified macOS Telemetry Strip (replaces generic 4-box AI KPI grid) */
+.dsp-telemetry-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  background: var(--dsp-surface);
+  border: 0.5px solid var(--dsp-border);
+  border-radius: var(--dsp-radius);
+  box-shadow: var(--dsp-shadow-sm);
+  overflow: hidden;
+  margin-bottom: 20px;
+}
+
+@media (max-width: 1020px) {
+  .dsp-telemetry-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.dsp-telemetry-cell {
+  padding: 18px 22px;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  transition: background-color 0.16s var(--dsp-ease-fast);
+}
+
+.dsp-telemetry-cell[role='button'] {
+  cursor: pointer;
+}
+
+.dsp-telemetry-cell[role='button']:hover {
+  background: var(--dsp-hover);
+}
+
+.dsp-telemetry-cell + .dsp-telemetry-cell::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 16px;
+  bottom: 16px;
+  width: 0.5px;
+  background: var(--dsp-separator);
+}
+
+.dsp-telemetry-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--dsp-text-muted);
+}
+
+.dsp-telemetry-value {
+  font-size: 32px;
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1.08;
+  color: var(--dsp-text);
+}
+
+.dsp-telemetry-meta {
+  font-size: 12px;
+  color: var(--dsp-text-muted);
+}
+
+/* Crisp macOS 7px status dot (always paired with text) */
+.dsp-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+  flex-shrink: 0;
+  background: var(--dsp-text-muted);
+}
+
+.dsp-dot-ok {
+  background: var(--dsp-success-dot);
+}
+
+.dsp-dot-warn {
+  background: var(--dsp-warning-dot);
+}
+
+.dsp-dot-err {
+  background: var(--dsp-danger-dot);
+}
+
+.dsp-dot-accent {
+  background: var(--dsp-accent);
+}
+
+/* Page header — quiet macOS Large Title without sales-copy bloat */
 .dsp-page-header {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
   flex-wrap: wrap;
 }
 
 .dsp-page-title {
   margin: 0;
-  font-size: 20px;
+  font-size: 24px;
   font-weight: 600;
-  letter-spacing: -0.01em;
+  letter-spacing: -0.028em;
+  line-height: 1.2;
   color: var(--dsp-text);
 }
 
 .dsp-page-subtitle {
-  margin: 4px 0 0;
-  font-size: 13px;
+  margin: 3px 0 0;
+  font-size: 12.5px;
   color: var(--dsp-text-muted);
+  line-height: 1.4;
 }
 
 /* Toolbar & pagination */
@@ -215,16 +397,16 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
   flex-wrap: wrap;
-  margin-bottom: 16px;
+  margin-bottom: 14px;
 }
 
 .dsp-toolbar-left,
 .dsp-toolbar-right {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
@@ -232,50 +414,240 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-top: 16px;
-  margin-top: 16px;
-  border-top: 1px solid var(--dsp-border);
+  padding-top: 14px;
+  margin-top: 12px;
+  border-top: 0.5px solid var(--dsp-separator);
   flex-wrap: wrap;
   gap: 12px;
 }
 
-/* Route transition */
+/* Fast, crisp opacity route transition */
 .dsp-fade-enter-active,
 .dsp-fade-leave-active {
-  transition: opacity 0.16s var(--dsp-ease), transform 0.16s var(--dsp-ease);
+  transition: opacity 0.14s var(--dsp-ease-fast);
 }
 
-.dsp-fade-enter-from {
-  opacity: 0;
-  transform: translateY(4px);
-}
-
+.dsp-fade-enter-from,
 .dsp-fade-leave-to {
   opacity: 0;
-  transform: translateY(-2px);
 }
 
-/* Element Plus table & drawer polish */
+/* ============================================================================
+ * Element Plus — De-Templated to Native macOS Feel
+ * ============================================================================ */
+
+/* Borderless Filled Apple Input Wells (no harsh outer boxes until focused) */
+.el-input__wrapper,
+.el-select__wrapper {
+  background-color: var(--dsp-fill-2) !important;
+  box-shadow: none !important;
+  border-radius: 9px !important;
+  transition: background-color 0.15s var(--dsp-ease-fast), box-shadow 0.15s var(--dsp-ease-fast) !important;
+}
+
+.el-input__wrapper:hover,
+.el-select__wrapper:hover {
+  background-color: var(--dsp-hover) !important;
+  box-shadow: inset 0 0 0 1px var(--dsp-border-hover) !important;
+}
+
+.el-input__wrapper.is-focus,
+.el-select__wrapper.is-focused {
+  background-color: var(--dsp-surface) !important;
+  box-shadow: inset 0 0 0 1.5px var(--dsp-accent), 0 0 0 3px var(--dsp-accent-soft) !important;
+}
+
+.el-textarea__inner {
+  background-color: var(--dsp-fill-2) !important;
+  box-shadow: none !important;
+  border-radius: 10px !important;
+}
+
+.el-textarea__inner:focus {
+  background-color: var(--dsp-surface) !important;
+  box-shadow: inset 0 0 0 1.5px var(--dsp-accent), 0 0 0 3px var(--dsp-accent-soft) !important;
+}
+
+/* Buttons — quiet monochrome bezels, 1 prominent primary fill */
+.el-button {
+  font-weight: 500;
+  letter-spacing: -0.006em;
+  border-radius: 9px;
+  transition:
+    background-color 0.14s var(--dsp-ease-fast),
+    border-color 0.14s var(--dsp-ease-fast),
+    color 0.14s var(--dsp-ease-fast),
+    transform 0.1s var(--dsp-ease-fast) !important;
+}
+
+.el-button:not(.is-disabled):not(.is-link):active {
+  transform: scale(0.975);
+}
+
+.el-button--primary:not(.is-link):not(.is-text):not(.is-plain) {
+  background-color: var(--dsp-accent-fill);
+  border-color: transparent;
+  color: #ffffff;
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.25);
+}
+
+.el-button--primary:not(.is-link):not(.is-text):not(.is-plain):hover {
+  background-color: var(--dsp-accent);
+  border-color: transparent;
+}
+
+.el-button--danger:not(.is-link):not(.is-text):not(.is-plain) {
+  background-color: var(--dsp-danger-fill);
+  border-color: transparent;
+  color: #ffffff;
+}
+
+.el-button--default:not(.is-link):not(.is-text) {
+  background-color: var(--dsp-fill-2);
+  border-color: transparent;
+  color: var(--dsp-text);
+}
+
+.el-button--default:not(.is-link):not(.is-text):hover {
+  background-color: var(--dsp-fill);
+  border-color: transparent;
+  color: var(--dsp-text);
+}
+
+.el-button--primary.is-plain {
+  background-color: var(--dsp-accent-soft) !important;
+  border-color: transparent !important;
+  color: var(--dsp-accent-text) !important;
+}
+
+.el-button--primary.is-plain:hover {
+  background-color: rgba(10, 132, 255, 0.22) !important;
+}
+
+.el-button--primary.is-link,
+.el-button--primary.is-text {
+  color: var(--dsp-accent-text) !important;
+}
+
+/* Native macOS Segmented Controls & Switches */
+.el-segmented {
+  --el-segmented-bg-color: var(--dsp-fill-2);
+  --el-segmented-item-selected-bg-color: var(--dsp-surface);
+  --el-segmented-item-selected-color: var(--dsp-text);
+  --el-segmented-color: var(--dsp-text-secondary);
+  padding: 2px;
+  border-radius: 9px;
+}
+
+html.dark .el-segmented {
+  --el-segmented-item-selected-bg-color: #3a3a3e;
+}
+
+.el-segmented .el-segmented__item-selected {
+  border-radius: 7px;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+.el-switch {
+  --el-switch-on-color: #30d158;
+  --el-switch-off-color: rgba(120, 120, 128, 0.34);
+}
+
+/* Quiet Borderless Pill Tags (kills noisy Element Plus bordered boxes) */
+.el-tag {
+  border: none !important;
+  border-radius: 999px !important;
+  font-weight: 500;
+  padding: 0 9px !important;
+}
+
+.el-tag.el-tag--plain {
+  background-color: var(--dsp-fill-2) !important;
+  color: var(--dsp-text-secondary) !important;
+}
+
+.el-tag.el-tag--success.el-tag--plain {
+  background-color: var(--dsp-success-soft) !important;
+  color: var(--dsp-success) !important;
+}
+
+.el-tag.el-tag--warning.el-tag--plain {
+  background-color: var(--dsp-warning-soft) !important;
+  color: var(--dsp-warning) !important;
+}
+
+.el-tag.el-tag--danger.el-tag--plain {
+  background-color: var(--dsp-danger-soft) !important;
+  color: var(--dsp-danger) !important;
+}
+
+.el-tag.el-tag--primary.el-tag--plain {
+  background-color: var(--dsp-accent-soft) !important;
+  color: var(--dsp-accent-text) !important;
+}
+
+/* Frameless macOS Tables — crisp horizontal hairlines, zero boxy header fills */
 .el-table {
-  --el-table-header-bg-color: var(--dsp-surface-2);
-  --el-table-tr-bg-color: var(--dsp-surface);
-  --el-table-row-hover-bg-color: var(--dsp-surface-2);
-  border-radius: var(--dsp-radius-sm);
+  --el-table-bg-color: transparent;
+  --el-table-tr-bg-color: transparent;
+  --el-table-header-bg-color: transparent;
+  --el-table-row-hover-bg-color: var(--dsp-hover);
+  --el-table-border-color: var(--dsp-separator);
+  --el-table-header-text-color: var(--dsp-text-muted);
+  font-size: 13px;
 }
 
+.el-table th.el-table__cell {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  padding: 10px 0;
+  background: transparent !important;
+  border-bottom: 0.5px solid var(--dsp-separator) !important;
+}
+
+.el-table td.el-table__cell {
+  padding: 12px 0;
+  border-bottom: 0.5px solid var(--dsp-separator) !important;
+}
+
+/* Kill heavy zebra stripes for clean macOS calm */
 .el-table--striped .el-table__body tr.el-table__row--striped td.el-table__cell {
-  background: var(--dsp-surface-2);
+  background: transparent !important;
 }
 
-.el-drawer {
-  max-width: 96vw !important;
+.el-table__inner-wrapper::before {
+  display: none;
 }
 
-/* Unified table row action bar — guarantees pixel-perfect vertical alignment across buttons & dropdowns */
+/* Quiet macOS Tabs */
+.el-tabs__nav-wrap::after {
+  height: 0.5px !important;
+  background-color: var(--dsp-separator) !important;
+}
+
+.el-tabs__item {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--dsp-text-muted);
+}
+
+.el-tabs__item.is-active {
+  color: var(--dsp-text) !important;
+  font-weight: 600;
+}
+
+.el-tabs__active-bar {
+  background-color: var(--dsp-text) !important;
+  height: 2px !important;
+  border-radius: 2px;
+}
+
+/* Unified table row action bar */
 .dsp-action-row {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   flex-wrap: nowrap;
   vertical-align: middle;
 }
@@ -283,20 +655,15 @@ body,
 .dsp-action-row .el-button {
   margin-left: 0 !important;
   height: 26px;
-  padding: 0 7px;
-  border-radius: 5px;
+  padding: 0 8px;
+  border-radius: 7px;
   font-size: 12.5px;
   font-weight: 500;
   line-height: 1;
-  transition: background-color 0.14s var(--dsp-ease), color 0.14s var(--dsp-ease);
 }
 
 .dsp-action-row .el-button.is-link:not(.is-disabled):hover {
-  background: var(--dsp-surface-2);
-}
-
-html.dark .dsp-action-row .el-button.is-link:not(.is-disabled):hover {
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--dsp-fill-2);
 }
 
 .dsp-action-row .el-dropdown {
@@ -314,79 +681,180 @@ html.dark .dsp-action-row .el-button.is-link:not(.is-disabled):hover {
 }
 
 .dsp-action-btn-start {
-  color: var(--el-color-success) !important;
-  background: var(--el-color-success-light-9) !important;
+  color: var(--dsp-success) !important;
 }
 
 .dsp-action-btn-start:not(.is-disabled):hover {
-  color: var(--el-color-success-light-3) !important;
-  background: var(--el-color-success-light-8) !important;
+  background: var(--dsp-success-soft) !important;
 }
 
 .dsp-action-btn-stop {
-  color: var(--el-color-warning) !important;
-  background: var(--el-color-warning-light-9) !important;
+  color: var(--dsp-warning) !important;
 }
 
 .dsp-action-btn-stop:not(.is-disabled):hover {
-  color: var(--el-color-warning-light-3) !important;
-  background: var(--el-color-warning-light-8) !important;
+  background: var(--dsp-warning-soft) !important;
 }
 
 .dsp-dropdown-danger {
-  color: var(--el-color-danger) !important;
+  color: var(--dsp-danger) !important;
 }
 
-/* Calmer default & plain buttons in Charcoal Dark */
-html.dark .el-button--default:not(.is-link):not(.is-text) {
-  background-color: #22262c;
-  border-color: #323842;
-  color: #d8dde6;
-}
-
-html.dark .el-button--default:not(.is-link):not(.is-text):hover {
-  background-color: #2a3038;
-  border-color: #464f5e;
-  color: #eef0f4;
-}
-
-html.dark .el-button--primary:not(.is-link):not(.is-text):not(.is-plain) {
-  background-color: #3b7be5;
-  border-color: #3b7be5;
-  color: #ffffff;
-}
-
-html.dark .el-button--primary:not(.is-link):not(.is-text):not(.is-plain):hover {
-  background-color: #4f8ef7;
-  border-color: #4f8ef7;
+/* Floating macOS Sheets: Drawers, Dialogs, Popovers */
+.el-drawer {
+  max-width: 96vw !important;
+  border-radius: 18px 0 0 18px !important;
+  box-shadow: var(--dsp-shadow-sheet) !important;
+  border-left: 0.5px solid var(--dsp-glass-border) !important;
+  background: var(--dsp-surface) !important;
 }
 
 .el-drawer__header {
   margin-bottom: 0 !important;
-  padding: 16px 20px !important;
-  border-bottom: 1px solid var(--dsp-border);
+  padding: 18px 24px 16px !important;
+  border-bottom: 0.5px solid var(--dsp-separator);
+  color: var(--dsp-text) !important;
+}
+
+.el-drawer__title {
+  font-size: 16px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.015em;
 }
 
 .el-drawer__body {
-  padding: 20px !important;
+  padding: 20px 24px !important;
 }
 
 .el-drawer__footer {
-  padding: 14px 20px !important;
-  border-top: 1px solid var(--dsp-border);
+  padding: 14px 24px !important;
+  border-top: 0.5px solid var(--dsp-separator);
 }
 
-/* Subtle custom scrollbars */
+.el-dialog {
+  border-radius: 18px !important;
+  border: 0.5px solid var(--dsp-glass-border) !important;
+  box-shadow: var(--dsp-shadow-sheet) !important;
+  overflow: hidden;
+}
+
+.el-dialog__header {
+  padding: 18px 24px 14px !important;
+  margin-right: 0 !important;
+  border-bottom: 0.5px solid var(--dsp-separator);
+}
+
+.el-dialog__title {
+  font-size: 16px !important;
+  font-weight: 600 !important;
+  letter-spacing: -0.015em;
+}
+
+.el-dialog__body {
+  padding: 18px 24px !important;
+}
+
+.el-dialog__footer {
+  padding: 14px 24px !important;
+  border-top: 0.5px solid var(--dsp-separator);
+}
+
+.el-popper.is-light,
+.el-dropdown__popper.el-popper {
+  background: var(--dsp-glass-bg) !important;
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(26px) saturate(180%);
+  border: 0.5px solid var(--dsp-glass-border) !important;
+  border-radius: 12px !important;
+  box-shadow: var(--dsp-glass-shadow) !important;
+}
+
+.el-dropdown-menu {
+  background: transparent !important;
+  padding: 5px !important;
+}
+
+.el-dropdown-menu__item {
+  border-radius: 7px !important;
+  padding: 6px 12px !important;
+  font-size: 13px !important;
+}
+
+.el-pagination.is-background .btn-prev,
+.el-pagination.is-background .btn-next,
+.el-pagination.is-background .el-pager li {
+  background-color: var(--dsp-fill-2) !important;
+  border-radius: 7px !important;
+  font-weight: 500;
+}
+
+.el-pagination.is-background .el-pager li.is-active {
+  background-color: var(--dsp-text) !important;
+  color: var(--dsp-bg) !important;
+}
+
+.el-alert {
+  border-radius: 11px !important;
+  border: none !important;
+}
+
+/* Native macOS thin overlay scrollbars */
 ::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--dsp-border-hover);
-  border-radius: 4px;
+  background: rgba(142, 142, 147, 0.3);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(142, 142, 147, 0.52);
 }
 
 ::-webkit-scrollbar-track {
   background: transparent;
+}
+
+/* Accessibility Preferences (Apple HIG) */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .dsp-glass,
+  .dsp-sidebar,
+  .dsp-topbar,
+  .el-popper.is-light,
+  .el-dropdown__popper.el-popper {
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+    background: var(--dsp-surface-elevated) !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --dsp-border: rgba(0, 0, 0, 0.32);
+    --dsp-border-hover: rgba(0, 0, 0, 0.5);
+    --dsp-separator: rgba(0, 0, 0, 0.28);
+    --dsp-text-secondary: #222224;
+    --dsp-text-muted: #38383c;
+  }
+
+  html.dark {
+    --dsp-border: rgba(255, 255, 255, 0.28);
+    --dsp-border-hover: rgba(255, 255, 255, 0.45);
+    --dsp-separator: rgba(255, 255, 255, 0.24);
+    --dsp-text-secondary: #d8d8dc;
+    --dsp-text-muted: #bcbcc2;
+  }
 }

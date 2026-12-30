@@ -28,7 +28,7 @@ import java.util.TreeMap;
 public final class JdbcBatchSourceDialect {
 
     public static final Set<String> SUPPORTED_SOURCES =
-            Set.of("mysql", "postgres", "kingbase", "dameng", "sqlserver", "oracle");
+            Set.of("mysql", "tidb", "postgres", "kingbase", "dameng", "sqlserver", "oracle");
 
     public record SourceTableRef(String schema, String table) {}
 
@@ -54,7 +54,7 @@ public final class JdbcBatchSourceDialect {
     }
 
     public boolean isMysql() {
-        return "mysql".equals(type);
+        return "mysql".equals(type) || "tidb".equals(type);
     }
 
     public boolean isPostgresLike() {

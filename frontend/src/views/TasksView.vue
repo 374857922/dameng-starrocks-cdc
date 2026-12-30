@@ -3,7 +3,7 @@
     <div class="dsp-page-header">
       <div>
         <h1 class="dsp-page-title">实时同步任务</h1>
-        <p class="dsp-page-subtitle">支持多源异构 CDC 秒级同步、表/字段映射、断点续传与夜间异常自动退避自愈</p>
+        <p class="dsp-page-subtitle tabular-nums">共 {{ tasks.length }} 个任务</p>
       </div>
       <div class="dsp-toolbar-right">
         <el-switch v-model="autoRefresh" active-text="自动刷新" size="small" />
@@ -80,11 +80,12 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="运行状态" width="145">
+        <el-table-column label="运行状态" width="140">
           <template #default="{ row }">
-            <el-tag size="small" :type="statusTagType(taskStatus(row))" effect="plain">
-              {{ statusLabel(row) }}
-            </el-tag>
+            <span class="status-inline">
+              <span class="dsp-dot" :class="statusDotClass(taskStatus(row))" aria-hidden="true" />
+              <span>{{ statusLabel(row) }}</span>
+            </span>
           </template>
         </el-table-column>
 
@@ -369,11 +370,11 @@ function isTaskActive(t: SyncTaskSummary): boolean {
   return ['RUNNING', 'STARTING', 'RESTARTING', 'QUEUED', 'STOPPING'].includes(taskStatus(t));
 }
 
-function statusTagType(status: string): 'success' | 'danger' | 'warning' | 'info' {
-  if (status === 'RUNNING') return 'success';
-  if (status === 'FAILED') return 'danger';
-  if (['STARTING', 'RESTARTING', 'QUEUED', 'STOPPING'].includes(status)) return 'warning';
-  return 'info';
+function statusDotClass(status: string): string {
+  if (status === 'RUNNING') return 'dsp-dot-ok';
+  if (status === 'FAILED') return 'dsp-dot-err';
+  if (['STARTING', 'RESTARTING', 'QUEUED', 'STOPPING'].includes(status)) return 'dsp-dot-warn';
+  return '';
 }
 
 function statusLabel(t: SyncTaskSummary): string {
@@ -688,6 +689,14 @@ onUnmounted(() => {
 .route-arrow {
   margin: 0 6px;
   color: var(--dsp-text-muted);
+}
+
+.status-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--dsp-text-secondary);
 }
 
 .err-text {

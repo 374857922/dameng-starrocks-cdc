@@ -2,8 +2,8 @@
   <div>
     <div class="dsp-page-header">
       <div>
-        <h1 class="dsp-page-title">账号与安全审计</h1>
-        <p class="dsp-page-subtitle">管理平台用户角色、查询导出操作审计日志以及配置备份恢复</p>
+        <h1 class="dsp-page-title">系统与安全</h1>
+        <p class="dsp-page-subtitle">用户权限 · 审计日志 · AI 模型接入 · 配置迁移</p>
       </div>
     </div>
 

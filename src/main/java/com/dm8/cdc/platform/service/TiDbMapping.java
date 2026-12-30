@@ -322,6 +322,59 @@ public final class TiDbMapping {
     // A null value means an explicit 否. An empty target on a retained field is a correctable naming error.
     private record EditedTable(String target, Map<String, String> fields) {}
 
+    public record WorkbookSummary(
+            String sourceDatabase,
+            String targetDatabase,
+            List<String> tables,
+            List<Map<String, String>> mappings) {}
+
+    /** 只读解析映射工作簿的「表映射」工作表，便于前端上传已有 Excel 时自动反填源表列表与目标库名。 */
+    public static WorkbookSummary inspectWorkbook(String workbook) {
+        if (workbook == null || workbook.isEmpty()) throw new IllegalArgumentException("请选择 XLSX 映射工作簿");
+        long limit = ExcelImportFile.MAX_UPLOAD_BYTES;
+        if (workbook.length() > (limit + 2) / 3 * 4) throw new IllegalArgumentException("工作簿不能超过 8 MiB");
+        byte[] bytes;
+        try {
+            bytes = Base64.getDecoder().decode(workbook);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("工作簿 Base64 编码无效");
+        }
+        if (bytes.length > limit) throw new IllegalArgumentException("工作簿不能超过 8 MiB");
+        var tables = new ArrayList<String>();
+        var mappings = new ArrayList<Map<String, String>>();
+        var srcDbs = new java.util.LinkedHashSet<String>();
+        var tgtDbs = new java.util.LinkedHashSet<String>();
+        var seen = new HashSet<String>();
+        try {
+            Path file = Files.createTempFile("tidb-inspect-", ".xlsx");
+            try {
+                Files.write(file, bytes);
+                readSheet(file, TABLES, TABLE_HEADERS, row -> {
+                    String src = value(row, 0).trim();
+                    String tgt = value(row, 1).trim();
+                    if (src.isEmpty()) return;
+                    if (!seen.add(src)) throw new IllegalArgumentException("表映射包含重复源表：" + src);
+                    int sDot = src.indexOf('.');
+                    String bare = sDot >= 0 ? src.substring(sDot + 1).trim() : src;
+                    if (sDot > 0) srcDbs.add(src.substring(0, sDot).trim());
+                    int tDot = tgt.indexOf('.');
+                    if (tDot > 0) tgtDbs.add(tgt.substring(0, tDot).trim());
+                    if (!bare.isEmpty()) tables.add(bare);
+                    mappings.add(Map.of("source", src, "target", tgt));
+                });
+            } finally {
+                Files.deleteIfExists(file);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("无法读取映射工作簿", e);
+        }
+        if (tables.isEmpty()) throw new IllegalArgumentException("表映射工作表中未找到任何源表行");
+        if (tables.size() > 100) throw new IllegalArgumentException("单次最多导入 100 张表（当前 " + tables.size() + " 张）");
+        String srcDb = srcDbs.size() == 1 ? srcDbs.iterator().next() : "";
+        String tgtDb = tgtDbs.size() == 1 ? tgtDbs.iterator().next() : "";
+        return new WorkbookSummary(srcDb, tgtDb, List.copyOf(tables), List.copyOf(mappings));
+    }
+
     private static Map<String, EditedTable> readWorkbook(String workbook, Map<String, Map<String, String>> metadata) {
         if (workbook == null || workbook.isEmpty()) throw new IllegalArgumentException("请选择 XLSX 映射工作簿");
         long limit = ExcelImportFile.MAX_UPLOAD_BYTES;

@@ -565,6 +565,13 @@ export const platformApi = {
 
   // TiDB Same-Cluster SQL Incremental Mirror (mapped upserts + guarded reconciliation)
   listTiDbMirrorTasks: () => apiRequest<any[]>('/api/tidb-mirror/tasks'),
+  inspectTiDbMirrorWorkbook: (workbook: string) =>
+    apiRequest<{
+      sourceDatabase: string;
+      targetDatabase: string;
+      tables: string[];
+      mappings: Array<{ source: string; target: string }>;
+    }>('/api/tidb-mirror/inspect-workbook', { method: 'POST', body: { workbook } }),
   updateTiDbMirrorTask: (
     id: string,
     payload: {
@@ -665,6 +672,13 @@ export const platformApi = {
     apiRequest<Record<string, any>>('/api/jdbc-batch/preview', { method: 'POST', body: payload }),
   createJdbcBatchTask: (payload: Record<string, any>) =>
     apiRequest<any>('/api/jdbc-batch/tasks', { method: 'POST', body: payload }),
+  updateJdbcBatchTask: (id: string, payload: Record<string, any>) =>
+    apiRequest<any>(`/api/jdbc-batch/tasks/${encodeURIComponent(id)}`, { method: 'PUT', body: payload }),
+  resetJdbcBatchWatermark: (id: string, watermark = '') =>
+    apiRequest<any>(`/api/jdbc-batch/tasks/${encodeURIComponent(id)}/reset-watermark`, {
+      method: 'POST',
+      body: { watermark },
+    }),
   jdbcBatchAction: (id: string, action: 'run' | 'pause' | 'resume' | 'delete') =>
     apiRequest<any>(`/api/jdbc-batch/tasks/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: {} }),
 

@@ -2,8 +2,8 @@
   <div>
     <div class="dsp-page-header">
       <div>
-        <h1 class="dsp-page-title">实时日志与数据核验</h1>
-        <p class="dsp-page-subtitle">聚合平台实时运行日志流，并支持按任务查询质量对账报告与写入死信记录</p>
+        <h1 class="dsp-page-title">日志与数据核验</h1>
+        <p class="dsp-page-subtitle tabular-nums">运行日志 · 质量对账报告 · 死信回放 · 告警通知</p>
       </div>
       <div class="dsp-toolbar-right">
         <el-switch v-model="autoPoll" active-text="实时轮询" size="small" />

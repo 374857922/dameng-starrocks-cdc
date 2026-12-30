@@ -31,13 +31,27 @@ final class JdbcBatchWebHandler {
             try {
                 web.sendJson(ex, 200, jdbcBatch.preview(input));
             } catch (java.sql.SQLException e) {
-                throw new IllegalStateException("预检连接或元数据读取失败，SQLSTATE=" + e.getSQLState(), e);
+                throw new IllegalStateException(JdbcBatchSyncService.sanitizeError(e), e);
             }
             return true;
         }
         if ("POST".equals(method) && "/api/jdbc-batch/tasks".equals(path)) {
             var input = web.readJson(ex, JdbcBatchSyncService.Input.class);
             web.sendJson(ex, 201, jdbcBatch.add(input));
+            return true;
+        }
+        if ("PUT".equals(method) && path.matches("/api/jdbc-batch/tasks/[0-9a-f-]{36}")) {
+            String[] parts = path.split("/");
+            var input = web.readJson(ex, JdbcBatchSyncService.Input.class);
+            web.sendJson(ex, 200, jdbcBatch.update(parts[4], input));
+            return true;
+        }
+        if ("POST".equals(method) && path.matches("/api/jdbc-batch/tasks/[0-9a-f-]{36}/reset-watermark")) {
+            String[] parts = path.split("/");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> body = web.readJson(ex, Map.class);
+            String watermark = body == null || body.get("watermark") == null ? "" : String.valueOf(body.get("watermark"));
+            web.sendJson(ex, 200, jdbcBatch.resetWatermark(parts[4], watermark));
             return true;
         }
         if ("POST".equals(method) && path.matches("/api/jdbc-batch/tasks/[0-9a-f-]{36}/(run|pause|resume|delete)")) {

@@ -410,8 +410,8 @@ async function copyText(text: string) {
 }
 
 .welcome-box {
-  padding: 16px;
-  border-radius: var(--dsp-radius-sm);
+  padding: 18px;
+  border-radius: var(--dsp-radius);
   border: 1px solid var(--dsp-border);
   background: var(--dsp-surface-2);
   margin-bottom: 12px;
@@ -438,18 +438,20 @@ async function copyText(text: string) {
 
 .prompt-chip {
   text-align: left;
-  padding: 8px 10px;
+  padding: 10px 12px;
   font-size: 12.5px;
-  border-radius: var(--dsp-radius-sm);
+  font-weight: 500;
+  border-radius: 10px;
   border: 1px solid var(--dsp-border);
   background: var(--dsp-surface);
   color: var(--dsp-text-secondary);
   cursor: pointer;
-  transition: border-color 0.14s var(--dsp-ease), color 0.14s var(--dsp-ease);
+  transition: border-color 0.15s var(--dsp-ease-fast), color 0.15s var(--dsp-ease-fast), background-color 0.15s var(--dsp-ease-fast);
 }
 
 .prompt-chip:hover {
-  border-color: var(--el-color-primary);
+  border-color: var(--dsp-accent);
+  background: var(--dsp-accent-soft);
   color: var(--dsp-text);
 }
 
@@ -476,16 +478,21 @@ async function copyText(text: string) {
 
 .msg-bubble {
   max-width: 92%;
-  padding: 10px 13px;
-  border-radius: 8px;
+  padding: 11px 14px;
+  border-radius: 14px;
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 1.62;
 }
 
 .msg-user .msg-bubble {
-  background: var(--el-color-primary-light-9);
-  border: 1px solid var(--el-color-primary-light-7);
-  color: var(--dsp-text);
+  background: var(--dsp-accent-fill);
+  border: 1px solid transparent;
+  color: #ffffff;
+  border-bottom-right-radius: 5px;
+}
+
+.msg-user .msg-meta {
+  color: rgba(255, 255, 255, 0.78);
 }
 
 .msg-ai .msg-bubble {
@@ -493,6 +500,7 @@ async function copyText(text: string) {
   border: 1px solid var(--dsp-border);
   color: var(--dsp-text);
   width: 100%;
+  border-bottom-left-radius: 5px;
 }
 
 .msg-text {
@@ -508,10 +516,11 @@ async function copyText(text: string) {
 
 .proposal-card {
   margin-top: 10px;
-  padding: 12px;
-  border-radius: var(--dsp-radius-sm);
+  padding: 14px;
+  border-radius: 12px;
   border: 1px solid var(--dsp-border-hover);
   background: var(--dsp-surface);
+  box-shadow: var(--dsp-shadow-sm);
 }
 
 .proposal-head {

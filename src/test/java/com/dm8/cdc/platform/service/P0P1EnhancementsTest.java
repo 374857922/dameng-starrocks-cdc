@@ -98,4 +98,22 @@ class P0P1EnhancementsTest {
                     .contains("\"msgtype\":\"text\""));
         }
     }
+
+    @Test
+    void inspectTiDbWorkbookExtractsMultipleTablesAndDatabases() {
+        var draft = new com.dm8.cdc.platform.model.PlatformModels.SyncTaskConfig();
+        draft.targetDatabase = "ods_target";
+        draft.tables = List.of("biz_src.orders", "biz_src.order_items");
+        var input = new TiDbMapping.Input(draft, "", "", "keep", false, Map.of(), false, "", "", null);
+        var sources = List.of(
+                new TiDbMapping.Source("biz_src.orders", List.of("id", "amount"), List.of("id")),
+                new TiDbMapping.Source("biz_src.order_items", List.of("id", "order_id"), List.of("id")));
+        String xlsxBase64 = TiDbMapping.export(input, sources);
+
+        var summary = TiDbMapping.inspectWorkbook(xlsxBase64);
+        assertEquals("biz_src", summary.sourceDatabase());
+        assertEquals("ods_target", summary.targetDatabase());
+        assertEquals(List.of("orders", "order_items"), summary.tables());
+        assertEquals(2, summary.mappings().size());
+    }
 }

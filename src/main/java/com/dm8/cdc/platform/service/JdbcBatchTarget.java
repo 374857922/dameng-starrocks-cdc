@@ -86,37 +86,50 @@ final class JdbcBatchTarget {
         for (var entry : columns.entrySet()) {
             String name = entry.getKey();
             var col = entry.getValue();
-            String type = col.type(), definition = col.definition().toLowerCase(Locale.ROOT);
-            if (definition.contains("unsigned") || !isSupportedAutoCreateExtra(col.extra()))
+            String type = col.type().toLowerCase(Locale.ROOT);
+            String definition = col.definition().toLowerCase(Locale.ROOT);
+            boolean unsigned = definition.contains("unsigned");
+            if (!isSupportedAutoCreateExtra(col.extra()))
                 throw new IllegalArgumentException("不支持该字段属性的跨库自动建表: " + name + " (" + col.extra() + ")");
             String sql =
                     switch (type) {
-                        case "tinyint", "smallint" -> "SMALLINT";
-                        case "mediumint", "int" -> "INTEGER";
-                        case "bigint" -> "BIGINT";
-                        case "varchar" -> "VARCHAR(" + length(definition, "varchar") + ")";
+                        case "tinyint" -> "SMALLINT";
+                        case "smallint" -> unsigned ? "INTEGER" : "SMALLINT";
+                        case "mediumint" -> "INTEGER";
+                        case "int" -> unsigned ? "BIGINT" : "INTEGER";
+                        case "bigint" -> unsigned ? "NUMERIC(20,0)" : "BIGINT";
+                        case "float" -> "REAL";
+                        case "double" -> "DOUBLE PRECISION";
+                        case "bit", "boolean", "bool" -> "BOOLEAN";
+                        case "char" -> "CHAR(" + Math.max(1, length(definition, "char")) + ")";
+                        case "varchar" -> "VARCHAR(" + Math.max(1, length(definition, "varchar")) + ")";
+                        case "tinytext", "text", "mediumtext", "longtext", "clob" -> "TEXT";
                         case "decimal" -> {
                             var m = java.util.regex.Pattern.compile("decimal\\(([0-9]+),([0-9]+)\\)")
-                                    .matcher(definition);
-                            if (!m.matches()) throw new IllegalArgumentException("非法 DECIMAL 定义");
+                                    .matcher(definition.replace(" unsigned", ""));
+                            if (!m.matches()) throw new IllegalArgumentException("非法 DECIMAL 定义: " + definition);
                             int precision = Integer.parseInt(m.group(1)), scale = Integer.parseInt(m.group(2));
                             if (precision < 1 || precision > 65 || scale < 0 || scale > precision)
-                                throw new IllegalArgumentException("不支持的 DECIMAL 精度");
+                                throw new IllegalArgumentException("不支持的 DECIMAL 精度: " + definition);
                             yield "NUMERIC(" + precision + "," + scale + ")";
                         }
                         case "date" -> "DATE";
+                        case "time" -> "TIME";
+                        case "year" -> "SMALLINT";
                         case "datetime" -> {
                             int scale = definition.equals("datetime") ? 0 : length(definition, "datetime");
                             if (scale < 0 || scale > 6) throw new IllegalArgumentException("不支持的时间精度");
                             yield "TIMESTAMP(" + scale + ") WITHOUT TIME ZONE";
                         }
-                        default -> throw new IllegalArgumentException("跨库自动建表暂不支持 " + type);
+                        default -> throw new IllegalArgumentException("跨库自动建表暂不支持字段 " + name + " 的类型 " + type);
                     };
             if (keys.contains(name)
-                    && !Set.of("tinyint", "smallint", "mediumint", "int", "bigint")
-                            .contains(type)) throw new IllegalArgumentException("跨库自动建表主键必须为有符号整数");
+                    && !Set.of("tinyint", "smallint", "mediumint", "int", "bigint", "varchar", "char")
+                            .contains(type)) {
+                throw new IllegalArgumentException("跨库自动建表主键仅支持整数或 VARCHAR/CHAR: " + name);
+            }
             definitions.add(dialect.quoteIdentifier(mapping.get(name)) + " " + sql
-                    + ("NO".equals(col.nullable()) ? " NOT NULL" : ""));
+                    + ((keys.contains(name) || "NO".equals(col.nullable())) ? " NOT NULL" : ""));
         }
         definitions.add("PRIMARY KEY ("
                 + String.join(
@@ -190,31 +203,43 @@ final class JdbcBatchTarget {
             if (col == null) {
                 throw new IllegalArgumentException("缺少列元数据: " + name);
             }
-            String type = col.type();
+            String type = col.type().toLowerCase(Locale.ROOT);
             String definition = col.definition().toLowerCase(Locale.ROOT);
-            if (definition.contains("unsigned") || !isSupportedAutoCreateExtra(col.extra())) {
-                throw new IllegalArgumentException("不支持该字段属性的 StarRocks 自动建表: " + name);
+            boolean unsigned = definition.contains("unsigned");
+            if (!isSupportedAutoCreateExtra(col.extra())) {
+                throw new IllegalArgumentException("不支持该字段属性的 StarRocks 自动建表: " + name + " (" + col.extra() + ")");
             }
             if (keys.contains(name)
-                    && !Set.of("tinyint", "smallint", "mediumint", "int", "bigint")
-                            .contains(type)) {
-                throw new IllegalArgumentException("StarRocks 自动建表主键必须为有符号整数: " + name);
+                    && (!Set.of("tinyint", "smallint", "mediumint", "int", "bigint", "varchar", "char")
+                                    .contains(type)
+                            || (unsigned && "bigint".equals(type)))) {
+                throw new IllegalArgumentException("StarRocks 自动建表主键不支持 BIGINT UNSIGNED 或非整数/字符串类型: " + name);
             }
             String sql =
                     switch (type) {
-                        case "tinyint" -> "TINYINT";
-                        case "smallint" -> "SMALLINT";
-                        case "mediumint", "int" -> "INT";
-                        case "bigint" -> "BIGINT";
+                        case "tinyint" -> unsigned ? "SMALLINT" : "TINYINT";
+                        case "smallint" -> unsigned ? "INT" : "SMALLINT";
+                        case "mediumint" -> "INT";
+                        case "int" -> unsigned ? "BIGINT" : "INT";
+                        case "bigint" -> unsigned ? "DECIMAL(20,0)" : "BIGINT";
+                        case "float" -> "FLOAT";
+                        case "double" -> "DOUBLE";
+                        case "bit", "boolean", "bool" -> "BOOLEAN";
+                        case "char" -> {
+                            int charLen = length(definition, "char");
+                            int byteLen = (int) Math.min(65533L, Math.max(1L, charLen * 3L));
+                            yield "VARCHAR(" + byteLen + ")";
+                        }
                         case "varchar" -> {
                             int charLen = length(definition, "varchar");
                             int byteLen = (int) Math.min(65533L, Math.max(1L, charLen * 3L));
                             yield "VARCHAR(" + byteLen + ")";
                         }
+                        case "tinytext", "text", "mediumtext", "longtext", "clob" -> "STRING";
                         case "decimal" -> {
                             var m = java.util.regex.Pattern.compile("decimal\\(([0-9]+),([0-9]+)\\)")
-                                    .matcher(definition);
-                            if (!m.matches()) throw new IllegalArgumentException("非法 DECIMAL 定义");
+                                    .matcher(definition.replace(" unsigned", ""));
+                            if (!m.matches()) throw new IllegalArgumentException("非法 DECIMAL 定义: " + definition);
                             int precision = Integer.parseInt(m.group(1));
                             int scale = Integer.parseInt(m.group(2));
                             if (precision < 1 || precision > 38 || scale < 0 || scale > precision) {
@@ -223,8 +248,10 @@ final class JdbcBatchTarget {
                             yield "DECIMAL(" + precision + "," + scale + ")";
                         }
                         case "date" -> "DATE";
+                        case "time" -> "VARCHAR(32)";
+                        case "year" -> "SMALLINT";
                         case "datetime" -> "DATETIME";
-                        default -> throw new IllegalArgumentException("StarRocks 自动建表暂不支持 " + type);
+                        default -> throw new IllegalArgumentException("StarRocks 自动建表暂不支持字段 " + name + " 的类型 " + type);
                     };
             String nullability = (keys.contains(name) || "NO".equals(col.nullable())) ? " NOT NULL" : " NULL";
             definitions.add(dialect.quoteIdentifier(mapping.get(name)) + " " + sql + nullability);
@@ -312,17 +339,45 @@ final class JdbcBatchTarget {
             return false;
         int at = a.type(), bt = b.type();
         int ar = integerRank(at), br = integerRank(bt);
-        if (ar > 0) return a.signed() && b.signed() && br >= ar;
-        if (key) return false; // cross-db string collations are not assumed equivalent
+        if (ar > 0) {
+            if (br > 0) {
+                if (a.signed() && b.signed()) return br >= ar;
+                if (!a.signed() && b.signed()) return br > ar;
+                if (!a.signed() && !b.signed()) return br >= ar;
+            }
+            if (!a.signed() && ar == 4 && (bt == Types.DECIMAL || bt == Types.NUMERIC) && b.precision() >= 20) {
+                return true;
+            }
+            return false;
+        }
+        if (isCharType(at)) {
+            if (isCharType(bt)) {
+                return b.precision() <= 0 || a.precision() <= 0 || b.precision() >= a.precision();
+            }
+            return !key && isTextType(bt);
+        }
+        if (key) return false;
+        if (isTextType(at)) return isTextType(bt) || isCharType(bt);
         if (at == Types.DECIMAL || at == Types.NUMERIC)
             return (bt == Types.DECIMAL || bt == Types.NUMERIC)
                     && b.scale() >= a.scale()
                     && b.precision() - b.scale() >= a.precision() - a.scale();
-        if (at == Types.VARCHAR || at == Types.CHAR)
-            return (bt == Types.VARCHAR || bt == Types.NVARCHAR) && b.precision() >= a.precision();
+        if (at == Types.FLOAT || at == Types.REAL || at == Types.DOUBLE)
+            return bt == Types.FLOAT || bt == Types.REAL || bt == Types.DOUBLE || bt == Types.DECIMAL || bt == Types.NUMERIC;
+        if (at == Types.BIT || at == Types.BOOLEAN)
+            return bt == Types.BIT || bt == Types.BOOLEAN || integerRank(bt) > 0;
         if (at == Types.DATE) return bt == Types.DATE;
-        if (at == Types.TIMESTAMP) return bt == Types.TIMESTAMP && b.scale() >= a.scale();
+        if (at == Types.TIME) return bt == Types.TIME || isCharType(bt);
+        if (at == Types.TIMESTAMP) return bt == Types.TIMESTAMP && (b.scale() >= a.scale() || b.scale() == 0);
         return false;
+    }
+
+    private static boolean isCharType(int type) {
+        return type == Types.VARCHAR || type == Types.CHAR || type == Types.NVARCHAR || type == Types.NCHAR;
+    }
+
+    private static boolean isTextType(int type) {
+        return type == Types.LONGVARCHAR || type == Types.LONGNVARCHAR || type == Types.CLOB || type == Types.NCLOB;
     }
 
     private static int integerRank(int type) {

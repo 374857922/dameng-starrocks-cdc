@@ -4,8 +4,8 @@
     <div class="dsp-page-header">
       <div>
         <h1 class="dsp-page-title">TiDB 跨库增量同步</h1>
-        <p class="dsp-page-subtitle">
-          同集群跨库 SQL 增量镜像 · 固定时间列 <code class="mono">sync_update_time</code> · Excel 字段映射 · 两轮复核守护式对账修复
+        <p class="dsp-page-subtitle tabular-nums">
+          同集群 SQL 增量镜像 · 时间列 <code class="mono">sync_update_time</code> · {{ jobs.length }} 个任务
         </p>
       </div>
       <div class="dsp-toolbar-right">
@@ -34,32 +34,32 @@
       style="margin-bottom: 16px"
     />
 
-    <!-- KPI Summary Row -->
-    <div class="tm-kpi-grid">
-      <div class="dsp-card tm-kpi">
-        <span class="tm-kpi-label">跨库镜像任务</span>
-        <strong class="tm-kpi-val tabular-nums">{{ jobs.length }}</strong>
-        <span class="tm-kpi-sub">已启用定时 {{ enabledCount }} 项</span>
+    <!-- Unified macOS Telemetry Strip -->
+    <section class="dsp-telemetry-strip" aria-label="TiDB 跨库同步指标">
+      <div class="dsp-telemetry-cell">
+        <span class="dsp-telemetry-label"><span class="dsp-dot" aria-hidden="true" />镜像任务</span>
+        <strong class="dsp-telemetry-value tabular-nums">{{ jobs.length }}</strong>
+        <span class="dsp-telemetry-meta">定时启用 {{ enabledCount }} 项</span>
       </div>
-      <div class="dsp-card tm-kpi">
-        <span class="tm-kpi-label">正在执行</span>
-        <strong class="tm-kpi-val tabular-nums" :class="{ 'val-ok': runningCount > 0 }">{{ runningCount }}</strong>
-        <span class="tm-kpi-sub">单表独占写入游标</span>
+      <div class="dsp-telemetry-cell">
+        <span class="dsp-telemetry-label"><span class="dsp-dot dsp-dot-ok" aria-hidden="true" />正在执行</span>
+        <strong class="dsp-telemetry-value tabular-nums">{{ runningCount }}</strong>
+        <span class="dsp-telemetry-meta">单表独占写入游标</span>
       </div>
-      <div class="dsp-card tm-kpi">
-        <span class="tm-kpi-label">待关注对账差异</span>
-        <strong class="tm-kpi-val tabular-nums" :class="{ 'val-warn': driftCount > 0 }">{{ driftCount }}</strong>
-        <span class="tm-kpi-sub">存在缺行、值差异或目标多余行</span>
+      <div class="dsp-telemetry-cell">
+        <span class="dsp-telemetry-label"><span class="dsp-dot" :class="driftCount > 0 ? 'dsp-dot-warn' : ''" aria-hidden="true" />对账差异</span>
+        <strong class="dsp-telemetry-value tabular-nums" :class="{ 'val-warn': driftCount > 0 }">{{ driftCount }}</strong>
+        <span class="dsp-telemetry-meta">缺行 / 值差异 / 多余行</span>
       </div>
-      <div class="dsp-card tm-kpi">
-        <span class="tm-kpi-label">异常 / 中断</span>
-        <strong class="tm-kpi-val tabular-nums" :class="{ 'val-err': failedCount > 0 }">{{ failedCount }}</strong>
-        <span class="tm-kpi-sub">最近执行报错任务数</span>
+      <div class="dsp-telemetry-cell">
+        <span class="dsp-telemetry-label"><span class="dsp-dot" :class="failedCount > 0 ? 'dsp-dot-err' : ''" aria-hidden="true" />异常 / 中断</span>
+        <strong class="dsp-telemetry-value tabular-nums" :class="{ 'val-err': failedCount > 0 }">{{ failedCount }}</strong>
+        <span class="dsp-telemetry-meta">最近执行报错任务</span>
       </div>
-    </div>
+    </section>
 
-    <!-- Task List Workspace -->
-    <div class="dsp-card tm-panel">
+    <!-- Task List Workspace (single-layer in Cards view, card surface in Table view) -->
+    <div :class="viewMode === 'table' ? 'dsp-card tm-panel' : 'tm-flat-panel'">
       <div class="dsp-toolbar">
         <div class="dsp-toolbar-left">
           <el-input
@@ -485,17 +485,17 @@
             />
           </el-form-item>
 
-          <el-form-item label="字段映射工作簿（.xlsx，可选；不传则默认同名映射）">
+          <el-form-item label="字段映射工作簿（.xlsx，可选；支持直接上传已有映射 Excel 自动识别全部源表与目标库，一次批量创建多任务）">
             <div class="wb-bar">
               <input ref="wbFileRef" type="file" accept=".xlsx" style="display: none" @change="onWorkbookSelected" />
+              <el-button size="small" type="primary" plain :loading="wbReading" @click="wbFileRef?.click()">
+                上传映射 Excel（自动填表）
+              </el-button>
               <el-button size="small" :loading="busyOp === 'export'" :disabled="isFormBusy" @click="submitAction('export')">
                 导出映射模板 (.xlsx)
               </el-button>
-              <el-button size="small" type="primary" plain :loading="wbReading" @click="wbFileRef?.click()">
-                上传映射 Excel
-              </el-button>
               <span class="wb-filename">
-                {{ workbookFileName ? `已加载：${workbookFileName}` : '当前使用同名映射' }}
+                {{ workbookFileName ? `已加载：${workbookFileName}` : '不上传则默认同名映射' }}
               </span>
               <el-button v-if="workbookBase64 || wbReading" link size="small" type="warning" @click="clearWorkbook">
                 清除
@@ -1062,9 +1062,36 @@ async function onWorkbookSelected(ev: Event) {
     if (token !== wbReadToken) return;
     let binary = '';
     for (let i = 0; i < buf.length; i++) binary += String.fromCharCode(buf[i]);
-    workbookBase64.value = btoa(binary);
+    const b64 = btoa(binary);
+    workbookBase64.value = b64;
     workbookFileName.value = file.name;
-    ElMessage.success(`已加载映射工作簿：${file.name}`);
+    try {
+      const info = await platformApi.inspectTiDbMirrorWorkbook(b64);
+      if (token !== wbReadToken) return;
+      if (Array.isArray(info.tables) && info.tables.length > 0) {
+        form.tablesText = info.tables.join('\n');
+      }
+      if (info.targetDatabase) {
+        form.targetDatabase = info.targetDatabase;
+      }
+      if (info.sourceDatabase) {
+        const matchedDs = tidbSources.value.find(
+          (d) => (d.databaseName || '').toLowerCase() === info.sourceDatabase.toLowerCase()
+        );
+        if (matchedDs?.id) form.sourceId = matchedDs.id;
+      }
+      const routeHint =
+        info.sourceDatabase && info.targetDatabase
+          ? `（${info.sourceDatabase} → ${info.targetDatabase}）`
+          : info.targetDatabase
+            ? `（目标库 ${info.targetDatabase}）`
+            : '';
+      ElMessage.success(
+        `已自动识别 Excel 中的 ${info.tables.length} 张表${routeHint}，可直接进入下一步预检并批量创建 ${info.tables.length} 个任务`
+      );
+    } catch (inspectErr: any) {
+      ElMessage.warning(inspectErr.message || `已加载工作簿 ${file.name}，但自动识别表清单失败，请手动核对源表`);
+    }
   } catch (e: any) {
     if (token !== wbReadToken) return;
     input.value = '';
@@ -1490,21 +1517,23 @@ onUnmounted(() => {
 }
 
 .tm-kpi {
-  padding: 14px 18px;
+  padding: 16px 20px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 
 .tm-kpi-label {
-  font-size: 12px;
-  color: var(--dsp-text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--dsp-text-secondary);
 }
 
 .tm-kpi-val {
-  font-size: 26px;
+  font-size: 28px;
   font-weight: 600;
-  line-height: 1.2;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
   color: var(--dsp-text);
 }
 
@@ -1541,14 +1570,19 @@ onUnmounted(() => {
   }
 }
 
+.tm-flat-panel {
+  padding: 2px 0;
+}
+
 .tm-job-card {
-  padding: 16px;
+  padding: 18px 20px;
   border-radius: var(--dsp-radius);
-  border: 1px solid var(--dsp-border);
-  background: var(--dsp-surface-2);
+  border: 0.5px solid var(--dsp-border);
+  background: var(--dsp-surface);
   display: flex;
   flex-direction: column;
   gap: 12px;
+  box-shadow: var(--dsp-shadow-sm);
 }
 
 .tm-job-top {
@@ -1599,10 +1633,10 @@ onUnmounted(() => {
 }
 
 .tm-mini-stat {
-  padding: 8px 10px;
+  padding: 9px 11px;
   border-radius: var(--dsp-radius-sm);
-  border: 1px solid var(--dsp-border);
-  background: var(--dsp-surface);
+  border: none;
+  background: var(--dsp-fill-2);
   display: flex;
   flex-direction: column;
   gap: 2px;

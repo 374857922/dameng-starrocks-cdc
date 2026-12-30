@@ -2,8 +2,8 @@
   <div>
     <div class="dsp-page-header">
       <div>
-        <h1 class="dsp-page-title">数据源与 CDC 体检</h1>
-        <p class="dsp-page-subtitle">统一管理异构源库与目标库连接，支持一键连通性与 CDC 参数体检</p>
+        <h1 class="dsp-page-title">数据源与体检</h1>
+        <p class="dsp-page-subtitle tabular-nums">共 {{ list.length }} 个已配置连接</p>
       </div>
       <div class="dsp-toolbar-right">
         <el-button :loading="loading" @click="loadDataSources">
@@ -17,7 +17,7 @@
       </div>
     </div>
 
-    <div class="dsp-card ds-container">
+    <div :class="viewMode === 'table' ? 'dsp-card ds-container' : 'ds-flat-container'">
       <div class="dsp-toolbar">
         <div class="dsp-toolbar-left">
           <el-input
@@ -674,13 +674,18 @@ onMounted(() => {
   }
 }
 
+.ds-flat-container {
+  padding: 2px 0;
+}
+
 .ds-card {
-  padding: 16px;
+  padding: 18px 20px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 12px;
-  background: var(--dsp-surface-2);
+  gap: 14px;
+  background: var(--dsp-surface);
+  border-radius: var(--dsp-radius);
 }
 
 .ds-card-head {
@@ -700,17 +705,19 @@ onMounted(() => {
 .ds-type-badge {
   font-size: 11px;
   font-weight: 600;
-  padding: 2px 7px;
-  border-radius: 4px;
-  background: var(--dsp-accent-soft);
-  color: var(--dsp-accent);
+  letter-spacing: 0.02em;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--dsp-fill-2);
+  color: var(--dsp-text-secondary);
   flex-shrink: 0;
 }
 
 .ds-card-name {
   margin: 0;
-  font-size: 14px;
+  font-size: 14.5px;
   font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--dsp-text);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -754,8 +761,8 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--dsp-border);
+  padding-top: 11px;
+  border-top: 1px solid var(--dsp-separator);
 }
 
 .form-row-2 {
